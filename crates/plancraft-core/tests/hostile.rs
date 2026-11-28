@@ -314,6 +314,63 @@ proptest! {
     }
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig { cases: cases(32), ..ProptestConfig::default() })]
+
+    /// Update from Project XML: whatever random edits are made in the file and in the plan,
+    /// working out and applying an update (the changes ticked to start with, or every one) never
+    /// panics and leaves a valid plan, and updating again from the same file lists nothing.
+    #[test]
+    fn updating_from_a_changed_project_xml_file_settles(
+        here_ops in prop::collection::vec(edit_op(), 0..25),
+        file_ops in prop::collection::vec(edit_op(), 0..25),
+        every: bool,
+    ) {
+        use plancraft_core::mspdi;
+        const PATH: &str = "/plans/x.xml";
+        let through = |p: &Project| -> Result<Project, TestCaseError> {
+            Ok(mspdi::from_xml(&mspdi::to_xml(p).0, "x").map_err(TestCaseError::fail)?.0)
+        };
+        let mut start_plan = through(&demo_project(start()))?;
+        start_plan.project_xml = Some(mspdi::update::link_for_import(&start_plan, PATH));
+        let mut here = Document::new(1, start_plan.clone(), None);
+        let mut file = Document::new(2, start_plan, None);
+        for op in here_ops {
+            let _ = here.try_edit("junk", ChangeSource::Agent, |p| apply(p, &op));
+        }
+        for op in file_ops {
+            let _ = file.try_edit("junk", ChangeSource::Agent, |p| apply(p, &op));
+        }
+        let file_plan = through(&file.project)?;
+        let u = mspdi::update::prepare(&here.project, file_plan.clone(), PATH, Vec::new(), &[]).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let chosen = if every { u.changes.iter().map(|c| c.index).collect() } else { u.defaults() };
+        let applied = here.try_edit("Update from Project XML", ChangeSource::User, |p| p.apply_xml_update(&u, &chosen));
+        prop_assert!(applied.is_ok(), "{applied:?}");
+        let again = mspdi::update::prepare(&here.project, file_plan, PATH, Vec::new(), &[]).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let left: Vec<String> = again.changes.iter().map(|c| format!("{} {:?} {:?}", c.label, c.what, c.origin)).collect();
+        prop_assert!(left.is_empty(), "listed again: {left:?}");
+    }
+
+    /// A plan imported from Project XML, after random edits, matches its own export: nothing is
+    /// listed when it is updated from a file holding exactly what it holds (what Project XML
+    /// cannot carry aside).
+    #[test]
+    fn a_plan_matches_its_own_project_xml(ops in prop::collection::vec(edit_op(), 0..30)) {
+        use plancraft_core::mspdi;
+        let mut doc = Document::new(1, demo_project(start()), None);
+        for op in ops {
+            let _ = doc.try_edit("junk", ChangeSource::Agent, |p| apply(p, &op));
+        }
+        let (xml, _) = mspdi::to_xml(&doc.project);
+        let (here, _) = mspdi::from_xml(&xml, "x").map_err(TestCaseError::fail)?;
+        let (xml2, _) = mspdi::to_xml(&here);
+        let (file, _) = mspdi::from_xml(&xml2, "x").map_err(TestCaseError::fail)?;
+        let u = mspdi::update::prepare(&here, file, "/plans/x.xml", Vec::new(), &[]).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let listed: Vec<String> = u.changes.iter().map(|c| format!("{} {:?} {:?} -> {:?}", c.label, c.what, c.here, c.file)).collect();
+        prop_assert!(listed.is_empty(), "{listed:#?}");
+    }
+}
+
 fn collect_leaves<'a>(v: &'a mut serde_json::Value, out: &mut Vec<&'a mut serde_json::Value>) {
     match v {
         serde_json::Value::Array(items) => items.iter_mut().for_each(|i| collect_leaves(i, out)),

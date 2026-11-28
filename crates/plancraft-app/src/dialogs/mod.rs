@@ -17,6 +17,7 @@ pub mod task_info;
 pub mod update_project;
 pub mod view_options;
 pub mod working_time;
+pub mod xml_update;
 
 use plancraft_core::workspace::{Document, Workspace};
 
@@ -55,6 +56,8 @@ pub struct Dialogs {
     pub sort: Option<Bound<view_options::SortWindow>>,
     pub filter_ask: Option<Bound<view_options::FilterWindow>>,
     pub csv_export: Option<Bound<csv_export::CsvExport>>,
+    /// Update from Microsoft Project XML: closes when another plan becomes active.
+    pub xml_update: Option<Bound<xml_update::XmlUpdate>>,
     pub resource_info: Option<Bound<resource_info::ResourceInfo>>,
     pub project_info: Option<Bound<project_info::ProjectInfo>>,
     pub working_time: Option<Bound<working_time::WorkingTime>>,

@@ -300,6 +300,13 @@ To exchange plans with Microsoft Project, use Microsoft Project XML (`.xml`):
 
 - **Importing:** open the `.xml` file with **File ▸ Open**. It opens as a new, unsaved plan; save it to keep it as a `.plancraft` file. A message lists anything PlanCraft could not carry over, such as a recurring task's repeat pattern (its occurrences are kept as ordinary tasks).
 - **Exporting:** **File ▸ Export Microsoft Project XML…** writes your plan as `.xml`. PlanCraft-only details, such as three-point estimates, Task Board columns and planned splits, have no place in that format and are listed when you export.
+- **Updating from a changed file:** when someone keeps working on the plan in Microsoft Project, **File ▸ Update from Microsoft Project XML…** takes in what changed there. A plan imported from a `.xml` file remembers that file and what it held, so PlanCraft knows which side changed what:
+  - Values changed only in Project are ticked.
+  - Values you changed in PlanCraft and not in Project are kept, and aren't listed.
+  - Values changed in both places are listed unticked, with both values side by side: tick the ones where Project's value should win.
+  - Tasks, resources and assignments added or removed in Project are listed too, and so are changes to the task order and outline.
+
+  Tasks are matched by Project's unique IDs, so renaming or moving a task in Project is a change to that task, not a new one. A file the plan isn't linked to yet is matched by name and outline instead, and a task named differently can be matched by hand. **Apply** takes in what's ticked as one step that **Undo** takes back, and from then on the plan is linked to that file.
 
 To bring in a task list from a spreadsheet, open the `.xlsx` or `.csv` file with **File ▸ Open** (save an older `.xls` or a LibreOffice `.ods` file in one of those formats first):
 

@@ -1108,6 +1108,48 @@ fn agents_export_and_import_microsoft_project_xml() {
     assert!(e.contains("not a Microsoft Project XML file"), "{e}");
 }
 
+/// An agent lists what changed in the Project XML file a plan was imported from, takes it in,
+/// and finds nothing left to take in afterwards.
+#[test]
+fn agents_update_a_plan_from_its_microsoft_project_xml_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = Client::new();
+    c.call("new_project", json!({ "name": "Exchange", "start": "2026-10-19" }));
+    let e = c.call_err("mspdi_changes", json!({}));
+    assert!(e.contains("not linked"), "{e}");
+    let a = c.call("create_task", json!({ "name": "Design", "duration": "5d" }));
+    c.call("create_task", json!({ "name": "Build", "duration": "10d", "predecessors": [a["id"]] }));
+    let xml = dir.path().join("plan.xml");
+    c.call("export_mspdi", json!({ "path": xml.to_str().unwrap() }));
+    c.call("close_project", json!({ "discard_changes": true }));
+    c.call("open_project", json!({ "path": xml.to_str().unwrap() }));
+
+    // Changed in Project: a task renamed.
+    let text = std::fs::read_to_string(&xml).unwrap().replace("<Name>Build</Name>", "<Name>Build and test</Name>");
+    std::fs::write(&xml, text).unwrap();
+    let listed = c.call("mspdi_changes", json!({}));
+    assert_eq!(listed["linked"], true, "{listed}");
+    let changes = listed["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 1, "{listed}");
+    assert_eq!(
+        (changes[0]["field"].as_str(), changes[0]["file"].as_str(), changes[0]["origin"].as_str()),
+        (Some("Name"), Some("Build and test"), Some("file"))
+    );
+    assert_eq!(changes[0]["ticked"], true);
+    let e = c.call_err("update_from_mspdi", json!({ "changes": [99] }));
+    assert!(e.contains("no change 99"), "{e}");
+
+    let done = c.call("update_from_mspdi", json!({}));
+    assert_eq!(done["changed"], 1, "{done}");
+    let tasks = c.call("list_tasks", json!({}));
+    assert!(tasks.to_string().contains("Build and test"), "{tasks}");
+    let again = c.call("mspdi_changes", json!({ "path": xml.to_str().unwrap() }));
+    assert!(again["changes"].as_array().unwrap().is_empty(), "{again}");
+    // One undoable step.
+    c.call("undo", json!({}));
+    assert!(!c.call("list_tasks", json!({})).to_string().contains("Build and test"));
+}
+
 /// An agent previews a spreadsheet, corrects a column the headings didn't give away, imports it,
 /// saves it as a plan, and exports it as CSV again.
 #[test]

@@ -14,8 +14,11 @@
 
 pub mod codes;
 mod read;
+pub mod update;
 mod write;
 pub mod xml;
+
+pub use update::{Applied, Change, Kind, LinkItem, Origin, Unmatched, Update, What, XmlLink};
 
 use std::io::Read as _;
 use std::path::Path;

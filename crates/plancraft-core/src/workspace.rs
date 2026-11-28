@@ -864,7 +864,10 @@ impl Workspace {
             self.active = Some(i);
             return Ok(doc.handle);
         }
-        let (project, notes) = crate::mspdi::load(&abs)?;
+        let (mut project, notes) = crate::mspdi::load(&abs)?;
+        // Linked to the file, so it can be updated from it later (Update from Project XML).
+        let linked = io::canonical(&abs).unwrap_or_else(|_| abs.clone());
+        project.project_xml = Some(crate::mspdi::update::link_for_import(&project, &linked.to_string_lossy()));
         Ok(self.add_imported(project, notes, abs))
     }
 

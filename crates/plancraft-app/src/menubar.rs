@@ -250,6 +250,7 @@ fn file_menu(ui: &mut Ui, info: &MenuInfo, settings: &AppSettings, push: &dyn Fn
         });
     });
     item(ui, "Export Microsoft Project XML…", "", doc, Command::ExportMspdi);
+    item(ui, "Update from Microsoft Project XML…", "", doc, Command::UpdateFromMspdi(None));
     ui.separator();
     item(ui, "Project Information…", "", doc, Command::ProjectInfo);
     item(ui, "Start Page", "", true, Command::StartPage);

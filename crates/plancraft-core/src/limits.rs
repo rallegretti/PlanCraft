@@ -245,6 +245,9 @@ pub fn sanitize(p: &mut Project) -> Vec<String> {
             s.note("an id counter is out of range");
         }
     }
+    if p.project_xml.as_mut().is_some_and(crate::mspdi::XmlLink::sanitize) {
+        s.note("the link to a Project XML file holds too much");
+    }
     p.normalize_outline();
     s.finish()
 }

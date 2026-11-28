@@ -31,6 +31,9 @@ pub enum Command {
     ExportPdf,
     /// Save the plan as a Microsoft Project XML (MSPDI) file.
     ExportMspdi,
+    /// Take in what changed in a Microsoft Project XML file (asked for when `None`): the window
+    /// listing the changes.
+    UpdateFromMspdi(Option<std::path::PathBuf>),
     Quit,
     StartPage,
     /// Restore a recovery copy (by its stem in the recovery folder).
