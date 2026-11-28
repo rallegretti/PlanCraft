@@ -519,10 +519,15 @@ fn file_access_can_be_disabled() {
 fn a_read_only_server_offers_only_tools_that_read() {
     use plancraft_core::workspace::Workspace;
     use plancraft_mcp::{McpServer, ServerOptions};
+    // The plan is linked to a Project XML file, so mspdi_changes runs too (reading it).
+    let dir = tempfile::tempdir().unwrap();
+    let xml = dir.path().join("plan.xml");
+    let demo = plancraft_core::sample::demo_project(plancraft_core::dates::ymd(2026, 10, 19).unwrap());
+    plancraft_core::mspdi::save(&demo, &xml).unwrap();
     let mut ws = Workspace::default();
-    ws.add(plancraft_core::sample::demo_project(plancraft_core::dates::ymd(2026, 10, 19).unwrap()), None);
+    ws.open(&xml).unwrap();
     let shared = ws.shared();
-    let server = McpServer::with_options(shared.clone(), ServerOptions { read_only: true, ..Default::default() });
+    let server = McpServer::with_options(shared.clone(), ServerOptions { read_only: true, allow_file_access: true, ..Default::default() });
     let init = server
         .handle_message(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "1" } } }))
         .unwrap();
@@ -531,6 +536,8 @@ fn a_read_only_server_offers_only_tools_that_read() {
     let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"get_project") && names.contains(&"list_tasks"), "{names:?}");
     assert!(!names.contains(&"update_task") && !names.contains(&"save_project") && !names.contains(&"export_csv"), "{names:?}");
+    assert!(names.contains(&"mspdi_changes") && !names.contains(&"update_from_mspdi"), "{names:?}");
+    assert_eq!(server.call_tool("update_from_mspdi", &json!({ "all": true }))["isError"], true);
     assert!(list["result"]["tools"].as_array().unwrap().iter().all(|t| t["annotations"]["readOnlyHint"] == true));
     assert!(names.len() < McpServer::new(Workspace::default().shared()).tools().len());
 
@@ -1109,7 +1116,8 @@ fn agents_export_and_import_microsoft_project_xml() {
 }
 
 /// An agent lists what changed in the Project XML file a plan was imported from, takes it in,
-/// and finds nothing left to take in afterwards.
+/// and finds nothing left to take in afterwards; a choice needs the token of the list it was
+/// made from, conflicts need a choice, and pairs are checked.
 #[test]
 fn agents_update_a_plan_from_its_microsoft_project_xml_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -1119,35 +1127,87 @@ fn agents_update_a_plan_from_its_microsoft_project_xml_file() {
     assert!(e.contains("not linked"), "{e}");
     let a = c.call("create_task", json!({ "name": "Design", "duration": "5d" }));
     c.call("create_task", json!({ "name": "Build", "duration": "10d", "predecessors": [a["id"]] }));
+    c.call("create_task", json!({ "name": "Test", "duration": "3d" }));
     let xml = dir.path().join("plan.xml");
     c.call("export_mspdi", json!({ "path": xml.to_str().unwrap() }));
     c.call("close_project", json!({ "discard_changes": true }));
     c.call("open_project", json!({ "path": xml.to_str().unwrap() }));
 
-    // Changed in Project: a task renamed.
-    let text = std::fs::read_to_string(&xml).unwrap().replace("<Name>Build</Name>", "<Name>Build and test</Name>");
+    // Changed in Project: two tasks renamed. Here: one of them renamed too.
+    let text = std::fs::read_to_string(&xml)
+        .unwrap()
+        .replace("<Name>Build</Name>", "<Name>Build and test</Name>")
+        .replace("<Name>Test</Name>", "<Name>Checks</Name>");
     std::fs::write(&xml, text).unwrap();
+    let tasks = c.call("list_tasks", json!({}));
+    let test_id = tasks.to_string();
+    let test_id = serde_json::from_str::<Value>(&test_id).unwrap();
+    let test_id = find_task_id(&test_id, "Test");
+    c.call("update_task", json!({ "task": test_id, "name": "Testing" }));
     let listed = c.call("mspdi_changes", json!({}));
     assert_eq!(listed["linked"], true, "{listed}");
     let changes = listed["changes"].as_array().unwrap();
-    assert_eq!(changes.len(), 1, "{listed}");
-    assert_eq!(
-        (changes[0]["field"].as_str(), changes[0]["file"].as_str(), changes[0]["origin"].as_str()),
-        (Some("Name"), Some("Build and test"), Some("file"))
-    );
-    assert_eq!(changes[0]["ticked"], true);
-    let e = c.call_err("update_from_mspdi", json!({ "changes": [99] }));
-    assert!(e.contains("no change 99"), "{e}");
+    assert_eq!(changes.len(), 2, "{listed}");
+    let build = changes.iter().find(|c| c["file"] == "Build and test").unwrap();
+    assert_eq!((build["origin"].as_str(), build["ticked"].as_bool()), (Some("file"), Some(true)));
+    let both = changes.iter().find(|c| c["file"] == "Checks").unwrap();
+    assert_eq!((both["origin"].as_str(), both["item"].as_str(), both["ticked"].as_bool()), (Some("both"), Some("Testing"), Some(false)));
+    let token = listed["token"].as_str().unwrap().to_string();
 
-    let done = c.call("update_from_mspdi", json!({}));
+    // A conflict needs a choice; a choice needs its token; junk is refused.
+    let e = c.call_err("update_from_mspdi", json!({}));
+    assert!(e.contains("need a choice"), "{e}");
+    let e = c.call_err("update_from_mspdi", json!({ "changes": [0] }));
+    assert!(e.contains("token"), "{e}");
+    let e = c.call_err("update_from_mspdi", json!({ "changes": [0], "token": "0000" }));
+    assert!(e.contains("changed since"), "{e}");
+    let e = c.call_err("update_from_mspdi", json!({ "changes": [99], "token": token }));
+    assert!(e.contains("no change 99"), "{e}");
+    let e = c.call_err("update_from_mspdi", json!({ "all": true, "suggested": true }));
+    assert!(e.contains("one of"), "{e}");
+    for bad in [json!([{ "file_task": 2, "task": "1" }]), json!([{ "file_task": 2, "bogus": 1 }]), json!([{ "file_task": 2 }])] {
+        let e = c.call_err("mspdi_changes", json!({ "pairs": bad }));
+        assert!(e.contains("pairs"), "{e}");
+    }
+
+    // The file's name for Build, this plan's for Test.
+    let done = c.call("update_from_mspdi", json!({ "changes": [build["index"]], "token": token }));
     assert_eq!(done["changed"], 1, "{done}");
-    let tasks = c.call("list_tasks", json!({}));
-    assert!(tasks.to_string().contains("Build and test"), "{tasks}");
+    assert_eq!(done["kept_here"], json!([both["index"]]), "{done}");
+    let tasks = c.call("list_tasks", json!({})).to_string();
+    assert!(tasks.contains("Build and test") && tasks.contains("Testing") && !tasks.contains("Checks"), "{tasks}");
     let again = c.call("mspdi_changes", json!({ "path": xml.to_str().unwrap() }));
     assert!(again["changes"].as_array().unwrap().is_empty(), "{again}");
     // One undoable step.
     c.call("undo", json!({}));
     assert!(!c.call("list_tasks", json!({})).to_string().contains("Build and test"));
+}
+
+/// The id of the task named `name` in a list_tasks result (wherever the list sits in it).
+fn find_task_id(v: &Value, name: &str) -> Value {
+    match v {
+        Value::Object(o) if o.get("name").and_then(Value::as_str) == Some(name) && o.contains_key("id") => o["id"].clone(),
+        Value::Object(o) => o.values().map(|x| find_task_id(x, name)).find(|x| !x.is_null()).unwrap_or(Value::Null),
+        Value::Array(a) => a.iter().map(|x| find_task_id(x, name)).find(|x| !x.is_null()).unwrap_or(Value::Null),
+        _ => Value::Null,
+    }
+}
+
+/// The update tools read files: refused when the server may not.
+#[test]
+fn the_update_tools_need_file_access() {
+    use plancraft_core::workspace::Workspace;
+    use plancraft_mcp::{McpServer, ServerOptions};
+    let mut ws = Workspace::default();
+    ws.add(plancraft_core::sample::demo_project(plancraft_core::dates::ymd(2026, 10, 19).unwrap()), None);
+    let server = McpServer::with_options(ws.shared(), ServerOptions { allow_file_access: false, ..Default::default() });
+    for (tool, args) in
+        [("mspdi_changes", json!({ "path": "/plans/x.xml" })), ("update_from_mspdi", json!({ "path": "/plans/x.xml", "all": true }))]
+    {
+        let r = server.call_tool(tool, &args);
+        assert_eq!(r["isError"], true);
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("disabled"), "{r}");
+    }
 }
 
 /// An agent previews a spreadsheet, corrects a column the headings didn't give away, imports it,

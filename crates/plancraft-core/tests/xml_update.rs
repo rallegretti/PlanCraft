@@ -25,7 +25,7 @@ fn through_xml(p: &Project) -> Project {
 /// The demo plan imported from a Project XML file, linked to it.
 fn imported() -> Project {
     let mut p = through_xml(&demo());
-    p.project_xml = Some(mspdi::update::link_for_import(&p, PATH));
+    p.project_xml = Some(std::sync::Arc::new(mspdi::update::link_for_import(&p, PATH)));
     p
 }
 
@@ -87,7 +87,7 @@ fn changes_made_in_the_file_come_in_and_are_not_offered_again() {
     let u = update(&here, &file);
     let duration = field(&u, "Market research", "duration").expect("the duration change is listed");
     assert_eq!((duration.origin, duration.default), (Origin::File, true));
-    assert!(field(&u, "System testing", "name").is_some_and(|c| c.origin == Origin::File), "{:#?}", listed(&u));
+    assert!(field(&u, "Integration testing", "name").is_some_and(|c| c.origin == Origin::File), "{:#?}", listed(&u));
     assert!(u.changes.iter().any(|c| c.what == What::Added && c.label == "QA sign-off" && c.default));
     assert!(u.changes.iter().any(|c| c.what == What::Removed && c.label == "Launch event" && c.origin == Origin::File && c.default));
     assert!(u.changes.iter().all(|c| c.origin == Origin::File), "{:#?}", listed(&u));
@@ -118,7 +118,10 @@ fn a_value_changed_on_both_sides_is_left_to_the_person() {
     let u = update(&here, &file);
     let both = field(&u, "Market research", "duration").unwrap();
     assert_eq!((both.origin, both.default), (Origin::Both, false));
-    assert!(field(&u, "Scope", "name").is_some_and(|c| c.origin == Origin::File && c.default));
+    assert!(
+        field(&u, "Define scope and goals", "name").is_some_and(|c| c.origin == Origin::File && c.default),
+        "labelled with this plan's name"
+    );
     assert!(field(&u, "Visual design", "notes").is_none(), "changed only here: kept, not listed");
 
     apply(&mut here, &u, None);
@@ -220,8 +223,9 @@ fn tasks_can_be_paired_by_hand() {
     assert!(u.unmatched_here.iter().any(|t| t.id == ours.0));
     let file_id = u.new_in_file.iter().find(|t| t.name == "Back-end services").unwrap().id;
     assert_eq!(file_id, theirs.0);
-    let paired = mspdi::update::prepare(&here, through_xml(&file), PATH, Vec::new(), &[(file_id, Some(ours.0))]).unwrap();
-    assert!(field(&paired, "Back-end services", "name").is_some(), "{:#?}", listed(&paired));
+    let paired = mspdi::update::prepare(&here, through_xml(&file), PATH, Vec::new(), &[(file_id, ours.0)]).unwrap();
+    assert!(field(&paired, "Backend", "name").is_some(), "{:#?}", listed(&paired));
+    assert_eq!(paired.paired.len(), 1);
     assert!(paired.changes.iter().all(|c| c.what != What::Added));
     apply(&mut here, &paired, None);
     assert_eq!(here.task(ours).unwrap().name, "Back-end services");
@@ -252,12 +256,174 @@ fn resources_assignments_and_custom_fields_come_in() {
 #[test]
 fn a_link_read_from_a_file_is_kept_in_bounds() {
     let mut p = imported();
-    let link = p.project_xml.as_mut().unwrap();
-    link.items.insert("x".repeat(10_000), mspdi::LinkItem::default());
+    let link = std::sync::Arc::make_mut(p.project_xml.as_mut().unwrap());
+    link.items.insert("x".repeat(10_000), "00000001".into());
+    link.items.insert("task:1".into(), "not hex at all".into());
+    link.fields.push("z".repeat(1_000));
+    link.order.push_str("123");
     link.file = "y".repeat(100_000);
     let notes = plancraft_core::limits::sanitize(&mut p);
     assert!(!notes.is_empty());
     let link = p.project_xml.as_ref().unwrap();
     assert!(link.items.keys().all(|k| k.len() <= mspdi::update::MAX_LINK_KEY));
     assert!(link.file.chars().count() <= mspdi::update::MAX_LINK_PATH);
+    assert!(link.in_bounds());
+    assert!(plancraft_core::limits::sanitize(&mut p).is_empty(), "settled once");
+}
+
+/// Review: a task, resource and assignment added in PlanCraft and exported to the linked file
+/// (export does not refresh the link) came back as new items, and were duplicated.
+#[test]
+fn items_added_here_and_exported_are_not_duplicated() {
+    let mut here = imported();
+    let backend = id(&here, "Backend services");
+    let mine = here.add_task("Mine", None);
+    let zed = here.add_resource("Zed");
+    here.assign(mine, zed, None, None).unwrap();
+    here.set_duration(backend, 9 * 480, false).unwrap();
+    // Exported, then saved again by Project with one change.
+    let mut file = here.clone();
+    file.tasks.iter_mut().find(|t| t.id == mine).unwrap().notes = "From Project".into();
+    let u = update(&here, &file);
+    assert!(u.changes.iter().all(|c| c.what != What::Added), "{:#?}", listed(&u));
+    assert!(field(&u, "Mine", "notes").is_some(), "{:#?}", listed(&u));
+    apply(&mut here, &u, None);
+    assert_eq!(here.tasks.iter().filter(|t| t.name == "Mine").count(), 1);
+    assert_eq!(here.resources.iter().filter(|r| r.name == "Zed").count(), 1);
+    assert!(update(&here, &file).changes.is_empty());
+}
+
+/// Review: renaming a calendar or a custom field here, then updating from an unchanged file,
+/// lost the task's calendar and every value of the field.
+#[test]
+fn calendars_and_fields_renamed_here_keep_their_values() {
+    let start = plancraft_core::dates::ymd(2026, 10, 19).unwrap();
+    let mut plan = Project::new("Fields", start);
+    let t = plan.add_task("Work", None);
+    let risk = plan.add_custom_field("Risk", CustomFieldKind::Text, &[]).unwrap();
+    plan.set_custom_value(t, risk, Some(CustomValue::Text("High".into()))).unwrap();
+    let nights = plan.calendars.iter().find(|c| c.name.to_lowercase().contains("night")).unwrap().id;
+    plan.tasks.iter_mut().find(|x| x.id == t).unwrap().calendar = Some(nights);
+    let mut here = through_xml(&plan);
+    here.project_xml = Some(std::sync::Arc::new(mspdi::update::link_for_import(&here, PATH)));
+    let file = here.clone();
+    let t = id(&here, "Work");
+    for f in &mut here.custom_fields {
+        f.name = "Danger".into();
+    }
+    let cal = here.task(t).unwrap().calendar.unwrap();
+    here.calendars.iter_mut().find(|c| c.id == cal).unwrap().name = "Late shift".into();
+    let u = update(&here, &file);
+    assert!(u.changes.is_empty(), "{:#?}", listed(&u));
+    apply(&mut here, &u, None);
+    assert_eq!(here.task(t).unwrap().calendar, Some(cal));
+    let danger = here.custom_fields.iter().find(|f| f.name == "Danger").unwrap().id;
+    assert_eq!(here.task(t).unwrap().custom.get(&danger), Some(&CustomValue::Text("High".into())));
+}
+
+/// Review: taking the file's predecessors dropped links to other projects' tasks, and logged
+/// time was counted twice once the file's actual work was taken.
+#[test]
+fn what_the_file_cannot_carry_is_kept() {
+    let mut here = imported();
+    let (design, research) = (id(&here, "Visual design"), id(&here, "Market research"));
+    let other = uuid::Uuid::new_v4();
+    let external = TaskRef::External { project: other, task: TaskId(7) };
+    here.external_projects.push(plancraft_core::model::ExternalProject {
+        id: other,
+        name: "Other".into(),
+        path: "other.plancraft".into(),
+        tasks: Vec::new(),
+        last_sync: None,
+    });
+    here.tasks.iter_mut().find(|t| t.id == design).unwrap().predecessors.push(Dependency {
+        predecessor: external,
+        kind: LinkType::FS,
+        lag: Lag::None,
+    });
+    let mut file = here.clone();
+    file.link(TaskRef::Local(research), design, LinkType::FS, Lag::None).unwrap();
+    let u = update(&here, &file);
+    assert!(field(&u, "Visual design", "predecessors").is_some_and(|c| c.default), "{:#?}", listed(&u));
+    apply(&mut here, &u, None);
+    let preds = &here.task(design).unwrap().predecessors;
+    assert!(preds.iter().any(|d| d.predecessor == external), "the link to the other project stays");
+    assert!(preds.iter().any(|d| d.predecessor == TaskRef::Local(research)), "the file's new link comes in");
+}
+
+/// Review: every update gave fresh ids to items the plan did not take in, so ids ran out.
+#[test]
+fn updating_again_uses_no_more_ids() {
+    let mut here = imported();
+    let file = here.clone();
+    for name in ["Launch event", "Beta ready", "Visual design"] {
+        let t = id(&here, name);
+        here.delete_tasks(&[t]).unwrap();
+    }
+    let u = update(&here, &file);
+    apply(&mut here, &u, None);
+    let after_first = here.ids.clone();
+    for _ in 0..3 {
+        let u = update(&here, &file);
+        apply(&mut here, &u, None);
+    }
+    assert_eq!(here.ids, after_first);
+}
+
+/// Review: a deep outline of long names built one path text per task (gigabytes for a file of a
+/// few megabytes). Paths are numbered now.
+#[test]
+fn deep_outlines_with_long_names_match_without_much_memory() {
+    let start = plancraft_core::dates::ymd(2026, 10, 19).unwrap();
+    let mut file = Project::new("Deep", start);
+    for level in 1..=100u16 {
+        let t = file.add_task(format!("{level:03} {}", "x".repeat(990)), None);
+        file.task_mut(t).unwrap().outline_level = level;
+    }
+    for i in 0..300 {
+        let t = file.add_task(format!("Leaf {i}"), None);
+        file.task_mut(t).unwrap().outline_level = 100;
+    }
+    let here = Project::new("Empty", start);
+    let u = mspdi::update::prepare(&here, through_xml(&file), PATH, Vec::new(), &[]).unwrap();
+    assert_eq!(u.changes.iter().filter(|c| c.what == What::Added).count(), 400);
+}
+
+/// Review: a file moved or renamed since (an attachment saved elsewhere) was not recognised,
+/// so every value it differs in was ticked over this plan's own changes.
+#[test]
+fn the_same_plan_at_another_path_counts_as_linked() {
+    let mut here = imported();
+    let mut file = here.clone();
+    let research = id(&here, "Market research");
+    here.set_duration(research, 2 * 480, false).unwrap();
+    file.tasks.iter_mut().find(|t| t.name == "Plan approved").unwrap().notes = "Signed".into();
+    let u = mspdi::update::prepare(&here, through_xml(&file), "/elsewhere/Launch (2).xml", Vec::new(), &[]).unwrap();
+    assert!(u.linked);
+    assert_eq!(u.linked_to.as_deref(), Some(PATH));
+    assert!(field(&u, "Market research", "duration").is_none(), "changed only here: kept");
+    assert!(field(&u, "Plan approved", "notes").is_some_and(|c| c.origin == Origin::File));
+    // Another plan entirely is not taken for it.
+    let other = Project::new("Other", plancraft_core::dates::ymd(2026, 10, 19).unwrap());
+    let u = mspdi::update::prepare(&here, through_xml(&other), "/elsewhere/Other.xml", Vec::new(), &[]).unwrap();
+    assert!(!u.linked);
+    assert_eq!(u.linked_to.as_deref(), Some(PATH));
+}
+
+/// Changes keep their key however often the update is worked out, so a choice survives new
+/// tasks being added meanwhile; an update worked out before the plan changed is refused.
+#[test]
+fn changes_keep_their_keys_and_stale_updates_are_refused() {
+    let mut here = imported();
+    let mut file = here.clone();
+    file.add_task("QA", None);
+    file.add_task("Docs", None);
+    let u = update(&here, &file);
+    let keys: Vec<String> = u.changes.iter().map(|c| c.key.clone()).collect();
+    here.add_task("Meanwhile", None);
+    assert!(here.apply_xml_update(&u, &u.defaults()).is_err(), "worked out before the plan changed");
+    let again = update(&here, &file);
+    assert_eq!(again.changes.iter().map(|c| c.key.clone()).collect::<Vec<_>>(), keys);
+    assert_ne!(again.token(), String::new());
+    assert_eq!(again.token(), update(&here, &file).token());
 }

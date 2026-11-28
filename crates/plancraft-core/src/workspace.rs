@@ -22,7 +22,8 @@ const UNDO_LIMIT: usize = 200;
 /// (Unit tests use a small budget so a small plan exercises the trimming.)
 const UNDO_BUDGET_BYTES: usize = if cfg!(test) { 4 * 1024 * 1024 } else { 256 * 1024 * 1024 };
 
-/// Rough heap size of a project: proportional to its items and text, cheap to compute.
+/// Rough heap size of a project: proportional to its items and text, cheap to compute. The
+/// Project XML link is left out: undo steps share it (`Arc`) rather than copy it.
 fn approx_bytes(p: &Project) -> usize {
     use std::mem::size_of;
     let text = |s: &String| s.len();
@@ -867,7 +868,7 @@ impl Workspace {
         let (mut project, notes) = crate::mspdi::load(&abs)?;
         // Linked to the file, so it can be updated from it later (Update from Project XML).
         let linked = io::canonical(&abs).unwrap_or_else(|_| abs.clone());
-        project.project_xml = Some(crate::mspdi::update::link_for_import(&project, &linked.to_string_lossy()));
+        project.project_xml = Some(std::sync::Arc::new(crate::mspdi::update::link_for_import(&project, &linked.to_string_lossy())));
         Ok(self.add_imported(project, notes, abs))
     }
 

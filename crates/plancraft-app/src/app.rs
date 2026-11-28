@@ -781,10 +781,18 @@ impl PlanCraftApp {
     /// linked to) unless given, reads it without the workspace lock, and opens the window that
     /// lists what it would change.
     fn update_from_mspdi(&mut self, path: Option<PathBuf>) {
-        let Some((handle, linked)) = self.with_doc(|doc, _| (doc.handle, doc.project.project_xml.as_ref().map(|l| PathBuf::from(&l.file))))
+        let Some((handle, shared, linked)) =
+            self.with_doc(|doc, _| (doc.handle, doc.shared.is_some(), doc.project.project_xml.as_ref().map(|l| PathBuf::from(&l.file))))
         else {
             return;
         };
+        if shared {
+            // The link holds a path on this computer, meaningless to the others sharing the plan.
+            return self.st.toast(
+                ToastKind::Warning,
+                "A plan opened from a server can't be updated from a Project XML file. Save a copy of it (File › Save As) and update that.",
+            );
+        }
         let path = match path {
             Some(p) => p,
             None => {
@@ -808,7 +816,12 @@ impl PlanCraftApp {
         };
         let ws = self.ws.clone();
         let ws = lock(&ws);
-        let Some(doc) = ws.index_of(handle).and_then(|i| ws.docs.get(i)) else { return };
+        let active = ws.active_doc().map(|d| d.handle);
+        let Some(doc) = ws.index_of(handle).and_then(|i| ws.docs.get(i)).filter(|d| Some(d.handle) == active) else {
+            return self
+                .st
+                .toast(ToastKind::Warning, "The plan to update was closed or is no longer the active one: nothing was compared.");
+        };
         match dialogs::xml_update::XmlUpdate::new(doc, file, &path.to_string_lossy(), notes) {
             Ok(d) => self.dialogs.xml_update = Some(Bound::new(doc, d)),
             Err(e) => self.st.toast(ToastKind::Error, format!("Could not compare the plan with {}: {e}", path.display())),

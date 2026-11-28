@@ -332,9 +332,10 @@ proptest! {
             Ok(mspdi::from_xml(&mspdi::to_xml(p).0, "x").map_err(TestCaseError::fail)?.0)
         };
         let mut start_plan = through(&demo_project(start()))?;
-        start_plan.project_xml = Some(mspdi::update::link_for_import(&start_plan, PATH));
+        start_plan.project_xml = Some(std::sync::Arc::new(mspdi::update::link_for_import(&start_plan, PATH)));
         let mut here = Document::new(1, start_plan.clone(), None);
         let mut file = Document::new(2, start_plan, None);
+        let file_unchanged = file_ops.is_empty();
         for op in here_ops {
             let _ = here.try_edit("junk", ChangeSource::Agent, |p| apply(p, &op));
         }
@@ -343,6 +344,11 @@ proptest! {
         }
         let file_plan = through(&file.project)?;
         let u = mspdi::update::prepare(&here.project, file_plan.clone(), PATH, Vec::new(), &[]).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        if file_unchanged {
+            // Whatever was changed here, nothing is offered from a file that did not change.
+            let listed: Vec<String> = u.changes.iter().map(|c| format!("{} {:?} {:?}", c.label, c.what, c.origin)).collect();
+            prop_assert!(listed.is_empty(), "the file did not change: {listed:?}");
+        }
         let chosen = if every { u.changes.iter().map(|c| c.index).collect() } else { u.defaults() };
         let applied = here.try_edit("Update from Project XML", ChangeSource::User, |p| p.apply_xml_update(&u, &chosen));
         prop_assert!(applied.is_ok(), "{applied:?}");

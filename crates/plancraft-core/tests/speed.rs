@@ -386,7 +386,7 @@ fn updating_10000_tasks_from_project_xml_is_fast() {
         p.assign(*id, people[i % people.len()], None, None).unwrap();
     }
     let mut here = mspdi::from_xml(&mspdi::to_xml(&p).0, "x").unwrap().0;
-    here.project_xml = Some(mspdi::update::link_for_import(&here, "/plans/big.xml"));
+    here.project_xml = Some(std::sync::Arc::new(mspdi::update::link_for_import(&here, "/plans/big.xml")));
     let mut file = here.clone();
     for id in ids.iter().step_by(10) {
         file.set_duration(*id, 960, false).unwrap();

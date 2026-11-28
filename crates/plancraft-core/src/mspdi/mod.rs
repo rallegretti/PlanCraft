@@ -18,7 +18,7 @@ pub mod update;
 mod write;
 pub mod xml;
 
-pub use update::{Applied, Change, Kind, LinkItem, Origin, Unmatched, Update, What, XmlLink};
+pub use update::{Applied, Change, Kind, Origin, Unmatched, Update, What, XmlLink};
 
 use std::io::Read as _;
 use std::path::Path;
@@ -109,10 +109,8 @@ pub fn from_bytes(bytes: &[u8], fallback_name: &str) -> Result<(Project, Vec<Str
 pub fn load(path: impl AsRef<Path>) -> FileResult<(Project, Vec<String>)> {
     let path = path.as_ref();
     let io_err = |source| FileError::Io { path: path.into(), source };
-    if !std::fs::metadata(path).map_err(io_err)?.is_file() {
-        return Err(io_err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file")));
-    }
-    let file = std::fs::File::open(path).map_err(io_err)?;
+    // Checks the file it opened (not the name), and never blocks on a FIFO swapped in meanwhile.
+    let file = crate::io::open_regular(path, false, crate::io::Links::Follow).map_err(io_err)?;
     let size = file.metadata().map_err(io_err)?.len();
     if size > MAX_FILE_BYTES {
         return Err(FileError::TooLarge { path: path.into(), size });
