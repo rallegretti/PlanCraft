@@ -60,12 +60,19 @@ const FIELD_DIGITS: usize = 4;
 const PRINT_DIGITS: usize = 8;
 const LEVEL_DIGITS: usize = 4;
 
+/// The way links are recorded now (see [`XmlLink::version`]).
+pub const LINK_VERSION: u32 = 1;
+
 /// A plan's link to the Project XML file it was imported or last updated from: what the file
 /// held then, compactly (see [`XmlLink::items`]).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct XmlLink {
     /// The file, as an absolute path.
     pub file: String,
+    /// How the link is recorded ([`LINK_VERSION`]; 0: before items recorded whether the plan
+    /// took them in, which Save Back needs).
+    #[serde(default)]
+    pub version: u32,
     /// When the plan was imported or last updated from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synced: Option<DateTime>,
@@ -177,7 +184,9 @@ impl Base {
         let mut items = HashMap::with_capacity(link.items.len());
         for (key, packed) in &link.items {
             let Some(raw) = hex(packed, 0, ID_DIGITS) else { continue };
-            let (id, taken) = (raw & !NOT_TAKEN, raw & NOT_TAKEN == 0);
+            // A link from before items recorded it claims nothing was left out: it is not
+            // trusted on that (what the plan holds counts as taken in when it is renewed).
+            let (id, taken) = (raw & !NOT_TAKEN, raw & NOT_TAKEN == 0 && link.version >= LINK_VERSION);
             let mut f = HashMap::new();
             let mut at = ID_DIGITS;
             while let (Some(n), Some(print)) = (hex(packed, at, FIELD_DIGITS), hex(packed, at.saturating_add(FIELD_DIGITS), PRINT_DIGITS)) {
@@ -230,7 +239,8 @@ fn pack(path: &str, items: Vec<Packed>, order: &[(u32, u16)]) -> XmlLink {
         packed.insert(key.clone(), text);
     }
     let order: String = order.iter().map(|(id, level)| format!("{id:08x}{level:04x}")).collect();
-    let mut link = XmlLink { file: path.to_string(), synced: Some(crate::dates::now_minute()), fields, items: packed, order };
+    let mut link =
+        XmlLink { file: path.to_string(), version: LINK_VERSION, synced: Some(crate::dates::now_minute()), fields, items: packed, order };
     if link.fields.len() > MAX_LINK_FIELDS || link.bytes() > MAX_LINK_BYTES {
         link.forget();
     }
@@ -420,6 +430,11 @@ impl Update {
     /// The file's plan, in this plan's ids (for showing its values).
     pub fn file_plan(&self) -> &Project {
         &self.state
+    }
+
+    /// Each matched item's key in the link, by kind and the plan's id.
+    pub(super) fn keys(&self) -> &HashMap<(Kind, u32), String> {
+        &self.keys
     }
 
     /// A short text that is the same exactly when the list of changes is (and their file and
@@ -659,7 +674,7 @@ fn first_free(p: &Project, kind: Kind, base: Option<&Base>) -> u32 {
 }
 
 /// The link key of each of a file's items, by kind and id in the file.
-fn file_keys(file: &Project) -> HashMap<(Kind, u32), String> {
+pub(super) fn file_keys(file: &Project) -> HashMap<(Kind, u32), String> {
     let mut keys = HashMap::new();
     for kind in [Kind::Calendar, Kind::CustomField] {
         let mut seen = HashSet::new();
@@ -781,6 +796,23 @@ fn match_items(here: &Project, file: &Project, base: Option<&Base>, pairs: &[(u3
                     m.set(kind, *f, *f);
                 }
             }
+            // Then by outline path, then by name, each the only one on both sides among the items
+            // the link does not know (a task written back from PlanCraft while the plan's link to
+            // the file was undone, or never saved).
+            let unknown_file: HashSet<u32> =
+                file_items.iter().map(|(f, _)| *f).filter(|f| !m.has(kind, *f) && linked(kind, *f).is_none()).collect();
+            let unknown_here: HashSet<u32> = here_names.keys().copied().filter(|h| !known.contains(h) && !used.contains(h)).collect();
+            let only = |list: Vec<(u32, String)>, keep: &HashSet<u32>| {
+                list.into_iter().filter(|(id, n)| keep.contains(id) && !n.is_empty()).collect::<Vec<_>>()
+            };
+            if kind == Kind::Task {
+                let mut paths = HashMap::new();
+                let (hp, fp) = (outline_paths(here, &mut paths), outline_paths(file, &mut paths));
+                let hp: Vec<(u32, u32)> = hp.into_iter().filter(|(id, _)| unknown_here.contains(id)).collect();
+                let fp: Vec<(u32, u32)> = fp.into_iter().filter(|(id, _)| unknown_file.contains(id)).collect();
+                pair_unique(&hp, &fp, &mut m, kind, used);
+            }
+            pair_unique(&only(named(here, kind), &unknown_here), &only(named(file, kind), &unknown_file), &mut m, kind, used);
         }
     } else {
         let file_names = named(file, Kind::Task);
@@ -816,13 +848,17 @@ fn match_items(here: &Project, file: &Project, base: Option<&Base>, pairs: &[(u3
 
     // Assignments: by the task and resource they join.
     let here_pairs: HashMap<(u32, u32), u32> = here.assignments.iter().map(|a| ((a.task.0, a.resource.0), a.id.0)).collect();
+    let here_assignments: HashSet<u32> = here.assignments.iter().map(|a| a.id.0).collect();
     let mut next = first_free(here, Kind::Assignment, base);
     first_new.insert(Kind::Assignment, next);
     let mut used = HashSet::new();
     for a in &file.assignments {
         let pair = (m.get(Kind::Task, a.task.0), m.get(Kind::Resource, a.resource.0));
+        // One the plan does not have keeps the id the link gave it (so it is not new each time).
+        let kept = linked(Kind::Assignment, a.id.0).map(|i| i.id).filter(|id| *id != 0 && !here_assignments.contains(id));
         match here_pairs.get(&pair) {
             Some(id) if used.insert(*id) => m.set(Kind::Assignment, a.id.0, *id),
+            _ if kept.is_some_and(|id| used.insert(id)) => m.set(Kind::Assignment, a.id.0, kept.unwrap_or_default()),
             _ => {
                 m.set(Kind::Assignment, a.id.0, next);
                 next = next.saturating_add(1);
@@ -1279,8 +1315,12 @@ pub(super) struct HereChanges {
 /// Which items the plan changed since `base` recorded the file (as Project XML carries them).
 pub(super) fn here_changes(proj: &Project, base: &Base) -> PlanResult<HereChanges> {
     let top = state(proj)?;
-    let by_id: HashMap<(Kind, u32), &LinkItem> =
-        base.items.iter().filter(|(_, i)| i.id != 0).filter_map(|(k, i)| Kind::of_key(k).map(|kind| ((kind, i.id), i))).collect();
+    let by_id: HashMap<(Kind, u32), &LinkItem> = base
+        .items
+        .iter()
+        .filter(|(_, i)| i.id != 0 && i.taken)
+        .filter_map(|(k, i)| Kind::of_key(k).map(|kind| ((kind, i.id), i)))
+        .collect();
     let mut items = HashSet::new();
     for kind in Kind::LISTS {
         for (id, item) in items_of(&top, kind) {
@@ -1293,6 +1333,72 @@ pub(super) fn here_changes(proj: &Project, base: &Base) -> PlanResult<HereChange
     }
     let plan = base.items.get("plan").is_none_or(|b| !unchanged(&plan_fields(&top), b));
     Ok(HereChanges { items, plan })
+}
+
+/// What a file Save Back wrote gives differently than the plan holds (nothing, when it holds the
+/// plan): every item of the plan must be in it with the values Project XML carries of it (`proj`,
+/// the plan passed through Project XML), in the plan's order and outline, and it must hold no
+/// task or resource the plan does not, except those `uids` says the plan never took in.
+pub(super) fn verify_saved(here: &Project, proj: &Project, file: &Project, uids: &HashMap<String, (u32, bool)>) -> PlanResult<Vec<String>> {
+    let items = uids.iter().map(|(k, (id, taken))| (k.clone(), LinkItem { id: *id, taken: *taken, f: HashMap::new() })).collect();
+    let base = Base { items, order: Vec::new() };
+    let m = match_items(here, file, Some(&base), &[], false);
+    let mut st = file.clone();
+    remap(&mut st, &m.maps);
+    let (ps, fs) = (state(proj)?, state(&st)?);
+    let mut out = Vec::new();
+    let (hp, fp) = (plan_fields(&ps), plan_fields(&fs));
+    for field in hp.keys().chain(fp.keys()).collect::<BTreeSet<_>>() {
+        if hp.get(field) != fp.get(field) {
+            out.push(format!("the plan's {field}"));
+        }
+    }
+    let names = Names::of(here);
+    let plan_ids = |top: &Map<String, Value>, kind: Kind| items_of(top, kind).into_iter().map(|(id, _)| id).collect::<HashSet<u32>>();
+    let (plan_tasks, plan_resources) = (plan_ids(&ps, Kind::Task), plan_ids(&ps, Kind::Resource));
+    for kind in Kind::LISTS {
+        let file_items: HashMap<u32, &Map<String, Value>> = items_of(&fs, kind).into_iter().collect();
+        for (id, item) in items_of(&ps, kind) {
+            let name = label(kind, item, [&names, &names]);
+            match file_items.get(&id) {
+                None => out.push(format!("{} {name} is missing", kind.noun())),
+                Some(f) => {
+                    let (a, b) = (item_fields(kind, item), item_fields(kind, f));
+                    let differ: Vec<&String> =
+                        a.keys().chain(b.keys()).collect::<BTreeSet<_>>().into_iter().filter(|k| a.get(*k) != b.get(*k)).collect();
+                    if !differ.is_empty() {
+                        out.push(format!("{} {name}: {}", kind.noun(), differ.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
+                    }
+                }
+            }
+        }
+        let mine = plan_ids(&ps, kind);
+        for (id, item) in items_of(&fs, kind) {
+            if mine.contains(&id) {
+                continue;
+            }
+            let kept = |k: Kind, i: u32| m.keys.get(&(k, i)).and_then(|key| uids.get(key)).is_some_and(|(_, taken)| !taken);
+            let allowed = match kind {
+                // The file's own calendars and fields stay, used or not.
+                Kind::Calendar | Kind::CustomField | Kind::Plan => true,
+                Kind::Task | Kind::Resource => kept(kind, id),
+                Kind::Assignment => {
+                    let of = |k: &str| item.get(k).and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
+                    !plan_tasks.contains(&of("task")) || !plan_resources.contains(&of("resource"))
+                }
+            };
+            if !allowed {
+                out.push(format!("an extra {} {}", kind.noun(), label(kind, item, [&names, &names])));
+            }
+        }
+    }
+    let seq = |p: &Project, keep: &HashSet<u32>| {
+        p.tasks.iter().filter(|t| keep.contains(&t.id.0)).map(|t| (t.id.0, t.outline_level)).collect::<Vec<_>>()
+    };
+    if seq(proj, &plan_tasks) != seq(&st, &plan_tasks) {
+        out.push("the task order or outline".into());
+    }
+    Ok(out)
 }
 
 /// Reads a Project XML file and works out what updating `here` from it would change. `path`
@@ -1427,11 +1533,20 @@ pub fn apply(p: &mut Project, u: &Update, chosen: &BTreeSet<usize>) -> PlanResul
     }
     let mut st = u.state.clone();
     remap(&mut st, &real);
+    // The counters past every id the plan now uses or the link keeps for items not taken in, so
+    // a new item never takes one of theirs.
+    let past = |ids: &mut u32, used: Option<u32>| *ids = (*ids).max(used.unwrap_or(0));
+    past(&mut p.ids.task, st.tasks.iter().map(|t| t.id.0).max());
+    past(&mut p.ids.resource, st.resources.iter().map(|r| r.id.0).max());
+    past(&mut p.ids.assignment, st.assignments.iter().map(|a| a.id.0).max());
+    past(&mut p.ids.calendar, st.calendars.iter().map(|c| c.id.0).max());
+    past(&mut p.ids.custom_field, st.custom_fields.iter().map(|f| f.id.0).max());
     let id_of = |kind: Kind, id: u32| real.get(kind, id);
     let added_real: HashSet<(Kind, u32)> = added.iter().map(|(k, id)| (*k, id_of(*k, *id))).collect();
     let keys_real: HashMap<(Kind, u32), String> = u.keys.iter().map(|((k, id), key)| ((*k, id_of(*k, *id)), key.clone())).collect();
 
     let mut top = here_top;
+    top.insert("ids".into(), serde_json::to_value(&p.ids).map_err(|e| PlanError::Internal(e.to_string()))?);
     let fs = state(&st)?;
     let mut done = Applied { outline, ..Applied::default() };
     let file_items: HashMap<(Kind, u32), &Map<String, Value>> =

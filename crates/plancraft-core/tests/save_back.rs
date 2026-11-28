@@ -250,11 +250,11 @@ fn a_file_changed_in_project_must_be_taken_in_first() {
     let p = imported(&xml);
     let changed = xml.replace("<Name>Market research</Name>", "<Name>Research</Name>");
     let e = save_back::prepare(&p, PATH, changed.as_bytes()).unwrap_err();
-    assert!(e.contains("update from it first"), "{e}");
+    assert!(e.update_first && e.message.contains("update from it first"), "{e}");
     let mut unlinked = p.clone();
     unlinked.project_xml = None;
     let e = save_back::prepare(&unlinked, PATH, xml.as_bytes()).unwrap_err();
-    assert!(e.contains("isn't linked"), "{e}");
+    assert!(e.message.contains("isn't linked"), "{e}");
 }
 
 #[test]
@@ -301,7 +301,7 @@ fn writing_refuses_a_file_changed_since_it_was_read_and_links_the_target() {
     let sb = save_back::prepare_file(&p).unwrap();
     std::fs::write(&source, xml.replace("Spec", "Spec2")).unwrap();
     let e = save_back::write(&sb, &source).unwrap_err();
-    assert!(e.contains("changed since"), "{e}");
+    assert!(e.message.contains("changed the file since"), "{e}");
     std::fs::write(&source, &xml).unwrap();
     let target = dir.path().join("Launch (updated).xml");
     save_back::write(&sb, &target).unwrap();

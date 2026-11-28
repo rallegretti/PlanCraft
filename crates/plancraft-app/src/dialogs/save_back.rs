@@ -3,7 +3,7 @@
 //! `plancraft_core::mspdi::save_back`).
 
 use egui::{Context, RichText};
-use plancraft_core::mspdi::save_back::SaveBack;
+use plancraft_core::mspdi::save_back::{Refused, SaveBack};
 use plancraft_core::mspdi::update::{self, Kind, What};
 use plancraft_core::workspace::Document;
 
@@ -13,19 +13,19 @@ use crate::theme;
 pub enum Outcome {
     Open,
     Closed,
-    /// Write into the linked file (`None`) or ask for another file to write (`Some(())`).
+    /// Write: into the linked file, or (`elsewhere`) into a file the person picks.
     Save {
         elsewhere: bool,
     },
     /// Work it out again (the plan changed).
     Refresh,
-    /// Update from the file first (it changed in Project).
-    UpdateFirst(std::path::PathBuf),
+    /// Update from the file first: the linked one, or (`None`) one the person picks.
+    UpdateFirst(Option<std::path::PathBuf>),
 }
 
 pub struct SaveBackWindow {
     /// The Save Back worked out, or why it can't be.
-    pub result: Result<SaveBack, String>,
+    pub result: Result<SaveBack, Refused>,
     /// The file the plan is linked to.
     pub file: String,
     /// The plan revision it was worked out for.
@@ -56,15 +56,15 @@ impl SaveBackWindow {
                 let pal = theme::pal();
                 ui.label(RichText::new(format!("Write the plan's changes into {name}")).strong());
                 ui.label(
-                    RichText::new(
-                        "Only the tasks, resources, assignments and calendars the plan changed are rewritten, and only the values PlanCraft keeps. Everything else in the file stays as it is.",
-                    )
+                    RichText::new(format!(
+                        "Save Back replaces {name}: only the tasks, resources, assignments and calendars the plan changed are rewritten, and only the values PlanCraft keeps; everything else in the file stays as it is. If the file is open in Microsoft Project, close it there first, and open it again afterwards."
+                    ))
                     .small()
                     .color(pal.TEXT_WEAK),
                 );
                 if stale {
                     ui.horizontal(|ui| {
-                        ui.colored_label(pal.WARN, "The plan changed since this was worked out.");
+                        ui.colored_label(pal.WARN, "The plan changed since this list was made.");
                         if ui.button("Refresh").clicked() {
                             outcome = Outcome::Refresh;
                         }
@@ -74,26 +74,43 @@ impl SaveBackWindow {
                 match &self.result {
                     Err(why) => {
                         ui.colored_label(pal.ERROR, format!("Can't save back: {why}."));
-                        if why.contains("update from it first") {
-                            ui.horizontal(|ui| {
-                                if ui.button("Update from It First…").clicked() {
-                                    outcome = Outcome::UpdateFirst(std::path::PathBuf::from(&self.file));
+                        ui.horizontal(|ui| {
+                            if why.update_first {
+                                let exists = std::path::Path::new(&self.file).is_file();
+                                let label = if exists { "Update from It First…" } else { "Update from the File…" };
+                                let tip = if exists {
+                                    format!("Takes in what changed in {name}; then Save Back can write it")
+                                } else {
+                                    format!("{name} isn't where the plan last found it: pick it where it is now")
+                                };
+                                if ui.button(label).on_hover_text(tip).clicked() {
+                                    outcome = Outcome::UpdateFirst(exists.then(|| std::path::PathBuf::from(&self.file)));
                                 }
-                                if ui.button("Close").clicked() {
-                                    outcome = Outcome::Closed;
-                                }
-                            });
-                        } else if ui.button("Close").clicked() {
+                            }
+                            if ui.button("Close").clicked() {
+                                outcome = Outcome::Closed;
+                            }
+                        });
+                    }
+                    Ok(sb) if !sb.read_back.is_empty() => {
+                        ui.colored_label(
+                            pal.ERROR,
+                            format!(
+                                "PlanCraft can't save this back safely: the file would not hold what the plan does ({}). Nothing was written. Please report this; meanwhile, Export Microsoft Project XML writes a new file.",
+                                sb.read_back.join("; ")
+                            ),
+                        );
+                        if ui.button("Close").clicked() {
+                            outcome = Outcome::Closed;
+                        }
+                    }
+                    Ok(sb) if sb.changes().is_empty() => {
+                        ui.label(format!("Nothing to save back: {name} already holds what the plan holds."));
+                        if ui.button("Close").clicked() {
                             outcome = Outcome::Closed;
                         }
                     }
                     Ok(sb) => {
-                        if !sb.read_back.is_empty() {
-                            ui.colored_label(
-                                pal.WARN,
-                                format!("Some values would read back differently from the file: {}", sb.read_back.join("; ")),
-                            );
-                        }
                         if !sb.notes.is_empty() {
                             egui::CollapsingHeader::new(format!("What Project XML has no place for ({})", sb.notes.len()))
                                 .id_salt("save_back_notes")
@@ -109,10 +126,9 @@ impl SaveBackWindow {
                         ui.separator();
                         ui.horizontal(|ui| {
                             let ready = !stale;
-                            let label = if sb.changes().is_empty() { "Save Back (Nothing Changes)" } else { "Save Back" };
                             if ui
-                                .add_enabled(ready, egui::Button::new(label))
-                                .on_hover_text(format!("Writes {name}, then links the plan to it as written"))
+                                .add_enabled(ready, egui::Button::new("Save Back"))
+                                .on_hover_text(format!("Replaces {name} with these changes, then links the plan to it as written"))
                                 .on_disabled_hover_text("Refresh first")
                                 .clicked()
                             {
@@ -120,7 +136,8 @@ impl SaveBackWindow {
                             }
                             if ui
                                 .add_enabled(ready, egui::Button::new("Save to Another File…"))
-                                .on_hover_text(format!("Writes the result to a file you choose, leaving {name} as it is"))
+                                .on_hover_text(format!("Writes the result to a file you choose and links the plan to that file; {name} stays as it is"))
+                                .on_disabled_hover_text("Refresh first")
                                 .clicked()
                             {
                                 outcome = Outcome::Save { elsewhere: true };
@@ -142,10 +159,6 @@ impl SaveBackWindow {
 /// What changes in the file, a row each: the item, what changes, the file now and after saving.
 fn list(ui: &mut egui::Ui, sb: &SaveBack, screen_height: f32) {
     let changes = sb.changes();
-    if changes.is_empty() {
-        ui.label("The file already holds what the plan holds: saving back changes nothing in it.");
-        return;
-    }
     ui.label(format!("{} in the file:", if changes.len() == 1 { "1 change".to_string() } else { format!("{} changes", changes.len()) }));
     let row = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
     let rest = (ui.available_width() - 24.0).max(400.0);
@@ -201,9 +214,9 @@ fn texts(c: &update::Change, sb: &SaveBack) -> [String; 4] {
             update::shown(field, c.here.as_ref(), sb.file_now()),
             update::shown(field, c.file.as_ref(), sb.file_after()),
         ),
-        What::Added => ("Added".into(), "(not in the file)".into(), "added".into()),
-        What::Removed => ("Deleted".into(), "in the file".into(), "(deleted)".into()),
-        What::Outline { moved } => ("Order and outline".into(), "the file's order".into(), format!("the plan's order ({moved} moved)")),
+        What::Added => ("Added".into(), "(not in the file)".into(), "Added".into()),
+        What::Removed => ("Deleted".into(), "In the file".into(), "(deleted)".into()),
+        What::Outline { moved } => ("Order and outline".into(), "The file's order".into(), format!("The plan's order ({moved} moved)")),
     };
     [item, what, now, after]
 }

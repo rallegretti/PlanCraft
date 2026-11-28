@@ -832,6 +832,8 @@ impl PlanCraftApp {
     /// the file it is linked to changes there (reading the file and working it out without the
     /// workspace lock), and opens the window that lists it.
     fn save_back_mspdi(&mut self) {
+        use plancraft_core::mspdi::save_back;
+        self.dialogs.save_back = None;
         let Some((handle, shared, linked, project, revision)) = self.with_doc(|doc, _| {
             (doc.handle, doc.shared.is_some(), doc.project.project_xml.as_ref().map(|l| l.file.clone()), doc.project.clone(), doc.revision)
         }) else {
@@ -849,17 +851,17 @@ impl PlanCraftApp {
                 "This plan isn't linked to a Microsoft Project XML file. Open the .xml file in PlanCraft, or update this plan from it, and it is linked.",
             );
         };
-        let result = plancraft_core::mspdi::save_back::read_file(std::path::Path::new(&file))
-            .and_then(|bytes| plancraft_core::mspdi::save_back::prepare(&project, &file, &bytes));
+        let result = save_back::prepare_file(&project);
         self.dialogs.save_back =
             Some(dialogs::Bound { doc: handle, dialog: dialogs::save_back::SaveBackWindow { result, file, revision } });
     }
 
     /// Writes a Save Back worked out in its window (to the linked file, or one the person picks),
-    /// then links the plan to the file as written.
+    /// then links the plan to the file as written. The plan and the file are checked again first.
     fn write_save_back(&mut self, elsewhere: bool) {
+        use plancraft_core::mspdi::save_back;
         let Some(b) = self.dialogs.save_back.as_ref() else { return };
-        let (handle, linked) = (b.doc, b.dialog.file.clone());
+        let (handle, linked, revision) = (b.doc, b.dialog.file.clone(), b.dialog.revision);
         let Ok(sb) = b.dialog.result.clone() else { return };
         let target = if elsewhere {
             let ext = plancraft_core::mspdi::EXTENSION;
@@ -883,7 +885,22 @@ impl PlanCraftApp {
         } else {
             PathBuf::from(&linked)
         };
-        if let Err(e) = plancraft_core::mspdi::save_back::write(&sb, &target) {
+        // The plan as it was worked out for (agents may have changed it meanwhile).
+        let unchanged = {
+            let ws = self.ws.clone();
+            let ws = lock(&ws);
+            ws.index_of(handle).and_then(|i| ws.docs.get(i)).is_some_and(|d| d.revision == revision && sb.worked_out_for(&d.project))
+        };
+        if !unchanged {
+            self.st.toast(ToastKind::Warning, "The plan changed meanwhile: check what Save Back changes again.");
+            return self.save_back_mspdi();
+        }
+        if let Err(e) = save_back::write(&sb, &target) {
+            if e.update_first {
+                // Changed in Project meanwhile: the window says so, with a way on.
+                self.save_back_mspdi();
+                return;
+            }
             return self.st.toast(ToastKind::Error, format!("Could not save back: {e}"));
         }
         let target_text = plancraft_core::io::canonical(&target).unwrap_or_else(|_| target.clone()).to_string_lossy().into_owned();
@@ -899,7 +916,10 @@ impl PlanCraftApp {
         match linked_now {
             Some(Ok(())) => {
                 let n = sb.changes().len();
-                let done = format!("Saved back to {name}: {}", if n == 1 { "1 change".to_string() } else { format!("{n} changes") });
+                let done = format!(
+                    "Saved back to {name}: {}. Save the plan to keep it linked to the file as written.",
+                    if n == 1 { "1 change".to_string() } else { format!("{n} changes") }
+                );
                 self.set_status(done.clone());
                 self.st.toast(ToastKind::Success, done);
             }
@@ -3136,7 +3156,7 @@ impl PlanCraftApp {
             Some(dialogs::save_back::Outcome::Refresh) => self.save_back_mspdi(),
             Some(dialogs::save_back::Outcome::UpdateFirst(path)) => {
                 self.dialogs.save_back = None;
-                self.update_from_mspdi(Some(path));
+                self.update_from_mspdi(path);
             }
             Some(dialogs::save_back::Outcome::Save { elsewhere }) => self.write_save_back(elsewhere),
         }
@@ -3496,11 +3516,39 @@ mod ui_tests {
         let project = lock(&h.state().ws).active_doc().unwrap().project.clone();
         let u = plancraft_core::mspdi::update::prepare_file(&project, &path, &[]).unwrap();
         assert!(u.linked && u.changes.is_empty(), "linked to the file as written");
-        // Changed in Project since: refused, with a way to update first.
-        std::fs::write(&path, written.replace("<Name>Beta ready</Name>", "<Name>Beta</Name>")).unwrap();
+        // Nothing changed since: nothing to write, only Close.
         h.state_mut().exec(&ctx, Command::SaveBackMspdi);
         h.run_steps(2);
+        assert!(h.query_all_by_label_contains("Nothing to save back").next().is_some());
+        assert!(h.query_by_label("Save Back").is_none());
+        h.get_by_label("Close").click();
+        h.run_steps(2);
+        // The plan changes while the window is open: Refresh, and Save Back waits for it.
+        let rename = |h: &mut Harness<'static, PlanCraftApp>, name: &str| {
+            let ws = h.state().ws.clone();
+            let mut ws = lock(&ws);
+            let doc = ws.active_doc_mut().unwrap();
+            let name = name.to_string();
+            doc.edit("Rename", |p| p.tasks.iter_mut().find(|t| t.id == id).unwrap().name = name).unwrap();
+        };
+        rename(&mut h, "Market review");
+        h.state_mut().exec(&ctx, Command::SaveBackMspdi);
+        h.run_steps(2);
+        rename(&mut h, "Market review 2");
+        h.run_steps(2);
+        assert!(h.query_by_label("Refresh").is_some(), "the list is out of date");
+        h.get_by_label("Save Back").click();
+        h.run_steps(2);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), written, "nothing written from an out-of-date list");
+        h.get_by_label("Refresh").click();
+        h.run_steps(2);
+        // Changed in Project while the window is open: the write is refused, and the window
+        // offers to update first.
+        std::fs::write(&path, written.replace("<Name>Beta ready</Name>", "<Name>Beta</Name>")).unwrap();
+        h.get_by_label("Save Back").click();
+        h.run_steps(2);
         assert!(h.query_by_label("Update from It First…").is_some());
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("Market review 2"), "not written over Project's change");
         h.get_by_label("Update from It First…").click();
         h.run_steps(2);
         assert!(h.state().dialogs.save_back.is_none() && h.state().dialogs.xml_update.is_some(), "the update window instead");

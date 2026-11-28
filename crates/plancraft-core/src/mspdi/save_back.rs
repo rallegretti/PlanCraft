@@ -25,7 +25,6 @@ use quick_xml::events::Event;
 use super::update::{self, Base, Kind, Maps};
 use super::write::Numbering;
 use super::{codes, xml};
-use crate::ids::IdCounters;
 use crate::model::Project;
 
 // ---------------------------------------------------------------------------
@@ -433,9 +432,6 @@ const TASK_OWNED: &[&str] = &[
     "Baseline",
 ];
 
-/// What every task record gets, changed or not: its place.
-const TASK_PLACE: &[&str] = &["ID", "OutlineNumber", "OutlineLevel"];
-
 const RESOURCE_OWNED: &[&str] = &[
     "ID",
     "Name",
@@ -495,18 +491,23 @@ impl Node {
     fn int(&self, name: &str) -> Option<i64> {
         self.value(name).and_then(|v| v.parse().ok())
     }
+    fn flag(&self, name: &str) -> Option<bool> {
+        self.value(name).map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    }
 }
 
 /// Elements kept: the root, its children, records, their children and theirs.
 const KEPT_DEPTH: usize = 5;
 
-/// Reads the outline of an MSPDI document (bounded as the importer is).
-fn outline(text: &str) -> Result<Node, String> {
+/// The outline of an MSPDI document (bounded as the importer is), and whether any element it
+/// keeps is written with a namespace prefix (Save Back writes names without one).
+fn outline(text: &str) -> Result<(Node, bool), String> {
     let mut reader = Reader::from_str(text);
     reader.config_mut().check_end_names = true;
     let mut stack: Vec<Node> = Vec::new();
     let mut depth = 0usize;
     let mut total = 0usize;
+    let mut prefixed = false;
     let mut root: Option<Node> = None;
     let at = |r: &Reader<&[u8]>| usize::try_from(r.buffer_position()).unwrap_or(usize::MAX);
     loop {
@@ -534,6 +535,7 @@ fn outline(text: &str) -> Result<Node, String> {
                 }
             }
             if depth < KEPT_DEPTH {
+                prefixed |= e.name().prefix().is_some();
                 let node = Node { name, outer: before..after, inner: after..after, ..Node::default() };
                 if empty {
                     if let Some(parent) = stack.last_mut() {
@@ -563,9 +565,7 @@ fn outline(text: &str) -> Result<Node, String> {
                     node.inner.end = before;
                     node.outer.end = after;
                     match stack.last_mut() {
-                        Some(parent) => {
-                            parent.children.push(node);
-                        }
+                        Some(parent) => parent.children.push(node),
                         None => root = Some(node),
                     }
                 }
@@ -585,7 +585,8 @@ fn outline(text: &str) -> Result<Node, String> {
             _ => {}
         }
     }
-    root.ok_or_else(|| "the file ended before the end of the Project element".into())
+    let root = root.ok_or("the file ended before the end of the Project element")?;
+    Ok((root, prefixed))
 }
 
 fn append(stack: &mut [Node], s: &str) -> Result<(), String> {
@@ -656,12 +657,12 @@ impl Rec {
         Rec { parts, raw: None }
     }
 
-    /// Sets the value `name`: in place in the file's text when it has the element, else where
-    /// the schema puts it (the record is then written from its parts).
+    /// Sets the value `name` (as text, exactly): in place in the file's text when it has the
+    /// element, else where the schema puts it (the record is then written from its parts).
     fn set(&mut self, name: &str, v: impl std::fmt::Display, order: &[&str]) {
         let leaf = Part::leaf(name, v);
         match self.parts.iter_mut().find(|p| p.name == name) {
-            Some(p) if same_value(&p.text, &leaf.text) => {}
+            Some(p) if p.text == leaf.text => {}
             Some(p) => {
                 self.raw = match &self.raw {
                     Some(raw) if raw.matches(&p.xml).count() == 1 => Some(raw.replacen(&p.xml, &leaf.xml, 1)),
@@ -674,6 +675,27 @@ impl Rec {
                 self.raw = None;
             }
         }
+    }
+}
+
+impl Rec {
+    /// Takes out the parts `gone` picks: from the file's text in place when each is there once,
+    /// else the record is written from its parts.
+    fn drop_parts(&mut self, gone: &dyn Fn(&Part) -> bool) {
+        if !self.parts.iter().any(gone) {
+            return;
+        }
+        if let Some(raw) = &mut self.raw {
+            for p in self.parts.iter().filter(|p| gone(p)) {
+                if raw.matches(&p.xml).count() == 1 {
+                    *raw = raw.replacen(&p.xml, "", 1);
+                } else {
+                    self.raw = None;
+                    break;
+                }
+            }
+        }
+        self.parts.retain(|p| !gone(p));
     }
 }
 
@@ -791,9 +813,88 @@ fn records(text: &str, root: &Node, collection: &str) -> Vec<(i64, Rec)> {
     c.children.iter().map(|r| (r.int("UID").unwrap_or(-1), Rec::of(text, r))).collect()
 }
 
+/// Whether the importer reads a task record as a task (blank rows and the project summary task
+/// are not).
+fn is_task(n: &Node) -> bool {
+    n.flag("IsNull") != Some(true)
+        && match n.int("OutlineLevel") {
+            Some(level) => level > 0,
+            None => n.int("UID") != Some(0),
+        }
+}
+
+/// Whether the importer reads a resource record as a resource.
+fn is_resource(n: &Node) -> bool {
+    n.flag("IsNull") != Some(true) && !(n.int("UID") == Some(0) && n.value("Name").is_none_or(str::is_empty))
+}
+
+/// Whether every task and resource the importer reads has its own unique id, so the plan's link
+/// (which names them by the ids the import gave them) names them by their unique ids.
+fn ids_are_unique_ids(root: &Node) -> bool {
+    let ok = |collection: &str, read: &dyn Fn(&Node) -> bool| {
+        let mut seen = HashSet::new();
+        root.child(collection).is_none_or(|c| {
+            c.children.iter().filter(|n| read(n)).all(|n| {
+                n.int("UID").and_then(|u| u32::try_from(u).ok()).is_some_and(|u| (1..=crate::limits::MAX_ID).contains(&u) && seen.insert(u))
+            })
+        })
+    };
+    ok("Tasks", &is_task) && ok("Resources", &is_resource)
+}
+
+/// Outline numbers (`1`, `1.2`, `1.2.1`) for records of these outline levels, in order.
+fn outline_numbers(levels: &[i64]) -> Vec<String> {
+    let mut counters: Vec<u64> = Vec::new();
+    levels
+        .iter()
+        .map(|level| {
+            let depth = usize::try_from((*level).max(1)).unwrap_or(1).min(crate::limits::MAX_OUTLINE_LEVEL.into());
+            counters.truncate(depth);
+            while counters.len() < depth {
+                counters.push(0);
+            }
+            if let Some(last) = counters.last_mut() {
+                *last = last.saturating_add(1);
+            }
+            counters.iter().map(u64::to_string).collect::<Vec<_>>().join(".")
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Saving back
 // ---------------------------------------------------------------------------
+
+/// Why Save Back can't be done.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Refused {
+    pub message: String,
+    /// The file has changes not taken in yet, or the link must be made again: updating from the
+    /// file first makes Save Back possible.
+    pub update_first: bool,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<String> for Refused {
+    fn from(message: String) -> Self {
+        Refused { message, update_first: false }
+    }
+}
+
+impl From<&str> for Refused {
+    fn from(message: &str) -> Self {
+        Refused { message: message.to_string(), update_first: false }
+    }
+}
+
+fn update_first(message: impl Into<String>) -> Refused {
+    Refused { message: message.into(), update_first: true }
+}
 
 /// A Save Back worked out: what the file will hold, and what changes in it.
 #[derive(Clone, Debug)]
@@ -807,16 +908,16 @@ pub struct SaveBack {
     before: Project,
     /// What Project XML has no place for (left out of the file).
     pub notes: Vec<String>,
-    /// Values the file, read back, would give differently than the plan holds them (should be
-    /// none).
+    /// What the file, read back, would give differently than the plan holds it: Save Back is
+    /// not offered unless this is empty.
     pub read_back: Vec<String>,
     /// The file as it will be written.
     pub xml: String,
     link: super::XmlLink,
     /// A fingerprint of the file as read: the write is refused if it changed since.
     read: u64,
-    /// The plan's id counters when worked out (linking a plan that changed since is refused).
-    ids: IdCounters,
+    /// A fingerprint of the plan worked out for: linking a plan that changed since is refused.
+    plan: u64,
 }
 
 impl SaveBack {
@@ -824,6 +925,7 @@ impl SaveBack {
     pub fn file_now(&self) -> &Project {
         &self.before
     }
+
     /// The file once saved, read (the values `Change::file` refers to).
     pub fn file_after(&self) -> &Project {
         self.diff.file_plan()
@@ -834,10 +936,15 @@ impl SaveBack {
         &self.diff.changes
     }
 
-    /// Whether it was worked out for `p` as it is (the plan has not changed since in a way that
-    /// matters to linking it).
+    /// Whether it was worked out for `p` as it is now.
     pub fn worked_out_for(&self, p: &Project) -> bool {
-        p.ids == self.ids
+        plan_print(p) == self.plan
+    }
+
+    /// A short text naming this Save Back (the plan and the file it was worked out from), so a
+    /// choice made from a preview can be checked against the write.
+    pub fn token(&self) -> String {
+        format!("{:016x}{:016x}", self.plan, self.read)
     }
 }
 
@@ -850,60 +957,88 @@ fn fnv(bytes: &[u8]) -> u64 {
     h
 }
 
+/// A fingerprint of a plan as saved (its values, schedule aside, and its link).
+fn plan_print(p: &Project) -> u64 {
+    let mut q = p.clone();
+    q.sched = Default::default();
+    for t in &mut q.tasks {
+        t.sched = Default::default();
+    }
+    fnv(&serde_json::to_vec(&q).unwrap_or_default())
+}
+
 fn plural(n: usize, one: &str, many: &str) -> String {
     if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
 }
 
 /// The text before the root element, declaring UTF-8 (the file is written in UTF-8 whatever it
-/// was read in).
+/// was read in). The declaration's `encoding` may have spaces around its `=`.
 fn prolog(text: &str) -> String {
-    let lower = text.to_ascii_lowercase();
-    let Some(at) = lower.find("encoding=") else { return text.to_string() };
-    let quote_at = at.saturating_add("encoding=".len());
-    let Some(q) = text.get(quote_at..quote_at.saturating_add(1)) else { return text.to_string() };
-    if q != "\"" && q != "'" {
-        return text.to_string();
-    }
-    let rest = text.get(quote_at.saturating_add(1)..).unwrap_or_default();
-    let Some(end) = rest.find(q) else { return text.to_string() };
-    let (Some(head), Some(tail)) = (text.get(..quote_at), rest.get(end..)) else { return text.to_string() };
-    format!("{head}{q}UTF-8{tail}")
+    let utf8 = || -> Option<String> {
+        let decl = text.get(..text.find("?>")?)?;
+        let bytes = decl.as_bytes();
+        let mut i = decl.find("encoding")?.checked_add("encoding".len())?;
+        let skip = |i: &mut usize| {
+            while bytes.get(*i).is_some_and(u8::is_ascii_whitespace) {
+                *i = i.saturating_add(1);
+            }
+        };
+        skip(&mut i);
+        if bytes.get(i) != Some(&b'=') {
+            return None;
+        }
+        i = i.saturating_add(1);
+        skip(&mut i);
+        let q = *bytes.get(i).filter(|q| **q == b'"' || **q == b'\'')?;
+        let start = i.saturating_add(1);
+        let end = start.checked_add(decl.get(start..)?.find(char::from(q))?)?;
+        Some(format!("{}UTF-8{}", text.get(..start)?, text.get(end..)?))
+    };
+    utf8().unwrap_or_else(|| text.to_string())
 }
 
 /// Works out writing `here` back into the Project XML file it is linked to (`source`, read as
-/// `bytes`). Refused, with the reason, when the plan is not linked to the file or the file
-/// changed since the plan was last updated from it.
-pub fn prepare(here: &Project, source: &str, bytes: &[u8]) -> Result<SaveBack, String> {
+/// `bytes`). Refused, with the reason, when the plan is not linked to the file, the file changed
+/// since the plan was last updated from it, or the file is one Save Back can't write safely.
+pub fn prepare(here: &Project, source: &str, bytes: &[u8]) -> Result<SaveBack, Refused> {
     let text = super::decode(bytes).ok_or("the file is not UTF-8 or UTF-16 text")?;
     let text = text.trim_start_matches('\u{feff}').to_string();
+    let (root, prefixed) = outline(&text)?;
+    if prefixed {
+        return Err("the file writes its element names with a namespace prefix, which Save Back does not write; save it from Project again, or export instead".into());
+    }
+    if !ids_are_unique_ids(&root) {
+        return Err("some tasks or resources in the file have no unique ID of their own (a missing, repeated or zero UID), so Save Back can't tell them apart safely; export instead".into());
+    }
     let (file, file_notes) = super::from_xml(&text, &here.name)?;
+    let link = here
+        .project_xml
+        .as_deref()
+        .ok_or_else(|| update_first("the plan isn't linked to this file: update from it first (that links it)"))?;
+    if link.version < update::LINK_VERSION {
+        return Err(update_first(
+            "the plan's link to this file was made by an earlier PlanCraft: update from the file first (that renews it)",
+        ));
+    }
     // The plan passed through Project XML once (the slow part), for every comparison below.
     let proj = update::projection(here).map_err(|e| e.to_string())?;
     let u = update::prepare_in(here, &proj, file.clone(), source, file_notes, &[]).map_err(|e| e.to_string())?;
     if !u.linked {
-        return Err("the plan isn't linked to this file: update from it first (that links it), so Save Back knows which of its items are the plan's".into());
+        return Err(update_first("the plan isn't linked to this file: update from it first (that links it)"));
     }
     if !u.changes.is_empty() {
-        return Err(format!(
+        return Err(update_first(format!(
             "the file changed in Project since the plan was last updated from it ({}): update from it first, so those changes aren't overwritten",
             plural(u.changes.len(), "change", "changes")
-        ));
+        )));
     }
-    let link = here.project_xml.as_deref().ok_or("the plan isn't linked to a Project XML file")?;
     let base = Base::read(link);
     let changed = update::here_changes(&proj, &base).map_err(|e| e.to_string())?;
-    let root = outline(&text)?;
 
-    // The file's numbering of the plan's items, and fresh numbers for the plan's new ones.
-    let key_id = |prefix: &str| {
-        base.items
-            .iter()
-            .filter_map(|(k, i)| Some((k.strip_prefix(prefix)?.parse::<i64>().ok()?, i)))
-            .map(|(uid, i)| (i.id, (uid, i.taken)))
-            .collect::<Vec<_>>()
-    };
-    let plan_tasks: HashSet<u32> = here.tasks.iter().map(|t| t.id.0).collect();
-    let plan_resources: HashSet<u32> = here.resources.iter().map(|r| r.id.0).collect();
+    // The file's numbering of the plan's items (through the update's matching, so an item the
+    // link does not know but the file has is the same), and fresh numbers for the plan's new ones.
+    let keys = u.keys();
+    let file_id = |kind: Kind, id: u32, prefix: &str| -> Option<i64> { keys.get(&(kind, id))?.strip_prefix(prefix)?.parse().ok() };
     let file_tasks = records(&text, &root, "Tasks");
     let file_resources = records(&text, &root, "Resources");
     let file_assignments = records(&text, &root, "Assignments");
@@ -911,26 +1046,27 @@ pub fn prepare(here: &Project, source: &str, bytes: &[u8]) -> Result<SaveBack, S
     let mut maps = Maps::default();
     let mut uid_of_task: HashMap<u32, i64> = HashMap::new();
     let mut uid_of_resource: HashMap<u32, i64> = HashMap::new();
+    let plan_task_ids: Vec<u32> = here.tasks.iter().map(|t| t.id.0).collect();
+    let plan_resource_ids: Vec<u32> = here.resources.iter().map(|r| r.id.0).collect();
     for (kind, prefix, plan, file_recs, uid_of) in [
-        (Kind::Task, "task:", &plan_tasks, &file_tasks, &mut uid_of_task),
-        (Kind::Resource, "resource:", &plan_resources, &file_resources, &mut uid_of_resource),
+        (Kind::Task, "task:", &plan_task_ids, &file_tasks, &mut uid_of_task),
+        (Kind::Resource, "resource:", &plan_resource_ids, &file_resources, &mut uid_of_resource),
     ] {
-        for (id, (uid, taken)) in key_id(prefix) {
-            if taken && plan.contains(&id) {
-                uid_of.insert(id, uid);
-            }
-        }
-        let mut next = file_recs.iter().map(|(u, _)| *u).chain(uid_of.values().copied()).max().unwrap_or(0).max(0);
-        let mut ids: Vec<u32> = plan.iter().copied().filter(|id| !uid_of.contains_key(id)).collect();
-        ids.sort_unstable();
-        for id in ids {
-            next = next.saturating_add(1);
-            uid_of.insert(id, next);
-        }
-        for (id, uid) in uid_of.iter() {
-            maps.set(kind, *id, u32::try_from(*uid).map_err(|_| "the file's unique ids are out of range")?);
+        let mut next = file_recs.iter().map(|(u, _)| *u).max().unwrap_or(0).max(0);
+        for id in plan {
+            let uid = match file_id(kind, *id, prefix) {
+                Some(uid) if uid > 0 => uid,
+                _ => {
+                    next = next.saturating_add(1);
+                    next
+                }
+            };
+            uid_of.insert(*id, uid);
+            maps.set(kind, *id, u32::try_from(uid).map_err(|_| "the file's unique ids are out of range")?);
         }
     }
+    let task_uids_in_plan: HashSet<i64> = uid_of_task.values().copied().collect();
+    let resource_uids_in_plan: HashSet<i64> = uid_of_resource.values().copied().collect();
     // Assignments: the file's record joining the same task and resource.
     let by_pair: HashMap<(i64, i64), i64> =
         file_assignments.iter().filter_map(|(uid, p)| Some(((int(&p.parts, "TaskUID")?, int(&p.parts, "ResourceUID")?), *uid))).collect();
@@ -948,30 +1084,33 @@ pub fn prepare(here: &Project, source: &str, bytes: &[u8]) -> Result<SaveBack, S
         uid_of_assignment.insert(a.id.0, uid);
         maps.set(Kind::Assignment, a.id.0, u32::try_from(uid).map_err(|_| "the file's unique ids are out of range")?);
     }
-    // Calendars: base calendars by the name the link knows them by; resources' own calendars by
-    // the resource.
-    let is_base = |p: &[Part]| match value(p, "IsBaseCalendar") {
+    // Calendars: the importer numbers base calendars in their order, so the k-th base calendar
+    // record is the one the link key of its import id names.
+    let is_base = |n: &Rec| match value(&n.parts, "IsBaseCalendar") {
         Some(v) => v == "1" || v.eq_ignore_ascii_case("true"),
-        None => int(p, "BaseCalendarUID").is_none_or(|b| b < 0),
+        None => int(&n.parts, "BaseCalendarUID").is_none_or(|b| b < 0),
     };
+    let import_keys = update::file_keys(&file);
+    let base_records: Vec<i64> = file_calendars.iter().filter(|(_, r)| is_base(r)).map(|(u, _)| *u).collect();
+    let record_of_key: HashMap<&String, i64> = base_records
+        .iter()
+        .enumerate()
+        .filter_map(|(k, uid)| Some((import_keys.get(&(Kind::Calendar, u32::try_from(k.checked_add(1)?).ok()?))?, *uid)))
+        .collect();
     let mut cal_floor = file_calendars.iter().map(|(u, _)| *u).max().unwrap_or(0).max(0);
     let mut uid_of_calendar: HashMap<u32, i64> = HashMap::new();
-    for (uid, p) in file_calendars.iter().filter(|(_, p)| is_base(&p.parts)) {
-        let key = format!("calendar:{}", update::name_in_key(value(&p.parts, "Name").unwrap_or_default()));
-        if let Some(i) = base.items.get(&key).filter(|i| i.taken && here.calendar(crate::ids::CalendarId(i.id)).is_some()) {
-            uid_of_calendar.entry(i.id).or_insert(*uid);
-        }
-    }
     for c in &here.calendars {
-        if let std::collections::hash_map::Entry::Vacant(e) = uid_of_calendar.entry(c.id.0) {
-            cal_floor = cal_floor.saturating_add(1);
-            e.insert(cal_floor);
-        }
+        let uid = match keys.get(&(Kind::Calendar, c.id.0)).and_then(|k| record_of_key.get(k)) {
+            Some(uid) => *uid,
+            None => {
+                cal_floor = cal_floor.saturating_add(1);
+                cal_floor
+            }
+        };
+        uid_of_calendar.insert(c.id.0, uid);
+        maps.set(Kind::Calendar, c.id.0, u32::try_from(uid).map_err(|_| "the file's calendar ids are out of range")?);
     }
-    for (id, uid) in &uid_of_calendar {
-        maps.set(Kind::Calendar, *id, u32::try_from(*uid).map_err(|_| "the file's calendar ids are out of range")?);
-    }
-    let derived: HashSet<i64> = file_calendars.iter().filter(|(_, p)| !is_base(&p.parts)).map(|(u, _)| *u).collect();
+    let derived: HashSet<i64> = file_calendars.iter().filter(|(_, r)| !is_base(r)).map(|(u, _)| *u).collect();
     let mut numbering = Numbering { calendar_floor: cal_floor, ..Numbering::default() };
     let resource_cal: HashMap<i64, i64> =
         file_resources.iter().filter_map(|(uid, p)| Some((*uid, int(&p.parts, "CalendarUID")?))).collect();
@@ -980,7 +1119,9 @@ pub fn prepare(here: &Project, source: &str, bytes: &[u8]) -> Result<SaveBack, S
             numbering.resource_calendars.insert(r.id, *cal);
         }
     }
-    // Custom fields: the slot the file gives the field the link knows by name.
+    // Custom fields: every slot the file uses (defined, or only holding values), by the name the
+    // importer gives it.
+    let mut slot_names: Vec<(u32, String)> = Vec::new();
     if let Some(defs) = root.child("ExtendedAttributes") {
         for d in &defs.children {
             let Some(fid) = d.int("FieldID").and_then(|f| u32::try_from(f).ok()) else { continue };
@@ -991,36 +1132,62 @@ pub fn prepare(here: &Project, source: &str, bytes: &[u8]) -> Result<SaveBack, S
                 .flatten()
                 .find(|n| !n.is_empty())
                 .map_or_else(|| slot.field_name(), str::to_string);
-            let key = format!("field:{}", update::name_in_key(&name));
-            if let Some(i) = base.items.get(&key).filter(|i| i.taken)
-                && let Some(f) = here.custom_fields.iter().find(|f| f.id.0 == i.id)
-            {
-                numbering.fields.insert(f.id, fid);
+            slot_names.push((fid, name));
+        }
+    }
+    for collection in ["Tasks", "Resources", "Assignments"] {
+        for r in root.child(collection).map(|c| c.children.as_slice()).unwrap_or_default() {
+            for ea in r.children.iter().filter(|c| c.name == "ExtendedAttribute") {
+                let Some(fid) = ea.int("FieldID").and_then(|f| u32::try_from(f).ok()) else { continue };
+                if numbering.fields_used.insert(fid)
+                    && let Some(slot) = codes::slot_of(fid)
+                {
+                    slot_names.push((fid, slot.field_name()));
+                }
             }
         }
     }
+    for f in &here.custom_fields {
+        let Some(key) = keys.get(&(Kind::CustomField, f.id.0)) else { continue };
+        if let Some((fid, _)) = slot_names.iter().find(|(_, n)| format!("field:{}", update::name_in_key(n)) == *key) {
+            numbering.fields.insert(f.id, *fid);
+        }
+    }
+    // Fields the plan took in and has since deleted: gone from the file too (definition and values).
+    let plan_fields: HashSet<u32> = here.custom_fields.iter().map(|f| f.id.0).collect();
+    let fields_removed: HashSet<String> = slot_names
+        .iter()
+        .filter(|(_, n)| {
+            base.items.get(&format!("field:{}", update::name_in_key(n))).is_some_and(|i| i.taken && !plan_fields.contains(&i.id))
+        })
+        .map(|(fid, _)| fid.to_string())
+        .collect();
+    let removed_value = |p: &Part| p.name == "ExtendedAttribute" && p.field("FieldID").is_some_and(|f| fields_removed.contains(f));
 
     // The plan in the file's numbering, written as Project XML.
     let mut numbered = here.clone();
     numbered.project_xml = None;
     update::remap(&mut numbered, &maps);
     let (new_text, notes) = super::write::export_with(&numbered, &numbering);
-    let new_root = outline(&new_text)?;
+    let (new_root, _) = outline(&new_text)?;
 
-    // Which records the plan changed, by the file's unique ids.
-    let uid = |kind: Kind, id: u32| -> Option<i64> {
-        match kind {
-            Kind::Task => uid_of_task.get(&id).copied(),
-            Kind::Resource => uid_of_resource.get(&id).copied(),
-            Kind::Assignment => uid_of_assignment.get(&id).copied(),
-            Kind::Calendar => uid_of_calendar.get(&id).copied(),
-            _ => None,
-        }
+    // Which records the plan changed (also those the link did not know), by unique id.
+    let in_base = |kind: Kind, id: u32| keys.get(&(kind, id)).is_some_and(|k| base.items.get(k).is_some_and(|i| i.taken && i.id == id));
+    let changed_uids = |kind: Kind, uid: &dyn Fn(u32) -> Option<i64>| -> HashSet<i64> {
+        changed.items.iter().filter(|(k, _)| *k == kind).filter_map(|(_, id)| uid(*id)).collect()
     };
-    let changed_uids =
-        |kind: Kind| -> HashSet<i64> { changed.items.iter().filter(|(k, _)| *k == kind).filter_map(|(k, id)| uid(*k, *id)).collect() };
-    let (tasks_changed, resources_changed, assignments_changed, calendars_changed) =
-        (changed_uids(Kind::Task), changed_uids(Kind::Resource), changed_uids(Kind::Assignment), changed_uids(Kind::Calendar));
+    let mut tasks_changed = changed_uids(Kind::Task, &|id| uid_of_task.get(&id).copied());
+    tasks_changed.extend(here.tasks.iter().filter(|t| !in_base(Kind::Task, t.id.0)).filter_map(|t| uid_of_task.get(&t.id.0).copied()));
+    let mut resources_changed = changed_uids(Kind::Resource, &|id| uid_of_resource.get(&id).copied());
+    resources_changed
+        .extend(here.resources.iter().filter(|r| !in_base(Kind::Resource, r.id.0)).filter_map(|r| uid_of_resource.get(&r.id.0).copied()));
+    let mut assignments_changed = changed_uids(Kind::Assignment, &|id| uid_of_assignment.get(&id).copied());
+    assignments_changed.extend(
+        here.assignments.iter().filter(|a| !in_base(Kind::Assignment, a.id.0)).filter_map(|a| uid_of_assignment.get(&a.id.0).copied()),
+    );
+    let mut calendars_changed = changed_uids(Kind::Calendar, &|id| uid_of_calendar.get(&id).copied());
+    calendars_changed
+        .extend(here.calendars.iter().filter(|c| !in_base(Kind::Calendar, c.id.0)).filter_map(|c| uid_of_calendar.get(&c.id.0).copied()));
     let resource_calendars_changed: HashSet<i64> = here
         .resources
         .iter()
@@ -1028,10 +1195,15 @@ pub fn prepare(here: &Project, source: &str, bytes: &[u8]) -> Result<SaveBack, S
         .filter_map(|r| numbering.resource_calendars.get(&r.id).copied())
         .collect();
     // Removed: what the link knows the plan took in and no longer has.
-    let removed = |prefix: &str, plan: &HashSet<u32>| -> HashSet<i64> {
-        key_id(prefix).into_iter().filter(|(id, (_, taken))| *taken && !plan.contains(id)).map(|(_, (uid, _))| uid).collect()
+    let removed = |prefix: &str, still: &HashSet<i64>| -> HashSet<i64> {
+        base.items
+            .iter()
+            .filter(|(_, i)| i.taken)
+            .filter_map(|(k, _)| k.strip_prefix(prefix)?.parse::<i64>().ok())
+            .filter(|uid| !still.contains(uid))
+            .collect()
     };
-    let (tasks_removed, resources_removed) = (removed("task:", &plan_tasks), removed("resource:", &plan_resources));
+    let (tasks_removed, resources_removed) = (removed("task:", &task_uids_in_plan), removed("resource:", &resource_uids_in_plan));
 
     // Custom field ids PlanCraft writes: the plan's fields' slots, and the interim plans'.
     let mut owned_fids: HashSet<String> = HashSet::new();
@@ -1048,33 +1220,70 @@ pub fn prepare(here: &Project, source: &str, bytes: &[u8]) -> Result<SaveBack, S
             owned_fids.insert(f.to_string());
         }
     }
-    let task_owns = |p: &Part| match p.name.as_str() {
-        "PredecessorLink" => p.field("CrossProject").is_none_or(|v| v != "1"),
-        "ExtendedAttribute" => p.field("FieldID").is_some_and(|f| owned_fids.contains(f)),
-        name => TASK_OWNED.contains(&name),
+    // A link is PlanCraft's when it joins two tasks of the plan (or one it removes); a link to a
+    // task in another project, or to one the plan did not take in, is the file's.
+    let link_owned = |p: &Part| {
+        p.field("CrossProject").is_none_or(|v| v != "1")
+            && p.field("PredecessorUID")
+                .and_then(|v| v.parse::<i64>().ok())
+                .is_some_and(|u| task_uids_in_plan.contains(&u) || tasks_removed.contains(&u))
+    };
+    let baseline_number = |p: &Part| p.field("Number").map(str::to_string).unwrap_or_default();
+    let merge_task = |op: &Rec, np: &Rec| -> Rec {
+        // A baseline is rewritten only when the plan's differs; one the plan does not hold (the
+        // importer reads only those with dates) is the file's.
+        let new_numbers: HashSet<String> = np.parts.iter().filter(|p| p.name == "Baseline").map(baseline_number).collect();
+        let dated: HashSet<String> = op
+            .parts
+            .iter()
+            .filter(|p| p.name == "Baseline" && p.field("Start").is_some() && p.field("Finish").is_some())
+            .map(baseline_number)
+            .collect();
+        let same: HashSet<String> = op
+            .parts
+            .iter()
+            .filter(|p| p.name == "Baseline")
+            .filter(|o| {
+                np.parts.iter().filter(|n| n.name == "Baseline" && baseline_number(n) == baseline_number(o)).any(|n| {
+                    ["Start", "Finish", "Duration", "Work", "Cost"].iter().all(|f| match (o.field(f), n.field(f)) {
+                        (Some(a), Some(b)) => same_value(a, b),
+                        (None, None) => true,
+                        _ => false,
+                    })
+                })
+            })
+            .map(baseline_number)
+            .collect();
+        let owns = |p: &Part| match p.name.as_str() {
+            "PredecessorLink" => link_owned(p),
+            "ExtendedAttribute" => p.field("FieldID").is_some_and(|f| owned_fids.contains(f)),
+            "Baseline" => {
+                let n = baseline_number(p);
+                !same.contains(&n) && (new_numbers.contains(&n) || dated.contains(&n))
+            }
+            name => TASK_OWNED.contains(&name),
+        };
+        let mut r = merge(&op.parts, &np.parts, &owns, TASK_ORDER);
+        if differs(&op.parts, &np.parts, TASK_WORK) {
+            r.retain(|p| p.name != "TimephasedData");
+        }
+        Rec::built(r)
     };
 
     // Tasks: in the plan's order; the file's tasks the plan did not take in after the task they
-    // followed; the project summary task (unique id 0) first.
+    // followed; the project summary task first.
     let new_tasks: Vec<(i64, Rec)> = records(&new_text, &new_root, "Tasks").into_iter().filter(|(u, _)| *u != 0).collect();
-    let orig_tasks: HashMap<i64, &Rec> = file_tasks.iter().map(|(u, p)| (*u, p)).collect();
+    let task_nodes: Vec<&Node> = root.child("Tasks").map(|c| c.children.iter().collect()).unwrap_or_default();
+    let orig_tasks: HashMap<i64, &Rec> = file_tasks.iter().filter(|(u, _)| *u > 0).map(|(u, p)| (*u, p)).collect();
     let mut tasks: Vec<(i64, Rec)> = Vec::new();
     for (u, np) in &new_tasks {
         let rec = match orig_tasks.get(u) {
-            Some(op) if tasks_changed.contains(u) => {
-                let mut r = merge(&op.parts, &np.parts, &task_owns, TASK_ORDER);
-                if differs(&op.parts, &np.parts, TASK_WORK) {
-                    r.retain(|p| p.name != "TimephasedData");
-                }
-                Rec::built(r)
-            }
-            // Unchanged: as the file has it, in its new place.
+            Some(op) if tasks_changed.contains(u) => merge_task(op, np),
+            // Unchanged: as the file has it, at its level in the plan's outline.
             Some(op) => {
                 let mut r = (*op).clone();
-                for name in TASK_PLACE.iter().filter(|n| **n != "ID") {
-                    if let Some(v) = value(&np.parts, name) {
-                        r.set(name, v, TASK_ORDER);
-                    }
+                if let Some(level) = value(&np.parts, "OutlineLevel") {
+                    r.set("OutlineLevel", level, TASK_ORDER);
                 }
                 r
             }
@@ -1083,42 +1292,75 @@ pub fn prepare(here: &Project, source: &str, bytes: &[u8]) -> Result<SaveBack, S
         tasks.push((*u, rec));
     }
     let placed: HashSet<i64> = tasks.iter().map(|(u, _)| *u).collect();
-    let file_order: Vec<i64> = file_tasks.iter().map(|(u, _)| *u).collect();
-    let kept: Vec<i64> = file_order.iter().copied().filter(|u| *u != 0 && !placed.contains(u) && !tasks_removed.contains(u)).collect();
-    let mut seq: Vec<i64> = tasks.iter().map(|(u, _)| *u).collect();
-    insert_after(&mut seq, &kept, &file_order);
-    let mut by_uid: HashMap<i64, Rec> = tasks.into_iter().collect();
-    for u in &kept {
-        if let Some(p) = orig_tasks.get(u) {
-            by_uid.insert(*u, (*p).clone());
+    // The file's other task records (not the plan's, not removed), by their place in the file.
+    let mut kept_records: Vec<(usize, Rec)> = Vec::new();
+    let mut summary: Option<Rec> = None;
+    for (i, ((u, rec), node)) in file_tasks.iter().zip(&task_nodes).enumerate() {
+        if !is_task(node) && *u == 0 && summary.is_none() {
+            summary = Some(rec.clone());
+        } else if !placed.contains(u) && !(is_task(node) && tasks_removed.contains(u)) {
+            kept_records.push((i, rec.clone()));
         }
     }
-    let mut task_records: Vec<Rec> = Vec::new();
-    if let Some(p) = orig_tasks.get(&0) {
-        task_records.push((*p).clone());
-    }
-    for u in &seq {
-        if let Some(r) = by_uid.remove(u) {
-            task_records.push(r);
+    let file_pos: HashMap<i64, usize> = file_tasks.iter().enumerate().filter(|(_, (u, _))| *u > 0).map(|(i, (u, _))| (*u, i)).collect();
+    // Each kept record goes after the nearest record before it in the file that is placed.
+    let mut order: Vec<Rec> = Vec::new();
+    let mut after_task: HashMap<usize, Vec<Rec>> = HashMap::new();
+    let placed_pos: Vec<(usize, i64)> = tasks.iter().filter_map(|(u, _)| file_pos.get(u).map(|p| (*p, *u))).collect();
+    let mut placed_sorted = placed_pos;
+    placed_sorted.sort_unstable();
+    let index_of: HashMap<i64, usize> = tasks.iter().enumerate().map(|(i, (u, _))| (*u, i)).collect();
+    let mut front: Vec<Rec> = Vec::new();
+    for (i, rec) in kept_records {
+        let anchor = placed_sorted.partition_point(|(p, _)| *p < i).checked_sub(1).and_then(|k| placed_sorted.get(k)).map(|(_, u)| *u);
+        match anchor.and_then(|a| index_of.get(&a).copied()) {
+            Some(at) => after_task.entry(at).or_default().push(rec),
+            None => front.push(rec),
         }
     }
-    let summary = usize::from(orig_tasks.contains_key(&0));
-    for (i, r) in task_records.iter_mut().enumerate() {
-        if int(&r.parts, "UID") != Some(0) {
-            r.set("ID", i.saturating_add(1).saturating_sub(summary), TASK_ORDER);
+    order.extend(front);
+    for (at, (_, rec)) in tasks.into_iter().enumerate() {
+        order.push(rec);
+        if let Some(more) = after_task.remove(&at) {
+            order.extend(more);
         }
+    }
+    let mut task_records: Vec<Rec> = summary.into_iter().collect();
+    let has_summary = !task_records.is_empty();
+    task_records.extend(order);
+    // Row numbers over the order written, and outline numbers over its tasks (blank rows have
+    // none).
+    let outlined: Vec<bool> = task_records.iter().map(|r| int(&r.parts, "OutlineLevel").is_some()).collect();
+    let levels: Vec<i64> = task_records.iter().skip(usize::from(has_summary)).filter_map(|r| int(&r.parts, "OutlineLevel")).collect();
+    let mut numbers = outline_numbers(&levels).into_iter();
+    for (i, r) in task_records.iter_mut().enumerate().skip(usize::from(has_summary)) {
+        r.set("ID", i.saturating_add(1).saturating_sub(usize::from(has_summary)), TASK_ORDER);
+        if outlined.get(i).copied().unwrap_or(false)
+            && let Some(n) = numbers.next()
+        {
+            r.set("OutlineNumber", n, TASK_ORDER);
+        }
+    }
+    for r in &mut task_records {
+        r.drop_parts(&removed_value);
     }
     let task_uids: HashSet<i64> = task_records.iter().filter_map(|r| int(&r.parts, "UID")).collect();
 
     // Resources: likewise.
     let new_resources = records(&new_text, &new_root, "Resources");
-    let orig_resources: HashMap<i64, &Rec> = file_resources.iter().map(|(u, p)| (*u, p)).collect();
+    let resource_nodes: Vec<&Node> = root.child("Resources").map(|c| c.children.iter().collect()).unwrap_or_default();
+    let orig_resources: HashMap<i64, &Rec> = file_resources.iter().filter(|(u, _)| *u > 0).map(|(u, p)| (*u, p)).collect();
     let resource_owns = |p: &Part| RESOURCE_OWNED.contains(&p.name.as_str());
     let mut resource_records: Vec<Rec> = Vec::new();
-    if let Some(p) = orig_resources.get(&0) {
-        resource_records.push((*p).clone());
-    }
     let mut placed = HashSet::new();
+    let mut leading: Vec<Rec> = Vec::new();
+    for ((u, rec), node) in file_resources.iter().zip(&resource_nodes) {
+        if !is_resource(node) && *u == 0 {
+            leading.push(rec.clone());
+        }
+    }
+    let has_leading = leading.len();
+    resource_records.extend(leading);
     for (u, np) in &new_resources {
         placed.insert(*u);
         resource_records.push(match orig_resources.get(u) {
@@ -1127,16 +1369,17 @@ pub fn prepare(here: &Project, source: &str, bytes: &[u8]) -> Result<SaveBack, S
             None => np.clone(),
         });
     }
-    for (u, p) in &file_resources {
-        if *u != 0 && !placed.contains(u) && !resources_removed.contains(u) {
+    for ((u, p), node) in file_resources.iter().zip(&resource_nodes) {
+        let leading = !is_resource(node) && *u == 0;
+        if !leading && !placed.contains(u) && !(is_resource(node) && resources_removed.contains(u)) {
             resource_records.push(p.clone());
         }
     }
-    let summary = usize::from(orig_resources.contains_key(&0));
-    for (i, r) in resource_records.iter_mut().enumerate() {
-        if int(&r.parts, "UID") != Some(0) {
-            r.set("ID", i.saturating_add(1).saturating_sub(summary), RESOURCE_ORDER);
-        }
+    for (i, r) in resource_records.iter_mut().skip(has_leading).enumerate() {
+        r.set("ID", i.saturating_add(1), RESOURCE_ORDER);
+    }
+    for r in &mut resource_records {
+        r.drop_parts(&removed_value);
     }
     let resource_uids: HashSet<i64> = resource_records.iter().filter_map(|r| int(&r.parts, "UID")).collect();
 
@@ -1187,28 +1430,63 @@ pub fn prepare(here: &Project, source: &str, bytes: &[u8]) -> Result<SaveBack, S
     let mut new_list: Vec<(&i64, &Rec)> = new_assignments.iter().filter(|(u, _)| !placed.contains(*u)).collect();
     new_list.sort_by_key(|(u, _)| **u);
     assignment_records.extend(new_list.into_iter().map(|(_, p)| p.clone()));
+    for r in &mut assignment_records {
+        r.drop_parts(&removed_value);
+    }
 
-    // Calendars: merged where the plan changed them; the file's others kept; new ones added.
-    let new_calendars: HashMap<i64, Rec> = records(&new_text, &new_root, "Calendars").into_iter().collect();
+    // Calendars: merged where the plan changed them; the file's others kept; new ones added
+    // only when something refers to them.
+    let new_calendars: Vec<(i64, Rec)> = records(&new_text, &new_root, "Calendars");
+    let new_by_uid: HashMap<i64, &Rec> = new_calendars.iter().map(|(u, r)| (*u, r)).collect();
     let base_owns = |p: &Part| BASE_CALENDAR_OWNED.contains(&p.name.as_str());
     let derived_owns = |p: &Part| RESOURCE_CALENDAR_OWNED.contains(&p.name.as_str());
     let mut calendar_records: Vec<Rec> = Vec::new();
     let mut placed = HashSet::new();
     for (u, op) in &file_calendars {
-        match new_calendars.get(u) {
-            Some(np) if is_base(&op.parts) && calendars_changed.contains(u) => {
+        match new_by_uid.get(u) {
+            Some(np) if is_base(op) && calendars_changed.contains(u) => {
                 calendar_records.push(Rec::built(merge(&op.parts, &np.parts, &base_owns, CALENDAR_ORDER)))
             }
-            Some(np) if !is_base(&op.parts) && resource_calendars_changed.contains(u) => {
+            Some(np) if !is_base(op) && resource_calendars_changed.contains(u) => {
                 calendar_records.push(Rec::built(merge(&op.parts, &np.parts, &derived_owns, CALENDAR_ORDER)))
             }
             _ => calendar_records.push(op.clone()),
         }
         placed.insert(*u);
     }
-    let mut new_list: Vec<(&i64, &Rec)> = new_calendars.iter().filter(|(u, _)| !placed.contains(*u)).collect();
-    new_list.sort_by_key(|(u, _)| **u);
-    calendar_records.extend(new_list.into_iter().map(|(_, p)| p.clone()));
+    let mut referred: HashSet<i64> = HashSet::new();
+    for r in task_records.iter().chain(&resource_records) {
+        if let Some(c) = int(&r.parts, "CalendarUID") {
+            referred.insert(c);
+        }
+    }
+    let new_root_parts = parts(&new_text, &new_root);
+    let root_parts = parts(&text, &root);
+    for p in root_parts.iter().chain(&new_root_parts) {
+        if p.name == "CalendarUID"
+            && let Ok(c) = p.text.parse::<i64>()
+        {
+            referred.insert(c);
+        }
+    }
+    // Calendars a new one is based on are needed too.
+    let mut adding: Vec<&Rec> = Vec::new();
+    loop {
+        let before = adding.len();
+        for (u, r) in &new_calendars {
+            if !placed.contains(u) && referred.contains(u) && !adding.iter().any(|a| int(&a.parts, "UID") == Some(*u)) {
+                adding.push(r);
+                if let Some(b) = int(&r.parts, "BaseCalendarUID") {
+                    referred.insert(b);
+                }
+            }
+        }
+        if adding.len() == before {
+            break;
+        }
+    }
+    adding.sort_by_key(|r| int(&r.parts, "UID").unwrap_or(0));
+    calendar_records.extend(adding.into_iter().cloned());
 
     // Custom field definitions: a field renamed in the plan gets its new name; new ones are added.
     let renamed: HashSet<String> = here
@@ -1226,6 +1504,10 @@ pub fn prepare(here: &Project, source: &str, bytes: &[u8]) -> Result<SaveBack, S
     let mut placed = HashSet::new();
     for op in &orig_defs {
         let fid = value(&op.parts, "FieldID").unwrap_or_default().to_string();
+        if fields_removed.contains(&fid) {
+            placed.insert(fid);
+            continue;
+        }
         match new_defs.iter().find(|n| value(&n.parts, "FieldID") == Some(fid.as_str())) {
             Some(np) if renamed.contains(&fid) => def_records.push(Rec::built(merge(&op.parts, &np.parts, &alias, FIELD_ORDER))),
             _ => def_records.push(op.clone()),
@@ -1243,8 +1525,6 @@ pub fn prepare(here: &Project, source: &str, bytes: &[u8]) -> Result<SaveBack, S
         ("Resources", collection_xml("Resources", "Resource", &resource_records), !resource_records.is_empty()),
         ("Assignments", collection_xml("Assignments", "Assignment", &assignment_records), !assignment_records.is_empty()),
     ];
-    let root_parts = parts(&text, &root);
-    let new_root_parts = parts(&new_text, &new_root);
     let plan_owns = |p: &Part| changed.plan && PROJECT_OWNED.contains(&p.name.as_str());
     let mut top = merge(&root_parts, &new_root_parts, &plan_owns, PROJECT_ORDER);
     for (name, xml, any) in built {
@@ -1267,25 +1547,21 @@ pub fn prepare(here: &Project, source: &str, bytes: &[u8]) -> Result<SaveBack, S
     out.push_str(end_tag);
     out.push_str(text.get(root.outer.end..).unwrap_or_default());
 
-    // Read back: the link to the file as written, what changes in it, and a check that it holds
-    // what the plan does.
+    // Read back: the file as written must hold the plan; the link to it; what changes in it.
     let (after, _) = super::from_xml(&out, &here.name).map_err(|e| format!("PlanCraft wrote a file it could not read back ({e})"))?;
     let mut uids: HashMap<String, (u32, bool)> = HashMap::new();
     for (prefix, map) in [("task:", &uid_of_task), ("resource:", &uid_of_resource)] {
         for (id, uid) in map {
             uids.insert(format!("{prefix}{uid}"), (*id, true));
         }
-        for (id, (uid, _)) in key_id(prefix) {
-            // Kept in the file but not the plan's: never taken in, or deleted (and so not written).
-            uids.entry(format!("{prefix}{uid}")).or_insert((id, false));
+    }
+    for (k, i) in &base.items {
+        if (k.starts_with("task:") || k.starts_with("resource:")) && !i.taken {
+            uids.entry(k.clone()).or_insert((i.id, false));
         }
     }
+    let read_back = update::verify_saved(here, &proj, &after, &uids).map_err(|e| e.to_string())?;
     let new_link = update::link_for_saved(here, &after, &uids, source).map_err(|e| e.to_string())?;
-    let mut linked = here.clone();
-    linked.project_xml = Some(std::sync::Arc::new(new_link.clone()));
-    let check = update::prepare_in(&linked, &proj, after.clone(), source, Vec::new(), &[]).map_err(|e| e.to_string())?;
-    let read_back: Vec<String> =
-        check.changes.iter().take(20).map(|c| format!("{} {}: {}", c.kind.noun(), c.label, c.field_title(&check, here))).collect();
     let mut now = file.clone();
     now.project_xml = Some(std::sync::Arc::new(update::link_for_import(&file, source)));
     // The file read is already only what Project XML carries: its own projection.
@@ -1299,19 +1575,8 @@ pub fn prepare(here: &Project, source: &str, bytes: &[u8]) -> Result<SaveBack, S
         xml: out,
         link: new_link,
         read: fnv(bytes),
-        ids: here.ids.clone(),
+        plan: plan_print(here),
     })
-}
-
-/// Inserts each of `extra` into `seq` after the nearest item before it in `order` that is placed
-/// by then (at the start when there is none).
-fn insert_after(seq: &mut Vec<i64>, extra: &[i64], order: &[i64]) {
-    let at: HashMap<i64, usize> = order.iter().enumerate().map(|(i, u)| (*u, i)).collect();
-    for x in extra {
-        let anchor = at.get(x).and_then(|i| order.get(..*i)).and_then(|before| before.iter().rev().find(|y| seq.contains(y))).copied();
-        let pos = anchor.and_then(|a| seq.iter().position(|y| *y == a)).map_or(0, |p| p.saturating_add(1));
-        seq.insert(pos.min(seq.len()), *x);
-    }
 }
 
 /// Reads a file (bounded, never blocking on a FIFO).
@@ -1329,30 +1594,46 @@ pub fn read_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Works out writing `here` back into the file it is linked to (read now).
-pub fn prepare_file(here: &Project) -> Result<SaveBack, String> {
-    let link = here.project_xml.as_deref().ok_or("the plan isn't linked to a Microsoft Project XML file")?;
+/// The file a plan is linked to, when Save Back may read it there: an absolute path.
+pub fn linked_file(here: &Project) -> Result<std::path::PathBuf, Refused> {
+    let link = here.project_xml.as_deref().ok_or_else(|| update_first("the plan isn't linked to a Microsoft Project XML file"))?;
     let path = std::path::PathBuf::from(&link.file);
-    let bytes = read_file(&path)?;
-    prepare(here, &link.file, &bytes)
+    if !path.is_absolute() {
+        return Err(update_first(
+            "the plan's link names its file by a relative path: update from the file first (that links it by its full path)",
+        ));
+    }
+    Ok(path)
+}
+
+/// Works out writing `here` back into the file it is linked to (read now).
+pub fn prepare_file(here: &Project) -> Result<SaveBack, Refused> {
+    let path = linked_file(here)?;
+    let bytes = read_file(&path).map_err(update_first)?;
+    prepare(here, &path.to_string_lossy(), &bytes)
 }
 
 /// Writes a Save Back worked out by [`prepare`] to `target` (the linked file itself, or another
-/// path), refusing when the linked file changed since it was read. Saved atomically.
-pub fn write(sb: &SaveBack, target: &std::path::Path) -> Result<(), String> {
-    let now = read_file(std::path::Path::new(&sb.source))?;
-    if fnv(&now) != sb.read {
-        return Err("the file changed since Save Back read it: work it out again".into());
+/// path), refusing when the linked file changed since it was read (when it is the one written).
+/// Saved atomically.
+pub fn write(sb: &SaveBack, target: &std::path::Path) -> Result<(), Refused> {
+    let source = std::path::Path::new(&sb.source);
+    let same = crate::io::canonical(target).ok().is_some_and(|t| crate::io::canonical(source).ok() == Some(t));
+    if same {
+        let now = read_file(source)?;
+        if fnv(&now) != sb.read {
+            return Err(update_first("Microsoft Project changed the file since Save Back read it: update from it first"));
+        }
     }
     crate::io::write_atomic(target, sb.xml.as_bytes(), crate::io::Privacy::KeepExisting)
-        .map_err(|e| format!("could not write {}: {e}", target.display()))
+        .map_err(|e| Refused::from(format!("could not write {}: {e}", target.display())))
 }
 
 impl Project {
     /// After a Save Back was written to `target`: links the plan to that file as written.
     /// Refused when the plan changed since the Save Back was worked out.
     pub fn link_saved_back(&mut self, sb: &SaveBack, target: &str) -> crate::ops::PlanResult<()> {
-        if self.ids != sb.ids {
+        if !sb.worked_out_for(self) {
             return Err(crate::ops::PlanError::Invalid("the plan changed since Save Back was worked out; work it out again".into()));
         }
         let mut link = sb.link.clone();

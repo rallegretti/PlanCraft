@@ -394,7 +394,7 @@ proptest! {
         for op in ops {
             let _ = doc.try_edit("junk", ChangeSource::Agent, |p| apply(p, &op));
         }
-        let sb = save_back::prepare(&doc.project, PATH, xml.as_bytes()).map_err(TestCaseError::fail)?;
+        let sb = save_back::prepare(&doc.project, PATH, xml.as_bytes()).map_err(|e| TestCaseError::fail(e.to_string()))?;
         prop_assert!(sb.read_back.is_empty(), "read back differently: {:?}", sb.read_back);
         let mut p = doc.project.clone();
         p.link_saved_back(&sb, PATH).map_err(|e| TestCaseError::fail(e.to_string()))?;
@@ -402,8 +402,52 @@ proptest! {
         let u = update::prepare(&p, file, PATH, Vec::new(), &[]).map_err(|e| TestCaseError::fail(e.to_string()))?;
         let listed: Vec<String> = u.changes.iter().map(|c| format!("{} {:?}", c.label, c.what)).collect();
         prop_assert!(listed.is_empty(), "offered after saving back: {listed:?}");
-        let again = save_back::prepare(&p, PATH, sb.xml.as_bytes()).map_err(TestCaseError::fail)?;
+        let again = save_back::prepare(&p, PATH, sb.xml.as_bytes()).map_err(|e| TestCaseError::fail(e.to_string()))?;
         prop_assert!(again.changes().is_empty(), "saving back again changes {:?}", again.changes().iter().map(|c| &c.label).collect::<Vec<_>>());
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: cases(32), ..ProptestConfig::default() })]
+
+    /// Both directions in turn: the file changes in Project (random edits), the plan takes in
+    /// the suggested changes (leaving others out), then changes itself (random edits), and is
+    /// saved back. The file written holds the plan, items left out stay in it, updating from it
+    /// lists nothing, and saving back again changes nothing.
+    #[test]
+    fn updating_then_saving_back_settles(
+        file_ops in prop::collection::vec(edit_op(), 0..20),
+        here_ops in prop::collection::vec(edit_op(), 0..20),
+    ) {
+        use plancraft_core::mspdi::{self, save_back, update};
+        const PATH: &str = "/plans/x.xml";
+        let xml0 = mspdi::to_xml(&demo_project(start())).0;
+        let mut first = mspdi::from_xml(&xml0, "x").map_err(TestCaseError::fail)?.0;
+        first.project_xml = Some(std::sync::Arc::new(update::link_for_import(&first, PATH)));
+        let mut theirs = Document::new(2, first.clone(), None);
+        for op in file_ops {
+            let _ = theirs.try_edit("junk", ChangeSource::Agent, |p| apply(p, &op));
+        }
+        let xml1 = mspdi::to_xml(&theirs.project).0;
+        let mut doc = Document::new(1, first, None);
+        let (file, _) = mspdi::from_xml(&xml1, "x").map_err(TestCaseError::fail)?;
+        let u = update::prepare(&doc.project, file, PATH, Vec::new(), &[]).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let chosen = u.defaults();
+        let applied = doc.try_edit("Update", ChangeSource::User, |p| p.apply_xml_update(&u, &chosen));
+        prop_assert!(applied.is_ok(), "{applied:?}");
+        for op in here_ops {
+            let _ = doc.try_edit("junk", ChangeSource::Agent, |p| apply(p, &op));
+        }
+        let sb = save_back::prepare(&doc.project, PATH, xml1.as_bytes()).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        prop_assert!(sb.read_back.is_empty(), "read back differently: {:?}", sb.read_back);
+        let mut p = doc.project.clone();
+        p.link_saved_back(&sb, PATH).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let (written, _) = mspdi::from_xml(&sb.xml, "x").map_err(TestCaseError::fail)?;
+        let again = update::prepare(&p, written, PATH, Vec::new(), &[]).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let listed: Vec<String> = again.changes.iter().map(|c| format!("{} {:?}", c.label, c.what)).collect();
+        prop_assert!(listed.is_empty(), "offered after saving back: {listed:?}");
+        let twice = save_back::prepare(&p, PATH, sb.xml.as_bytes()).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        prop_assert!(twice.changes().is_empty(), "saving back again changes {:?}", twice.changes().iter().map(|c| format!("{} {:?}", c.label, c.what)).collect::<Vec<_>>());
     }
 }
 
