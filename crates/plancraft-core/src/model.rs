@@ -927,6 +927,11 @@ pub struct Project {
     pub page_setup: crate::print::PageSetup,
     #[serde(default)]
     pub ids: IdCounters,
+    /// The Microsoft Project XML file the plan was imported or last updated from, and what it
+    /// held then (*Update from Project XML*, see [`crate::mspdi::update`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Shared, not copied, between undo steps (it can be large).
+    pub project_xml: Option<std::sync::Arc<crate::mspdi::XmlLink>>,
     #[serde(default)]
     pub sched: ProjectSchedule,
 }
@@ -965,6 +970,7 @@ impl Project {
             board_columns,
             page_setup: crate::print::PageSetup::default(),
             ids,
+            project_xml: None,
             sched: ProjectSchedule::default(),
         }
     }

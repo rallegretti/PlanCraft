@@ -24,6 +24,7 @@ pub mod spreadsheet;
 pub mod tasks;
 pub mod time;
 pub mod tracking;
+pub mod xml_update;
 
 /// A tool handler.
 pub type Handler = fn(&Ctx, &Args) -> ToolResult;
@@ -113,6 +114,7 @@ pub fn all_tools() -> Vec<Tool> {
     let mut v = Vec::new();
     v.extend(documents::tools());
     v.extend(spreadsheet::tools());
+    v.extend(xml_update::tools());
     v.extend(tasks::tools());
     v.extend(milestones::tools());
     v.extend(dependencies::tools());

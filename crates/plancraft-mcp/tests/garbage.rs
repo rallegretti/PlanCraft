@@ -227,14 +227,29 @@ fn file_tools_with_junk_in_a_temporary_folder() {
     ];
     let tools = plancraft_mcp::tools::all_tools();
     let mut calls = 0;
-    for name in ["open_project", "save_project", "new_project", "export_pdf", "export_mspdi", "import_spreadsheet", "export_csv"] {
+    for name in [
+        "open_project",
+        "save_project",
+        "new_project",
+        "export_pdf",
+        "export_mspdi",
+        "import_spreadsheet",
+        "export_csv",
+        "mspdi_changes",
+        "update_from_mspdi",
+    ] {
         let tool = tools.iter().find(|t| t.name == name).unwrap();
         let props: Vec<String> =
             tool.input_schema.get("properties").and_then(Value::as_object).map(|m| m.keys().cloned().collect()).unwrap_or_default();
         for prop in &props {
             for (k, value) in junk_values().iter().enumerate() {
                 let mut ws = Workspace::default();
-                ws.add(demo_project(plancraft_core::dates::ymd(2026, 10, 19).unwrap()), None);
+                if name.contains("mspdi") && k % 2 == 0 {
+                    // A plan imported from the file, so linked to it.
+                    ws.open(&xml).unwrap();
+                } else {
+                    ws.add(demo_project(plancraft_core::dates::ymd(2026, 10, 19).unwrap()), None);
+                }
                 let s = McpServer::with_options(ws.shared(), ServerOptions { allow_file_access: true, ..ServerOptions::default() });
                 let mut args = Map::new();
                 args.insert("path".into(), json!(paths[k % paths.len()].to_string_lossy()));

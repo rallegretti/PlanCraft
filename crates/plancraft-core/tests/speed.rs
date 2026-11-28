@@ -369,6 +369,44 @@ fn importing_and_exporting_10000_tasks_as_mspdi_is_fast() {
     assert!(took < limit, "took {took:?}; the limit is {limit:?}");
 }
 
+/// Update from Project XML on a 10,000-task plan (links, assignments) whose file changed every
+/// tenth task, added 500 and removed 500: working out the changes and taking them all in.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "a timing test: `cargo xtask ci` runs it in release")]
+fn updating_10000_tasks_from_project_xml_is_fast() {
+    use plancraft_core::mspdi;
+    let _serial = timed();
+    let mut p = Project::new("Big exchange", plancraft_core::dates::ymd(2026, 10, 19).unwrap());
+    let ids = flat_tasks(&mut p, 10_000);
+    for w in ids.windows(2).step_by(2) {
+        p.link(w[0].into(), w[1], LinkType::FS, Lag::None).unwrap();
+    }
+    let people: Vec<ResourceId> = (0..20).map(|i| p.add_resource(format!("Person {i}"))).collect();
+    for (i, id) in ids.iter().enumerate() {
+        p.assign(*id, people[i % people.len()], None, None).unwrap();
+    }
+    let mut here = mspdi::from_xml(&mspdi::to_xml(&p).0, "x").unwrap().0;
+    here.project_xml = Some(std::sync::Arc::new(mspdi::update::link_for_import(&here, "/plans/big.xml")));
+    let mut file = here.clone();
+    for id in ids.iter().step_by(10) {
+        file.set_duration(*id, 960, false).unwrap();
+    }
+    file.delete_tasks(&ids[..500]).unwrap();
+    for i in 0..500 {
+        file.add_task(format!("New {i}"), Some(i * 10));
+    }
+    let file = mspdi::from_xml(&mspdi::to_xml(&file).0, "x").unwrap().0;
+    let t = Instant::now();
+    let u = mspdi::update::prepare(&here, file, "/plans/big.xml", Vec::new(), &[]).unwrap();
+    let all = u.changes.iter().map(|c| c.index).collect();
+    here.apply_xml_update(&u, &all).unwrap();
+    let took = t.elapsed();
+    assert_eq!(here.tasks.len(), 10_000);
+    let limit = if cfg!(debug_assertions) { Duration::from_secs(60) } else { Duration::from_secs(4) };
+    eprintln!("Update from Project XML, 10,000 tasks ({} changes): {took:?} (limit {limit:?})", u.changes.len());
+    assert!(took < limit, "took {took:?}; the limit is {limit:?}");
+}
+
 /// The largest spreadsheet PlanCraft imports: 50,000 rows in an outline, each linked to the one
 /// before, with resources and start dates. (Regression: looking each task up by id made this
 /// take 9 s; it takes about 0.4 s.)

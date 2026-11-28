@@ -777,6 +777,57 @@ impl PlanCraftApp {
         }
     }
 
+    /// File › Update from Microsoft Project XML: asks for the file (starting at the one the plan is
+    /// linked to) unless given, reads it without the workspace lock, and opens the window that
+    /// lists what it would change.
+    fn update_from_mspdi(&mut self, path: Option<PathBuf>) {
+        let Some((handle, shared, linked)) =
+            self.with_doc(|doc, _| (doc.handle, doc.shared.is_some(), doc.project.project_xml.as_ref().map(|l| PathBuf::from(&l.file))))
+        else {
+            return;
+        };
+        if shared {
+            // The link holds a path on this computer, meaningless to the others sharing the plan.
+            return self.st.toast(
+                ToastKind::Warning,
+                "A plan opened from a server can't be updated from a Project XML file. Save a copy of it (File › Save As) and update that.",
+            );
+        }
+        let path = match path {
+            Some(p) => p,
+            None => {
+                let mut picker = rfd::FileDialog::new().add_filter("Microsoft Project XML", &[plancraft_core::mspdi::EXTENSION]);
+                if let Some(l) = &linked {
+                    if let Some(dir) = l.parent().filter(|d| d.is_dir()) {
+                        picker = picker.set_directory(dir);
+                    }
+                    if let Some(name) = l.file_name() {
+                        picker = picker.set_file_name(name.to_string_lossy());
+                    }
+                }
+                let Some(p) = picker.pick_file() else { return };
+                p
+            }
+        };
+        let path = plancraft_core::io::canonical(&path).unwrap_or_else(|_| plancraft_core::io::absolute_path(&path));
+        let (file, notes) = match plancraft_core::mspdi::load(&path) {
+            Ok(read) => read,
+            Err(e) => return self.st.toast(ToastKind::Error, format!("Could not read {}: {e}", path.display())),
+        };
+        let ws = self.ws.clone();
+        let ws = lock(&ws);
+        let active = ws.active_doc().map(|d| d.handle);
+        let Some(doc) = ws.index_of(handle).and_then(|i| ws.docs.get(i)).filter(|d| Some(d.handle) == active) else {
+            return self
+                .st
+                .toast(ToastKind::Warning, "The plan to update was closed or is no longer the active one: nothing was compared.");
+        };
+        match dialogs::xml_update::XmlUpdate::new(doc, file, &path.to_string_lossy(), notes) {
+            Ok(d) => self.dialogs.xml_update = Some(Bound::new(doc, d)),
+            Err(e) => self.st.toast(ToastKind::Error, format!("Could not compare the plan with {}: {e}", path.display())),
+        }
+    }
+
     /// Shows the file picker for Links Between Projects ▸ Add Project File… (without the workspace
     /// lock, so agents keep working while it is open) and links the file picked.
     fn pick_external_project(&mut self) {
@@ -1011,6 +1062,7 @@ impl PlanCraftApp {
             }
             Command::ExportPdf => self.export_pdf(),
             Command::ExportMspdi => self.export_mspdi(),
+            Command::UpdateFromMspdi(path) => self.update_from_mspdi(path),
             Command::McpPanel => {
                 self.dialogs.mcp = true;
                 self.st.start_page = false;
@@ -2227,7 +2279,9 @@ impl PlanCraftApp {
                                 .map(|f| plancraft_core::custom::custom_column_key(f.id))
                                 .or_else(|| crate::fields::Field::from_key(p, name).map(|f| f.key()))
                         };
-                        if let Some(name) = other.strip_prefix("GroupBy=") {
+                        if let Some(path) = other.strip_prefix("UpdateFromXml=") {
+                            Command::UpdateFromMspdi(Some(PathBuf::from(path)))
+                        } else if let Some(name) = other.strip_prefix("GroupBy=") {
                             Command::GroupBy(field_key(name))
                         } else if let Some(spec) = other.strip_prefix("SortBy=") {
                             // Several fields: `SortBy=Duration desc then Name`.
@@ -2969,9 +3023,28 @@ impl PlanCraftApp {
                 }
             }
         }
+        // Update from Project XML: it follows the active plan, and closes when another one is.
+        let mut xml_update = None;
+        if let Some(b) = self.dialogs.xml_update.as_mut() {
+            let active = ws.active_doc().map(|d| d.handle);
+            xml_update = Some(match ws.index_of(b.doc).and_then(|i| ws.docs.get_mut(i)) {
+                Some(doc) if Some(doc.handle) == active => b.dialog.show(&ctx, doc),
+                _ => dialogs::xml_update::Outcome::Closed,
+            });
+        }
         drop(ws);
         if let Some((doc, table, columns)) = export_csv {
             self.export_csv(doc, table, &columns);
+        }
+        match xml_update {
+            None | Some(dialogs::xml_update::Outcome::Open) => {}
+            Some(dialogs::xml_update::Outcome::Closed) => self.dialogs.xml_update = None,
+            Some(dialogs::xml_update::Outcome::Applied(done)) => {
+                self.dialogs.xml_update = None;
+                self.set_status(done.clone());
+                self.st.toast(ToastKind::Success, done);
+            }
+            Some(dialogs::xml_update::Outcome::Failed(why)) => self.st.toast(ToastKind::Error, why),
         }
         if self.dialogs.about {
             dialogs::misc::about(&ctx, &mut self.dialogs.about);
@@ -3243,6 +3316,46 @@ mod ui_tests {
         h.get_by_label("Cancel").click();
         h.run_steps(2);
         assert!(h.state().dialogs.csv_export.is_none());
+    }
+
+    /// File › Update from Microsoft Project XML lists what changed in the file the plan was
+    /// imported from, and takes in what is ticked as one step that Undo takes back.
+    #[test]
+    fn update_from_project_xml_takes_in_the_ticked_changes() {
+        use egui_kittest::kittest::Queryable;
+        let dir = crate::recovery::tests::TempDir::new("xml-update");
+        let path = dir.0.join("Launch.xml");
+        plancraft_core::mspdi::save(&plancraft_core::sample::demo_project(plancraft_core::dates::ymd(2026, 10, 19).unwrap()), &path)
+            .unwrap();
+        let mut ws = Workspace::default();
+        ws.open(&path).unwrap();
+        assert!(ws.active_doc().unwrap().project.project_xml.is_some(), "an imported plan is linked to its file");
+        // Renamed in Project since.
+        let mut file = plancraft_core::mspdi::load(&path).unwrap().0;
+        let id = file.tasks.iter().find(|t| t.name == "Market research").unwrap().id;
+        file.tasks.iter_mut().find(|t| t.id == id).unwrap().name = "Market study".into();
+        plancraft_core::mspdi::save(&file, &path).unwrap();
+        let shared = ws.shared();
+        let mut h = Harness::builder().with_size(vec2(1440.0, 900.0)).build_eframe(move |cc| PlanCraftApp::new(cc, shared));
+        h.run_steps(3);
+        let ctx = h.ctx.clone();
+        h.state_mut().exec(&ctx, Command::UpdateFromMspdi(Some(path.clone())));
+        h.run_steps(2);
+        assert!(h.state().dialogs.xml_update.is_some());
+        assert!(h.query_all_by_label_contains("Market study").next().is_some(), "the file's new name is listed");
+        h.get_by_label("Apply").click();
+        h.run_steps(2);
+        assert!(h.state().dialogs.xml_update.is_none(), "applying closes the window");
+        let name = |h: &Harness<'static, PlanCraftApp>| lock(&h.state().ws).active_doc().unwrap().project.task(id).unwrap().name.clone();
+        assert_eq!(name(&h), "Market study");
+        h.state_mut().exec(&ctx, Command::Undo);
+        h.run_steps(1);
+        assert_eq!(name(&h), "Market research", "Undo takes the update back");
+        // Nothing left to take in once applied again.
+        h.state_mut().exec(&ctx, Command::Redo);
+        h.state_mut().exec(&ctx, Command::UpdateFromMspdi(Some(path)));
+        h.run_steps(2);
+        assert!(h.state().dialogs.xml_update.as_ref().is_some_and(|b| b.dialog.update.changes.is_empty()));
     }
 
     /// Regression: CSV export wrote over whatever file was chosen (the open plan included), and

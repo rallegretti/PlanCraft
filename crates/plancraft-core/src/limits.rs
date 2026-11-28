@@ -245,6 +245,13 @@ pub fn sanitize(p: &mut Project) -> Vec<String> {
             s.note("an id counter is out of range");
         }
     }
+    // Checked first, so a link shared with undo steps is copied only when it must change.
+    if let Some(link) = p.project_xml.as_mut()
+        && !link.in_bounds()
+    {
+        std::sync::Arc::make_mut(link).sanitize();
+        s.note("the link to a Project XML file holds too much");
+    }
     p.normalize_outline();
     s.finish()
 }

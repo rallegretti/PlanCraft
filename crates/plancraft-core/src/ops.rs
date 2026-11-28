@@ -90,6 +90,16 @@ pub const SUMMARY_FINISH_LINK: &str = "a summary task's finish comes from its su
      start-to-finish predecessor; link to one of its subtasks instead";
 
 impl Project {
+    /// Takes in the changes `chosen` (by index) of an update from a Microsoft Project XML file,
+    /// and links the plan to the file as it is now (see [`crate::mspdi::update`]).
+    pub fn apply_xml_update(
+        &mut self,
+        update: &crate::mspdi::Update,
+        chosen: &std::collections::BTreeSet<usize>,
+    ) -> PlanResult<crate::mspdi::Applied> {
+        crate::mspdi::update::apply(self, update, chosen)
+    }
+
     /// Whether a link of `kind` may end at row `si`: a link that sets the successor's finish (FF or
     /// SF) can't end at an automatically scheduled summary task, whose finish comes from its
     /// subtasks. A manually scheduled summary keeps its own dates, so any link may end there.
