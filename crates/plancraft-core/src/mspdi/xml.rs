@@ -13,13 +13,13 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesRef, Event};
 
 /// Deepest nesting accepted (MSPDI needs 6).
-const MAX_DEPTH: usize = 32;
+pub(super) const MAX_DEPTH: usize = 32;
 /// Most elements kept in one record.
 const MAX_RECORD_ELEMENTS: usize = 200_000;
 /// Most elements kept from one file (bounds memory: about 100 bytes each).
-const MAX_DOCUMENT_ELEMENTS: usize = 4_000_000;
+pub(super) const MAX_DOCUMENT_ELEMENTS: usize = 4_000_000;
 /// Most bytes of text in one element.
-const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Subtrees that are skipped without being stored.
 const SKIPPED: [&str; 3] = ["TimephasedData", "OutlineCode", "OutlineCodes"];
@@ -213,7 +213,7 @@ fn append(stack: &mut [Open], s: &str) -> Result<(), String> {
 
 /// A character or predefined entity reference (`&#38;`, `&amp;`). Any other entity is refused:
 /// it would need a DOCTYPE, whose entities are never expanded.
-fn entity(r: &BytesRef) -> Result<char, String> {
+pub(super) fn entity(r: &BytesRef) -> Result<char, String> {
     if r.is_char_ref() {
         return match r.resolve_char_ref() {
             Ok(Some(c)) => Ok(c),

@@ -237,32 +237,44 @@ fn file_tools_with_junk_in_a_temporary_folder() {
         "export_csv",
         "mspdi_changes",
         "update_from_mspdi",
+        "save_back_mspdi",
     ] {
         let tool = tools.iter().find(|t| t.name == name).unwrap();
         let props: Vec<String> =
             tool.input_schema.get("properties").and_then(Value::as_object).map(|m| m.keys().cloned().collect()).unwrap_or_default();
         for prop in &props {
             for (k, value) in junk_values().iter().enumerate() {
-                let mut ws = Workspace::default();
-                if name.contains("mspdi") && k % 2 == 0 {
-                    // A plan imported from the file, so linked to it.
-                    ws.open(&xml).unwrap();
-                } else {
-                    ws.add(demo_project(plancraft_core::dates::ymd(2026, 10, 19).unwrap()), None);
+                // The Project XML tools with a plan imported from the file (linked to it, and
+                // changed, so Save Back has something to write) and with one that is not.
+                let linked_runs: &[bool] = if name.contains("mspdi") { &[true, false] } else { &[false] };
+                for linked in linked_runs {
+                    let mut ws = Workspace::default();
+                    if *linked {
+                        if ws.open(&xml).is_err() {
+                            continue;
+                        }
+                        if let Some(doc) = ws.active_doc_mut()
+                            && let Some(t) = doc.project.tasks.first().map(|t| t.id)
+                        {
+                            let _ = doc.edit("Junk", |p| p.set_duration(t, 4 * 480, false));
+                        }
+                    } else {
+                        ws.add(demo_project(plancraft_core::dates::ymd(2026, 10, 19).unwrap()), None);
+                    }
+                    let s = McpServer::with_options(ws.shared(), ServerOptions { allow_file_access: true, ..ServerOptions::default() });
+                    let mut args = Map::new();
+                    args.insert("path".into(), json!(paths[k % paths.len()].to_string_lossy()));
+                    if name == "new_project" {
+                        args.insert("name".into(), json!("Junk"));
+                    }
+                    args.insert(prop.clone(), if prop == "path" { in_dir(value) } else { value.clone() });
+                    let before = panics();
+                    let r = call(&s, name, Value::Object(args.clone()));
+                    assert!(panics() == before, "tool '{name}' panicked on {}: {}", Value::Object(args), r["result"]["content"][0]["text"]);
+                    assert!(r.get("result").is_some() || r.get("error").is_some(), "{r}");
+                    still_alive(&s);
+                    calls += 1;
                 }
-                let s = McpServer::with_options(ws.shared(), ServerOptions { allow_file_access: true, ..ServerOptions::default() });
-                let mut args = Map::new();
-                args.insert("path".into(), json!(paths[k % paths.len()].to_string_lossy()));
-                if name == "new_project" {
-                    args.insert("name".into(), json!("Junk"));
-                }
-                args.insert(prop.clone(), if prop == "path" { in_dir(value) } else { value.clone() });
-                let before = panics();
-                let r = call(&s, name, Value::Object(args.clone()));
-                assert!(panics() == before, "tool '{name}' panicked on {}: {}", Value::Object(args), r["result"]["content"][0]["text"]);
-                assert!(r.get("result").is_some() || r.get("error").is_some(), "{r}");
-                still_alive(&s);
-                calls += 1;
             }
         }
     }

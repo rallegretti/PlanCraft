@@ -14,8 +14,9 @@
 
 pub mod codes;
 mod read;
+pub mod save_back;
 pub mod update;
-mod write;
+pub(crate) mod write;
 pub mod xml;
 
 pub use update::{Applied, Change, Kind, Origin, Unmatched, Update, What, XmlLink};
@@ -86,7 +87,7 @@ pub fn to_xml(p: &Project) -> (String, Vec<String>) {
 
 /// Decodes a file's bytes: UTF-8 (with or without a byte order mark) or UTF-16 with a byte
 /// order mark.
-fn decode(bytes: &[u8]) -> Option<String> {
+pub(super) fn decode(bytes: &[u8]) -> Option<String> {
     let utf16 = |rest: &[u8], le: bool| {
         let units = rest.as_chunks::<2>().0.iter().map(|c| if le { u16::from_le_bytes(*c) } else { u16::from_be_bytes(*c) });
         char::decode_utf16(units).collect::<Result<String, _>>().ok()

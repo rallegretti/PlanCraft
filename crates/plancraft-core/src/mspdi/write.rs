@@ -18,8 +18,27 @@ const MAX_TIMES: usize = 5;
 /// How many years a yearly exception is written for.
 const YEARLY_OCCURRENCES: i32 = 100;
 
+/// Numbering an export keeps from a file it is written into (Save Back to Project XML).
+#[derive(Clone, Debug, Default)]
+pub struct Numbering {
+    /// Each work resource's own calendar's unique id; others are numbered after every calendar.
+    pub resource_calendars: HashMap<ResourceId, i64>,
+    /// The custom field id (slot) each field keeps; others take the first slot of their kind
+    /// not in `fields_used`.
+    pub fields: HashMap<CustomFieldId, u32>,
+    /// Custom field ids the file uses already.
+    pub fields_used: std::collections::HashSet<u32>,
+    /// The largest calendar unique id the file uses.
+    pub calendar_floor: i64,
+}
+
 /// Writes a plan as an MSPDI document. Returns the XML and notes on what it leaves out.
 pub fn export(p: &Project) -> (String, Vec<String>) {
+    export_with(p, &Numbering::default())
+}
+
+/// [`export`], keeping `numbering`.
+pub fn export_with(p: &Project, numbering: &Numbering) -> (String, Vec<String>) {
     let mut notes: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut note = |m: &'static str| *notes.entry(m).or_insert(0) += 1;
     let mut w = Writer::new();
@@ -51,14 +70,24 @@ pub fn export(p: &Project) -> (String, Vec<String>) {
     // Calendars: base calendars keep their ids; each resource gets a calendar of its own based on
     // its base calendar, with its personal exceptions, numbered after them.
     let base_uid = |id: CalendarId| i64::from(id.0);
-    let mut next_uid = p.calendars.iter().map(|c| i64::from(c.id.0)).max().unwrap_or(0);
+    let mut next_uid = p
+        .calendars
+        .iter()
+        .map(|c| i64::from(c.id.0))
+        .chain(numbering.resource_calendars.values().copied())
+        .max()
+        .unwrap_or(0)
+        .max(numbering.calendar_floor);
     let resource_cal: HashMap<ResourceId, i64> = p
         .resources
         .iter()
         .filter(|r| r.kind == ResourceType::Work)
-        .map(|r| {
-            next_uid = next_uid.saturating_add(1);
-            (r.id, next_uid)
+        .map(|r| match numbering.resource_calendars.get(&r.id) {
+            Some(uid) => (r.id, *uid),
+            None => {
+                next_uid = next_uid.saturating_add(1);
+                (r.id, next_uid)
+            }
         })
         .collect();
     w.leaf("CalendarUID", base_uid(p.base_calendar().id));
@@ -82,14 +111,29 @@ pub fn export(p: &Project) -> (String, Vec<String>) {
     // Custom fields: the first fields of each kind take Text1, Text2, … (and Number1, …).
     let mut slots: HashMap<CustomFieldId, (u32, CustomFieldKind)> = HashMap::new();
     let mut used: HashMap<CustomFieldKind, usize> = HashMap::new();
+    let mut taken: std::collections::HashSet<u32> = numbering.fields_used.iter().chain(numbering.fields.values()).copied().collect();
     let mut defs = Vec::new();
     for f in &p.custom_fields {
-        let n = used.entry(f.kind).or_insert(0);
-        *n += 1;
-        match codes::field_id(Slot { kind: f.kind, number: *n }) {
-            Some(fid) => {
+        let kept = numbering.fields.get(&f.id).and_then(|fid| codes::slot_of(*fid).filter(|s| s.kind == f.kind).map(|s| (*fid, s)));
+        let slot = kept.or_else(|| {
+            loop {
+                let n = used.entry(f.kind).or_insert(0);
+                *n += 1;
+                let slot = Slot { kind: f.kind, number: *n };
+                match codes::field_id(slot) {
+                    Some(fid) if taken.contains(&fid) => continue,
+                    Some(fid) => {
+                        taken.insert(fid);
+                        break Some((fid, slot));
+                    }
+                    None => break None,
+                }
+            }
+        });
+        match slot {
+            Some((fid, slot)) => {
                 slots.insert(f.id, (fid, f.kind));
-                defs.push((fid, Slot { kind: f.kind, number: *n }, f));
+                defs.push((fid, slot, f));
             }
             None => note("custom fields beyond the number Microsoft Project has of their kind were left out"),
         }

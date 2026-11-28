@@ -407,6 +407,38 @@ fn updating_10000_tasks_from_project_xml_is_fast() {
     assert!(took < limit, "took {took:?}; the limit is {limit:?}");
 }
 
+/// Save Back to Project XML on a 10,000-task plan (links, assignments) that changed every
+/// tenth task: working out the file to write (merging, reading it back, checking it).
+#[test]
+#[cfg_attr(debug_assertions, ignore = "a timing test: `cargo xtask ci` runs it in release")]
+fn saving_10000_tasks_back_to_project_xml_is_fast() {
+    use plancraft_core::mspdi;
+    let _serial = timed();
+    let mut p = Project::new("Big exchange", plancraft_core::dates::ymd(2026, 10, 19).unwrap());
+    let ids = flat_tasks(&mut p, 10_000);
+    for w in ids.windows(2).step_by(2) {
+        p.link(w[0].into(), w[1], LinkType::FS, Lag::None).unwrap();
+    }
+    let people: Vec<ResourceId> = (0..20).map(|i| p.add_resource(format!("Person {i}"))).collect();
+    for (i, id) in ids.iter().enumerate() {
+        p.assign(*id, people[i % people.len()], None, None).unwrap();
+    }
+    let xml = mspdi::to_xml(&p).0;
+    let mut here = mspdi::from_xml(&xml, "x").unwrap().0;
+    here.project_xml = Some(std::sync::Arc::new(mspdi::update::link_for_import(&here, "/plans/big.xml")));
+    for id in ids.iter().step_by(10) {
+        here.set_duration(*id, 960, false).unwrap();
+    }
+    recalculate(&mut here);
+    let t = Instant::now();
+    let sb = mspdi::save_back::prepare(&here, "/plans/big.xml", xml.as_bytes()).unwrap();
+    let took = t.elapsed();
+    assert!(sb.read_back.is_empty(), "{:?}", sb.read_back);
+    let limit = if cfg!(debug_assertions) { Duration::from_secs(90) } else { Duration::from_secs(6) };
+    eprintln!("Save Back, 10,000 tasks ({} changes): {took:?} (limit {limit:?})", sb.changes().len());
+    assert!(took < limit, "took {took:?}; the limit is {limit:?}");
+}
+
 /// The largest spreadsheet PlanCraft imports: 50,000 rows in an outline, each linked to the one
 /// before, with resources and start dates. (Regression: looking each task up by id made this
 /// take 9 s; it takes about 0.4 s.)
