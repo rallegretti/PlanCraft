@@ -69,7 +69,132 @@ pub fn tools() -> Vec<Tool> {
             update_from_mspdi,
         )
         .destructive(),
+        Tool::new(
+            "save_back_mspdi",
+            "Save back to a Microsoft Project XML file",
+            "Write the plan's changes into the Microsoft Project XML file it is linked to (the one it was imported or last updated from), keeping everything in the file PlanCraft does not read: only the tasks, resources, assignments and calendars the plan changed are rewritten, and only the values PlanCraft keeps; tasks the plan deleted are deleted from the file. Refused when the file changed in Project since the plan was last updated from it (update_from_mspdi first), or when the plan is not linked to a file. preview: true lists what changes in the file without writing. 'path' writes the result to another file instead (the linked one stays as it is; replacing an existing file needs overwrite: true, and only another Project XML file is replaced). The plan is then linked to the file written. Check with the user before writing their Project file.",
+            schema(
+                json!({
+                    "path": string("Write to this .xml file instead of the linked one (relative to the PlanCraft process's working folder)."),
+                    "preview": boolean("List what changes in the file without writing it (default false)."),
+                    "overwrite": boolean("Replace an existing Microsoft Project XML file at 'path' (default false). Check with the user first."),
+                }),
+                &[],
+            ),
+            save_back_mspdi,
+        )
+        .destructive(),
     ]
+}
+
+fn save_back_mspdi(ctx: &Ctx, a: &Args) -> ToolResult {
+    use plancraft_core::mspdi::save_back;
+    ctx.require_file_access("Reading and writing files")?;
+    let preview = a.bool("preview")?.unwrap_or(false);
+    let overwrite = a.bool("overwrite")?.unwrap_or(false);
+    let (handle, shared, linked, project) = ctx.read(a, |doc| {
+        Ok((doc.handle, doc.shared.is_some(), doc.project.project_xml.as_ref().map(|l| l.file.clone()), doc.project.clone()))
+    })?;
+    if shared {
+        return err(
+            "a plan opened from a server can't be saved back to a Project XML file; save a copy (save_project with 'path') and use that",
+        );
+    }
+    let Some(source) = linked else {
+        return err(
+            "the plan is not linked to a Microsoft Project XML file: open the .xml file (open_project) or update this plan from it (update_from_mspdi) first",
+        );
+    };
+    if plancraft_core::io::is_network_path(&source) {
+        return err(format!("the plan is linked to {source}, on a network share; copy the file to this computer and update from it there"));
+    }
+    let ext = plancraft_core::mspdi::EXTENSION;
+    let target = match a.str("path")?.map(str::trim).filter(|p| !p.is_empty()) {
+        None => PathBuf::from(&source),
+        Some(raw) => {
+            let path = PathBuf::from(raw);
+            let path = match path.extension() {
+                None => path.with_extension(ext),
+                Some(e) if e.eq_ignore_ascii_case(ext) => path,
+                Some(_) => return err("'path' must end in .xml"),
+            };
+            let path = if path.is_absolute() { path } else { std::env::current_dir().map(|c| c.join(&path)).unwrap_or(path) };
+            let same = plancraft_core::io::canonical(&path).ok() == plancraft_core::io::canonical(std::path::Path::new(&source)).ok();
+            if path.exists() && !same {
+                if !overwrite {
+                    return err(format!(
+                        "{} already exists; pass overwrite: true to replace it (check with the user first)",
+                        path.display()
+                    ));
+                }
+                if !plancraft_core::mspdi::is_mspdi_file(&path) {
+                    return err(format!(
+                        "{} is not a Microsoft Project XML file, so it is not replaced; choose another path",
+                        path.display()
+                    ));
+                }
+            }
+            path
+        }
+    };
+    // Read and worked out without holding the workspace.
+    let bytes = save_back::read_file(std::path::Path::new(&source)).map_err(ToolError)?;
+    let sb = save_back::prepare(&project, &source, &bytes).map_err(ToolError)?;
+    let changes: Vec<Value> = sb
+        .changes()
+        .iter()
+        .take(MAX_LISTED)
+        .map(|c| {
+            let mut v = json!({ "kind": c.kind, "item": cut(&c.label) });
+            match &c.what {
+                What::Field { field } => {
+                    set(&mut v, "field", json!(c.field_title(&sb.diff, sb.file_now())));
+                    set(&mut v, "in_file_now", json!(update::shown(field, c.here.as_ref(), sb.file_now())));
+                    set(&mut v, "after_saving", json!(update::shown(field, c.file.as_ref(), sb.file_after())));
+                }
+                What::Added => set(&mut v, "change", json!("added to the file")),
+                What::Removed => set(&mut v, "change", json!("deleted from the file")),
+                What::Outline { moved } => {
+                    set(&mut v, "change", json!("task order and outline"));
+                    set(&mut v, "moved", json!(moved));
+                }
+            }
+            v
+        })
+        .collect();
+    let target_text = plancraft_core::io::canonical(&target).unwrap_or_else(|_| target.clone()).to_string_lossy().into_owned();
+    let mut out = json!({
+        "document": handle,
+        "linked_file": source,
+        "target": target_text,
+        "total": sb.changes().len(),
+        "changes": changes,
+        "notes": sb.notes,
+    });
+    if !sb.read_back.is_empty() {
+        set(&mut out, "read_back_differently", json!(sb.read_back));
+    }
+    if preview {
+        set(&mut out, "written", json!(false));
+        return Ok(out);
+    }
+    ctx.edit_doc(
+        a,
+        Some(handle),
+        "Save Back to Project XML",
+        |p, _| {
+            if !sb.worked_out_for(p) {
+                return err("the plan changed while Save Back was worked out: call save_back_mspdi again");
+            }
+            save_back::write(&sb, &target).map_err(ToolError)?;
+            p.link_saved_back(&sb, &target_text)?;
+            Ok(())
+        },
+        |_, ()| {
+            set(&mut out, "written", json!(true));
+            Ok(out)
+        },
+    )
 }
 
 /// The document chosen and the file to compare it with: `path`, or the one the plan is linked to.

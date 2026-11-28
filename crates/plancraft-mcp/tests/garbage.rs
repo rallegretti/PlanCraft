@@ -237,6 +237,7 @@ fn file_tools_with_junk_in_a_temporary_folder() {
         "export_csv",
         "mspdi_changes",
         "update_from_mspdi",
+        "save_back_mspdi",
     ] {
         let tool = tools.iter().find(|t| t.name == name).unwrap();
         let props: Vec<String> =

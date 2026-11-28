@@ -536,7 +536,7 @@ fn a_read_only_server_offers_only_tools_that_read() {
     let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"get_project") && names.contains(&"list_tasks"), "{names:?}");
     assert!(!names.contains(&"update_task") && !names.contains(&"save_project") && !names.contains(&"export_csv"), "{names:?}");
-    assert!(names.contains(&"mspdi_changes") && !names.contains(&"update_from_mspdi"), "{names:?}");
+    assert!(names.contains(&"mspdi_changes") && !names.contains(&"update_from_mspdi") && !names.contains(&"save_back_mspdi"), "{names:?}");
     assert_eq!(server.call_tool("update_from_mspdi", &json!({ "all": true }))["isError"], true);
     assert!(list["result"]["tools"].as_array().unwrap().iter().all(|t| t["annotations"]["readOnlyHint"] == true));
     assert!(names.len() < McpServer::new(Workspace::default().shared()).tools().len());
@@ -1191,6 +1191,52 @@ fn find_task_id(v: &Value, name: &str) -> Value {
         Value::Array(a) => a.iter().map(|x| find_task_id(x, name)).find(|x| !x.is_null()).unwrap_or(Value::Null),
         _ => Value::Null,
     }
+}
+
+/// An agent saves a plan's changes back into the Project XML file it came from: a preview
+/// first, then the file, keeping what PlanCraft does not read; never into another program's
+/// file, and not over changes made in Project since.
+#[test]
+fn agents_save_a_plan_back_to_its_microsoft_project_xml_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = Client::new();
+    c.call("new_project", json!({ "name": "Exchange", "start": "2026-10-19" }));
+    let a = c.call("create_task", json!({ "name": "Design", "duration": "5d" }));
+    c.call("create_task", json!({ "name": "Build", "duration": "10d", "predecessors": [a["id"]] }));
+    let e = c.call_err("save_back_mspdi", json!({}));
+    assert!(e.contains("not linked"), "{e}");
+    let xml = dir.path().join("plan.xml");
+    c.call("export_mspdi", json!({ "path": xml.to_str().unwrap() }));
+    let text =
+        std::fs::read_to_string(&xml).unwrap().replace("<IgnoreResourceCalendar>", "<Hyperlink>Spec</Hyperlink><IgnoreResourceCalendar>");
+    std::fs::write(&xml, &text).unwrap();
+    c.call("close_project", json!({ "discard_changes": true }));
+    c.call("open_project", json!({ "path": xml.to_str().unwrap() }));
+    let build = find_task_id(&c.call("list_tasks", json!({})), "Build");
+    c.call("update_task", json!({ "task": build, "name": "Build and test" }));
+
+    let preview = c.call("save_back_mspdi", json!({ "preview": true }));
+    assert_eq!(preview["written"], false, "{preview}");
+    assert!(preview["changes"].as_array().unwrap().iter().any(|ch| ch["after_saving"] == "Build and test"), "{preview}");
+    assert_eq!(std::fs::read_to_string(&xml).unwrap(), text, "a preview writes nothing");
+    // Another program's .xml file is never replaced.
+    let pom = dir.path().join("pom.xml");
+    std::fs::write(&pom, "<project/>").unwrap();
+    let e = c.call_err("save_back_mspdi", json!({ "path": pom.to_str().unwrap(), "overwrite": true }));
+    assert!(e.contains("not a Microsoft Project XML file"), "{e}");
+
+    let done = c.call("save_back_mspdi", json!({}));
+    assert_eq!(done["written"], true, "{done}");
+    let written = std::fs::read_to_string(&xml).unwrap();
+    assert!(written.contains("<Name>Build and test</Name>") && written.contains("<Hyperlink>Spec</Hyperlink>"));
+    let after = c.call("mspdi_changes", json!({}));
+    assert!(after["changes"].as_array().unwrap().is_empty(), "{after}");
+
+    // Changed in Project since: update first.
+    std::fs::write(&xml, written.replace("<Name>Design</Name>", "<Name>Design work</Name>")).unwrap();
+    c.call("update_task", json!({ "task": build, "name": "Build, test" }));
+    let e = c.call_err("save_back_mspdi", json!({}));
+    assert!(e.contains("update from it first"), "{e}");
 }
 
 /// The update tools read files: refused when the server may not.

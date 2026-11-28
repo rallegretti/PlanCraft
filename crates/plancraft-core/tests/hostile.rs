@@ -377,6 +377,36 @@ proptest! {
     }
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig { cases: cases(32), ..ProptestConfig::default() })]
+
+    /// Save Back to Project XML: whatever random edits the plan had, the file written back reads
+    /// as the plan holds it (what Project XML carries), updating from it lists nothing, and
+    /// saving back again without edits changes nothing.
+    #[test]
+    fn saving_back_after_random_edits_reads_back_as_the_plan(ops in prop::collection::vec(edit_op(), 0..30)) {
+        use plancraft_core::mspdi::{self, save_back, update};
+        const PATH: &str = "/plans/x.xml";
+        let xml = mspdi::to_xml(&demo_project(start())).0;
+        let mut first = mspdi::from_xml(&xml, "x").map_err(TestCaseError::fail)?.0;
+        first.project_xml = Some(std::sync::Arc::new(update::link_for_import(&first, PATH)));
+        let mut doc = Document::new(1, first, None);
+        for op in ops {
+            let _ = doc.try_edit("junk", ChangeSource::Agent, |p| apply(p, &op));
+        }
+        let sb = save_back::prepare(&doc.project, PATH, xml.as_bytes()).map_err(TestCaseError::fail)?;
+        prop_assert!(sb.read_back.is_empty(), "read back differently: {:?}", sb.read_back);
+        let mut p = doc.project.clone();
+        p.link_saved_back(&sb, PATH).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let (file, _) = mspdi::from_xml(&sb.xml, "x").map_err(TestCaseError::fail)?;
+        let u = update::prepare(&p, file, PATH, Vec::new(), &[]).map_err(|e| TestCaseError::fail(e.to_string()))?;
+        let listed: Vec<String> = u.changes.iter().map(|c| format!("{} {:?}", c.label, c.what)).collect();
+        prop_assert!(listed.is_empty(), "offered after saving back: {listed:?}");
+        let again = save_back::prepare(&p, PATH, sb.xml.as_bytes()).map_err(TestCaseError::fail)?;
+        prop_assert!(again.changes().is_empty(), "saving back again changes {:?}", again.changes().iter().map(|c| &c.label).collect::<Vec<_>>());
+    }
+}
+
 fn collect_leaves<'a>(v: &'a mut serde_json::Value, out: &mut Vec<&'a mut serde_json::Value>) {
     match v {
         serde_json::Value::Array(items) => items.iter_mut().for_each(|i| collect_leaves(i, out)),
@@ -1190,6 +1220,16 @@ fn check_mspdi_bytes(bytes: &[u8]) -> Result<(), TestCaseError> {
             let (again, _) = plancraft_core::mspdi::to_xml(&p);
             prop_assert!(plancraft_core::mspdi::from_xml(&again, "x").is_ok());
             prop_assert_eq!(panics(), before, "scheduling or exporting the import panicked");
+            // Saving a plan back into the file it came from (with an edit, so records are
+            // merged) never panics, and what it writes reads back.
+            p.project_xml = Some(std::sync::Arc::new(plancraft_core::mspdi::update::link_for_import(&p, "/x.xml")));
+            if let Some(t) = p.tasks.first().map(|t| t.id) {
+                let _ = p.set_duration(t, 960, false);
+            }
+            if let Ok(sb) = plancraft_core::mspdi::save_back::prepare(&p, "/x.xml", bytes) {
+                prop_assert!(plancraft_core::mspdi::from_xml(&sb.xml, "x").is_ok(), "Save Back wrote a file it cannot read");
+            }
+            prop_assert_eq!(panics(), before, "saving back panicked");
         }
     }
     Ok(())

@@ -11,6 +11,7 @@ pub mod print;
 pub mod project_info;
 pub mod recurring;
 pub mod resource_info;
+pub mod save_back;
 pub mod server;
 pub mod share;
 pub mod task_info;
@@ -58,6 +59,8 @@ pub struct Dialogs {
     pub csv_export: Option<Bound<csv_export::CsvExport>>,
     /// Update from Microsoft Project XML: closes when another plan becomes active.
     pub xml_update: Option<Bound<xml_update::XmlUpdate>>,
+    /// Save Back to Microsoft Project XML: closes when another plan becomes active.
+    pub save_back: Option<Bound<save_back::SaveBackWindow>>,
     pub resource_info: Option<Bound<resource_info::ResourceInfo>>,
     pub project_info: Option<Bound<project_info::ProjectInfo>>,
     pub working_time: Option<Bound<working_time::WorkingTime>>,

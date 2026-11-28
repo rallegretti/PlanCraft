@@ -828,6 +828,89 @@ impl PlanCraftApp {
         }
     }
 
+    /// File › Save Back to Microsoft Project XML: works out what writing the plan's changes into
+    /// the file it is linked to changes there (reading the file and working it out without the
+    /// workspace lock), and opens the window that lists it.
+    fn save_back_mspdi(&mut self) {
+        let Some((handle, shared, linked, project, revision)) = self.with_doc(|doc, _| {
+            (doc.handle, doc.shared.is_some(), doc.project.project_xml.as_ref().map(|l| l.file.clone()), doc.project.clone(), doc.revision)
+        }) else {
+            return;
+        };
+        if shared {
+            return self.st.toast(
+                ToastKind::Warning,
+                "A plan opened from a server can't be saved back to a Project XML file. Save a copy of it (File › Save As) first.",
+            );
+        }
+        let Some(file) = linked else {
+            return self.st.toast(
+                ToastKind::Warning,
+                "This plan isn't linked to a Microsoft Project XML file. Open the .xml file in PlanCraft, or update this plan from it, and it is linked.",
+            );
+        };
+        let result = plancraft_core::mspdi::save_back::read_file(std::path::Path::new(&file))
+            .and_then(|bytes| plancraft_core::mspdi::save_back::prepare(&project, &file, &bytes));
+        self.dialogs.save_back =
+            Some(dialogs::Bound { doc: handle, dialog: dialogs::save_back::SaveBackWindow { result, file, revision } });
+    }
+
+    /// Writes a Save Back worked out in its window (to the linked file, or one the person picks),
+    /// then links the plan to the file as written.
+    fn write_save_back(&mut self, elsewhere: bool) {
+        let Some(b) = self.dialogs.save_back.as_ref() else { return };
+        let (handle, linked) = (b.doc, b.dialog.file.clone());
+        let Ok(sb) = b.dialog.result.clone() else { return };
+        let target = if elsewhere {
+            let ext = plancraft_core::mspdi::EXTENSION;
+            let source = std::path::Path::new(&linked);
+            let stem = source.file_stem().map_or_else(|| "Plan".to_string(), |s| s.to_string_lossy().into_owned());
+            let mut picker =
+                rfd::FileDialog::new().add_filter("Microsoft Project XML", &[ext]).set_file_name(format!("{stem} (from PlanCraft).{ext}"));
+            if let Some(dir) = source.parent().filter(|d| d.is_dir()) {
+                picker = picker.set_directory(dir);
+            }
+            let Some(path) = picker.save_file() else { return };
+            match export_path(path, ext, "Microsoft Project XML") {
+                Ok(p) if p.exists() && !plancraft_core::mspdi::is_mspdi_file(&p) => {
+                    return self
+                        .st
+                        .toast(ToastKind::Warning, format!("{} isn't a Microsoft Project XML file, so it isn't replaced", p.display()));
+                }
+                Ok(p) => p,
+                Err(why) => return self.st.toast(ToastKind::Warning, why),
+            }
+        } else {
+            PathBuf::from(&linked)
+        };
+        if let Err(e) = plancraft_core::mspdi::save_back::write(&sb, &target) {
+            return self.st.toast(ToastKind::Error, format!("Could not save back: {e}"));
+        }
+        let target_text = plancraft_core::io::canonical(&target).unwrap_or_else(|_| target.clone()).to_string_lossy().into_owned();
+        let ws = self.ws.clone();
+        let mut ws = lock(&ws);
+        let linked_now = ws
+            .index_of(handle)
+            .and_then(|i| ws.docs.get_mut(i))
+            .map(|doc| doc.try_edit("Save Back to Project XML", ChangeSource::User, |p| p.link_saved_back(&sb, &target_text)));
+        drop(ws);
+        self.dialogs.save_back = None;
+        let name = target.file_name().map_or_else(|| target.display().to_string(), |n| n.to_string_lossy().into_owned());
+        match linked_now {
+            Some(Ok(())) => {
+                let n = sb.changes().len();
+                let done = format!("Saved back to {name}: {}", if n == 1 { "1 change".to_string() } else { format!("{n} changes") });
+                self.set_status(done.clone());
+                self.st.toast(ToastKind::Success, done);
+            }
+            Some(Err(e)) => self.st.toast(
+                ToastKind::Warning,
+                format!("Saved back to {name}, but the plan could not be linked to it ({e}): update from it before saving back again"),
+            ),
+            None => self.st.toast(ToastKind::Warning, format!("Saved back to {name}; the plan was closed meanwhile")),
+        }
+    }
+
     /// Shows the file picker for Links Between Projects ▸ Add Project File… (without the workspace
     /// lock, so agents keep working while it is open) and links the file picked.
     fn pick_external_project(&mut self) {
@@ -1063,6 +1146,7 @@ impl PlanCraftApp {
             Command::ExportPdf => self.export_pdf(),
             Command::ExportMspdi => self.export_mspdi(),
             Command::UpdateFromMspdi(path) => self.update_from_mspdi(path),
+            Command::SaveBackMspdi => self.save_back_mspdi(),
             Command::McpPanel => {
                 self.dialogs.mcp = true;
                 self.st.start_page = false;
@@ -2279,7 +2363,9 @@ impl PlanCraftApp {
                                 .map(|f| plancraft_core::custom::custom_column_key(f.id))
                                 .or_else(|| crate::fields::Field::from_key(p, name).map(|f| f.key()))
                         };
-                        if let Some(path) = other.strip_prefix("UpdateFromXml=") {
+                        if other == "SaveBackXml" {
+                            Command::SaveBackMspdi
+                        } else if let Some(path) = other.strip_prefix("UpdateFromXml=") {
                             Command::UpdateFromMspdi(Some(PathBuf::from(path)))
                         } else if let Some(name) = other.strip_prefix("GroupBy=") {
                             Command::GroupBy(field_key(name))
@@ -3032,9 +3118,27 @@ impl PlanCraftApp {
                 _ => dialogs::xml_update::Outcome::Closed,
             });
         }
+        let mut save_back = None;
+        if let Some(b) = self.dialogs.save_back.as_mut() {
+            let active = ws.active_doc().map(|d| d.handle);
+            save_back = Some(match ws.index_of(b.doc).and_then(|i| ws.docs.get(i)) {
+                Some(doc) if Some(doc.handle) == active => b.dialog.show(&ctx, doc),
+                _ => dialogs::save_back::Outcome::Closed,
+            });
+        }
         drop(ws);
         if let Some((doc, table, columns)) = export_csv {
             self.export_csv(doc, table, &columns);
+        }
+        match save_back {
+            None | Some(dialogs::save_back::Outcome::Open) => {}
+            Some(dialogs::save_back::Outcome::Closed) => self.dialogs.save_back = None,
+            Some(dialogs::save_back::Outcome::Refresh) => self.save_back_mspdi(),
+            Some(dialogs::save_back::Outcome::UpdateFirst(path)) => {
+                self.dialogs.save_back = None;
+                self.update_from_mspdi(Some(path));
+            }
+            Some(dialogs::save_back::Outcome::Save { elsewhere }) => self.write_save_back(elsewhere),
         }
         match xml_update {
             None | Some(dialogs::xml_update::Outcome::Open) => {}
@@ -3356,6 +3460,50 @@ mod ui_tests {
         h.state_mut().exec(&ctx, Command::UpdateFromMspdi(Some(path)));
         h.run_steps(2);
         assert!(h.state().dialogs.xml_update.as_ref().is_some_and(|b| b.dialog.update.changes.is_empty()));
+    }
+
+    /// File › Save Back to Microsoft Project XML writes the plan's changes into the file it is
+    /// linked to, keeping what PlanCraft does not read, and links the plan to the file as
+    /// written; a file changed in Project since is refused with a way to update first.
+    #[test]
+    fn save_back_writes_the_plans_changes_into_its_project_xml_file() {
+        use egui_kittest::kittest::Queryable;
+        let dir = crate::recovery::tests::TempDir::new("save-back");
+        let path = dir.0.join("Launch.xml");
+        let demo = plancraft_core::sample::demo_project(plancraft_core::dates::ymd(2026, 10, 19).unwrap());
+        let xml = plancraft_core::mspdi::to_xml(&demo)
+            .0
+            .replace("<IgnoreResourceCalendar>", "<Hyperlink>Spec</Hyperlink><IgnoreResourceCalendar>");
+        std::fs::write(&path, &xml).unwrap();
+        let mut ws = Workspace::default();
+        ws.open(&path).unwrap();
+        let doc = ws.active_doc_mut().unwrap();
+        let id = doc.project.tasks.iter().find(|t| t.name == "Market research").unwrap().id;
+        doc.edit("Rename", |p| p.tasks.iter_mut().find(|t| t.id == id).unwrap().name = "Market study".into()).unwrap();
+        let shared = ws.shared();
+        let mut h = Harness::builder().with_size(vec2(1440.0, 900.0)).build_eframe(move |cc| PlanCraftApp::new(cc, shared));
+        h.run_steps(3);
+        let ctx = h.ctx.clone();
+        h.state_mut().exec(&ctx, Command::SaveBackMspdi);
+        h.run_steps(2);
+        assert!(h.query_all_by_label_contains("Market study").next().is_some(), "the change is listed");
+        h.get_by_label("Save Back").click();
+        h.run_steps(2);
+        assert!(h.state().dialogs.save_back.is_none(), "saving closes the window");
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("<Name>Market study</Name>"));
+        assert_eq!(written.matches("<Hyperlink>Spec</Hyperlink>").count(), xml.matches("<Hyperlink>Spec</Hyperlink>").count(), "kept");
+        let project = lock(&h.state().ws).active_doc().unwrap().project.clone();
+        let u = plancraft_core::mspdi::update::prepare_file(&project, &path, &[]).unwrap();
+        assert!(u.linked && u.changes.is_empty(), "linked to the file as written");
+        // Changed in Project since: refused, with a way to update first.
+        std::fs::write(&path, written.replace("<Name>Beta ready</Name>", "<Name>Beta</Name>")).unwrap();
+        h.state_mut().exec(&ctx, Command::SaveBackMspdi);
+        h.run_steps(2);
+        assert!(h.query_by_label("Update from It First…").is_some());
+        h.get_by_label("Update from It First…").click();
+        h.run_steps(2);
+        assert!(h.state().dialogs.save_back.is_none() && h.state().dialogs.xml_update.is_some(), "the update window instead");
     }
 
     /// Regression: CSV export wrote over whatever file was chosen (the open plan included), and

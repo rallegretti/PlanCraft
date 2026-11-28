@@ -34,6 +34,9 @@ pub enum Command {
     /// Take in what changed in a Microsoft Project XML file (asked for when `None`): the window
     /// listing the changes.
     UpdateFromMspdi(Option<std::path::PathBuf>),
+    /// Write the plan's changes back into the Microsoft Project XML file it is linked to: the
+    /// window listing what changes in the file.
+    SaveBackMspdi,
     Quit,
     StartPage,
     /// Restore a recovery copy (by its stem in the recovery folder).

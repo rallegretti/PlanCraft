@@ -149,16 +149,22 @@ impl XmlLink {
 
 /// What a link recorded of one item.
 #[derive(Clone, Debug, Default, PartialEq)]
-struct LinkItem {
+pub(super) struct LinkItem {
     /// The plan's id for it.
-    id: u32,
+    pub(super) id: u32,
+    /// Whether the plan took it in (an item left out keeps an id, but was never the plan's).
+    pub(super) taken: bool,
     /// A fingerprint of each of its values, by field.
     f: HashMap<String, u32>,
 }
 
+/// The id bit that marks an item the plan did not take in (ids stay below it, see
+/// [`crate::limits::MAX_ID`]).
+const NOT_TAKEN: u32 = 0x8000_0000;
+
 /// A link read back: its items by key, and the file's task order.
-struct Base {
-    items: HashMap<String, LinkItem>,
+pub(super) struct Base {
+    pub(super) items: HashMap<String, LinkItem>,
     order: Vec<(u32, u16)>,
 }
 
@@ -167,10 +173,11 @@ fn hex(text: &str, at: usize, digits: usize) -> Option<u32> {
 }
 
 impl Base {
-    fn read(link: &XmlLink) -> Base {
+    pub(super) fn read(link: &XmlLink) -> Base {
         let mut items = HashMap::with_capacity(link.items.len());
         for (key, packed) in &link.items {
-            let Some(id) = hex(packed, 0, ID_DIGITS) else { continue };
+            let Some(raw) = hex(packed, 0, ID_DIGITS) else { continue };
+            let (id, taken) = (raw & !NOT_TAKEN, raw & NOT_TAKEN == 0);
             let mut f = HashMap::new();
             let mut at = ID_DIGITS;
             while let (Some(n), Some(print)) = (hex(packed, at, FIELD_DIGITS), hex(packed, at.saturating_add(FIELD_DIGITS), PRINT_DIGITS)) {
@@ -179,7 +186,7 @@ impl Base {
                 }
                 at = at.saturating_add(FIELD_DIGITS + PRINT_DIGITS);
             }
-            items.insert(key.clone(), LinkItem { id, f });
+            items.insert(key.clone(), LinkItem { id, taken, f });
         }
         let step = ID_DIGITS + LEVEL_DIGITS;
         let order = (0..link.order.len() / step)
@@ -202,15 +209,19 @@ impl Base {
     }
 }
 
-/// Packs items (key, the plan's id, fingerprints by field) and the file's task order as a link to
-/// `path`. A link too large keeps only the path.
-fn pack(path: &str, items: Vec<(String, u32, BTreeMap<String, u32>)>, order: &[(u32, u16)]) -> XmlLink {
-    let names: BTreeSet<&String> = items.iter().flat_map(|(_, _, f)| f.keys()).collect();
+/// One item to pack: its key, the plan's id, whether the plan took it in, and its fingerprints.
+type Packed = (String, u32, bool, BTreeMap<String, u32>);
+
+/// Packs items and the file's task order as a link to `path`. A link too large keeps only the
+/// path.
+fn pack(path: &str, items: Vec<Packed>, order: &[(u32, u16)]) -> XmlLink {
+    let names: BTreeSet<&String> = items.iter().flat_map(|(_, _, _, f)| f.keys()).collect();
     let fields: Vec<String> = names.iter().map(|n| (*n).clone()).collect();
     let number: HashMap<&String, usize> = names.iter().enumerate().map(|(i, n)| (*n, i)).collect();
     let mut packed = BTreeMap::new();
-    for (key, id, f) in &items {
-        let mut text = format!("{id:08x}");
+    for (key, id, taken, f) in &items {
+        let raw = if *taken { *id & !NOT_TAKEN } else { *id | NOT_TAKEN };
+        let mut text = format!("{raw:08x}");
         for (name, print) in f {
             if let Some(n) = number.get(name) {
                 text.push_str(&format!("{n:04x}{print:08x}"));
@@ -396,6 +407,8 @@ pub struct Update {
     /// The plan's id counters when the update was worked out (applying to another plan, or one
     /// that changed since, is refused).
     ids: IdCounters,
+    /// The keys of the items the link recorded as taken in.
+    taken_before: HashSet<String>,
 }
 
 impl Update {
@@ -483,13 +496,13 @@ impl Fnv64 {
 
 /// One id map per kind (file or projected ids → this plan's).
 #[derive(Default)]
-struct Maps(BTreeMap<Kind, HashMap<u32, u32>>);
+pub(super) struct Maps(BTreeMap<Kind, HashMap<u32, u32>>);
 
 impl Maps {
-    fn get(&self, kind: Kind, id: u32) -> u32 {
+    pub(super) fn get(&self, kind: Kind, id: u32) -> u32 {
         self.0.get(&kind).and_then(|m| m.get(&id)).copied().unwrap_or(id)
     }
-    fn set(&mut self, kind: Kind, from: u32, to: u32) {
+    pub(super) fn set(&mut self, kind: Kind, from: u32, to: u32) {
         self.0.entry(kind).or_default().insert(from, to);
     }
     fn has(&self, kind: Kind, from: u32) -> bool {
@@ -501,7 +514,7 @@ impl Maps {
 }
 
 /// Rewrites every id in `p` (and every reference to one) through `m`.
-fn remap(p: &mut Project, m: &Maps) {
+pub(super) fn remap(p: &mut Project, m: &Maps) {
     let task = |id: TaskId| TaskId(m.get(Kind::Task, id.0));
     let cal = |id: CalendarId| CalendarId(m.get(Kind::Calendar, id.0));
     let field = |id: CustomFieldId| CustomFieldId(m.get(Kind::CustomField, id.0));
@@ -549,7 +562,7 @@ fn name_key(s: &str) -> String {
 }
 
 /// A name as a key records it: as it is when short, by a hash when long.
-fn name_in_key(s: &str) -> String {
+pub(super) fn name_in_key(s: &str) -> String {
     let k = name_key(s);
     if k.len() <= LONGEST_NAME_IN_KEY {
         k
@@ -986,7 +999,7 @@ fn set_path(item: &mut Map<String, Value>, field: &str, value: Option<&Value>) {
 // ---------------------------------------------------------------------------
 
 /// The plan passed through Project XML (only what the format carries), in the plan's ids.
-fn projection(here: &Project) -> PlanResult<Project> {
+pub(super) fn projection(here: &Project) -> PlanResult<Project> {
     let (xml, _) = super::to_xml(here);
     let (mut p, _) = super::from_xml(&xml, &here.name).map_err(PlanError::Invalid)?;
     let m = match_items(here, &p, None, &[], true);
@@ -1052,6 +1065,18 @@ fn label(kind: Kind, item: &Map<String, Value>, names: [&Names; 2]) -> String {
 /// Works out what updating `here` from a file's plan (`file`, as read from `path`, with what
 /// reading it noted) would change. `pairs`: tasks paired by hand (the file's id, the plan's).
 pub fn prepare(here: &Project, file: Project, path: &str, notes: Vec<String>, pairs: &[(u32, u32)]) -> PlanResult<Update> {
+    prepare_in(here, &projection(here)?, file, path, notes, pairs)
+}
+
+/// [`prepare`], with `here`'s projection worked out already (it is the slow part).
+pub(super) fn prepare_in(
+    here: &Project,
+    proj: &Project,
+    file: Project,
+    path: &str,
+    notes: Vec<String>,
+    pairs: &[(u32, u32)],
+) -> PlanResult<Update> {
     let link = here.project_xml.as_deref();
     let read = link.filter(|l| !l.items.is_empty()).map(Base::read);
     let (base, linked_to) = match (link, read) {
@@ -1061,7 +1086,6 @@ pub fn prepare(here: &Project, file: Project, path: &str, notes: Vec<String>, pa
         _ => (None, None),
     };
     let base = base.as_ref();
-    let proj = projection(here)?;
     let matching = match_items(here, &file, base, pairs, false);
     let file_tasks: Vec<u32> = file.tasks.iter().map(|t| t.id.0).collect();
     let file_names: HashMap<u32, String> = file.tasks.iter().map(|t| (t.id.0, t.name.clone())).collect();
@@ -1070,7 +1094,7 @@ pub fn prepare(here: &Project, file: Project, path: &str, notes: Vec<String>, pa
     let first_new = matching.first_new.clone();
     let is_new = |kind: Kind, id: u32| first_new.get(&kind).is_some_and(|f| id >= *f);
 
-    let (ps, fs, here_top) = (state(&proj)?, state(&st)?, state(here)?);
+    let (ps, fs, here_top) = (state(proj)?, state(&st)?, state(here)?);
     let here_items: HashMap<Kind, HashMap<u32, &Map<String, Value>>> =
         Kind::LISTS.iter().map(|k| (*k, items_of(&here_top, *k).into_iter().collect())).collect();
     let item_base = |kind: Kind, id: u32| base.and_then(|b| matching.keys.get(&(kind, id)).and_then(|k| b.items.get(k)));
@@ -1179,7 +1203,7 @@ pub fn prepare(here: &Project, file: Project, path: &str, notes: Vec<String>, pa
 
     // The outline: the order and levels of the tasks on both sides (and, linked, in the link).
     let seq = |p: &Project| p.tasks.iter().map(|t| (t.id.0, t.outline_level)).collect::<Vec<_>>();
-    let (here_seq, file_seq) = (seq(&proj), seq(&st));
+    let (here_seq, file_seq) = (seq(proj), seq(&st));
     let base_seq: Option<Vec<(u32, u16)>> = base.map(|b| {
         b.order
             .iter()
@@ -1240,7 +1264,35 @@ pub fn prepare(here: &Project, file: Project, path: &str, notes: Vec<String>, pa
         first_new,
         file_tasks,
         ids: here.ids.clone(),
+        taken_before: base.map(|b| b.items.iter().filter(|(_, i)| i.taken).map(|(k, _)| k.clone()).collect()).unwrap_or_default(),
     })
+}
+
+/// What the plan changed since its link recorded the file (Save Back writes only those items).
+pub(super) struct HereChanges {
+    /// Items the link knows whose values the plan changed, by kind and the plan's id.
+    pub(super) items: HashSet<(Kind, u32)>,
+    /// The plan's own values changed.
+    pub(super) plan: bool,
+}
+
+/// Which items the plan changed since `base` recorded the file (as Project XML carries them).
+pub(super) fn here_changes(proj: &Project, base: &Base) -> PlanResult<HereChanges> {
+    let top = state(proj)?;
+    let by_id: HashMap<(Kind, u32), &LinkItem> =
+        base.items.iter().filter(|(_, i)| i.id != 0).filter_map(|(k, i)| Kind::of_key(k).map(|kind| ((kind, i.id), i))).collect();
+    let mut items = HashSet::new();
+    for kind in Kind::LISTS {
+        for (id, item) in items_of(&top, kind) {
+            if let Some(b) = by_id.get(&(kind, id))
+                && !unchanged(&item_fields(kind, item), b)
+            {
+                items.insert((kind, id));
+            }
+        }
+    }
+    let plan = base.items.get("plan").is_none_or(|b| !unchanged(&plan_fields(&top), b));
+    Ok(HereChanges { items, plan })
 }
 
 /// Reads a Project XML file and works out what updating `here` from it would change. `path`
@@ -1254,18 +1306,43 @@ pub fn prepare_file(here: &Project, path: &std::path::Path, pairs: &[(u32, u32)]
 pub fn link_for_import(p: &Project, path: &str) -> XmlLink {
     let m = match_items(p, p, None, &[], true);
     let file_tasks: Vec<u32> = p.tasks.iter().map(|t| t.id.0).collect();
-    new_link(p, &m.keys, path, &file_tasks).unwrap_or_else(|_| XmlLink { file: path.to_string(), ..XmlLink::default() })
+    new_link(p, &m.keys, &|_, _, _| true, path, &file_tasks).unwrap_or_else(|_| XmlLink { file: path.to_string(), ..XmlLink::default() })
 }
 
-/// A link to `path` recording `file` (in the plan's ids), each item under its key in `keys`.
-fn new_link(file: &Project, keys: &HashMap<(Kind, u32), String>, path: &str, file_tasks: &[u32]) -> PlanResult<XmlLink> {
+/// The link of a plan just saved back to `path` (Save Back to Project XML), recording `file` (the
+/// file as written, read back) whose tasks and resources have the unique ids `uids` gives
+/// (file id → the plan's id, and whether the plan took it in).
+pub(super) fn link_for_saved(here: &Project, file: &Project, uids: &HashMap<String, (u32, bool)>, path: &str) -> PlanResult<XmlLink> {
+    let items = uids.iter().map(|(k, (id, taken))| (k.clone(), LinkItem { id: *id, taken: *taken, f: HashMap::new() })).collect();
+    let base = Base { items, order: Vec::new() };
+    let m = match_items(here, file, Some(&base), &[], false);
+    let file_tasks: Vec<u32> = file.tasks.iter().map(|t| t.id.0).collect();
+    let mut st = file.clone();
+    remap(&mut st, &m.maps);
+    // Taken in: what the plan holds (an item the file keeps that the plan never took in, and
+    // what refers to one, is not the plan's).
+    let top = state(here)?;
+    let held: HashSet<(Kind, u32)> = Kind::LISTS.iter().flat_map(|k| items_of(&top, *k).into_iter().map(move |(id, _)| (*k, id))).collect();
+    let taken = |kind: Kind, id: u32, key: &str| held.contains(&(kind, id)) || uids.get(key).is_some_and(|(_, t)| *t);
+    new_link(&st, &m.keys, &taken, path, &file_tasks)
+}
+
+/// A link to `path` recording `file` (in the plan's ids), each item under its key in `keys`;
+/// `taken` says whether the plan took an item in.
+fn new_link(
+    file: &Project,
+    keys: &HashMap<(Kind, u32), String>,
+    taken: &dyn Fn(Kind, u32, &str) -> bool,
+    path: &str,
+    file_tasks: &[u32],
+) -> PlanResult<XmlLink> {
     let top = state(file)?;
-    let mut items = vec![("plan".to_string(), 0, fingerprints(&plan_fields(&top)))];
+    let mut items: Vec<Packed> = vec![("plan".to_string(), 0, true, fingerprints(&plan_fields(&top)))];
     for kind in Kind::LISTS {
         for (id, item) in items_of(&top, kind) {
             let Some(key) = keys.get(&(kind, id)) else { continue };
             if key.len() <= MAX_LINK_KEY {
-                items.push((key.clone(), id, fingerprints(&item_fields(kind, item))));
+                items.push((key.clone(), id, taken(kind, id, key), fingerprints(&item_fields(kind, item))));
             }
         }
     }
@@ -1353,7 +1430,6 @@ pub fn apply(p: &mut Project, u: &Update, chosen: &BTreeSet<usize>) -> PlanResul
     let id_of = |kind: Kind, id: u32| real.get(kind, id);
     let added_real: HashSet<(Kind, u32)> = added.iter().map(|(k, id)| (*k, id_of(*k, *id))).collect();
     let keys_real: HashMap<(Kind, u32), String> = u.keys.iter().map(|((k, id), key)| ((*k, id_of(*k, *id)), key.clone())).collect();
-    let link = new_link(&st, &keys_real, &u.file, &u.file_tasks)?;
 
     let mut top = here_top;
     let fs = state(&st)?;
@@ -1438,12 +1514,15 @@ pub fn apply(p: &mut Project, u: &Update, chosen: &BTreeSet<usize>) -> PlanResul
     let mut out: Project = serde_json::from_value(Value::Object(top))
         .map_err(|e| PlanError::Internal(format!("the updated plan could not be read back ({e})")))?;
     keep_what_the_file_cannot_carry(&mut out, p, &from_file);
-    out.project_xml = Some(std::sync::Arc::new(link));
     let _ = crate::limits::sanitize(&mut out);
     // Counted as the plan holds them now (an assignment of a resource not taken in is dropped).
     let out_top = state(&out)?;
     let now: HashSet<(Kind, u32)> =
         Kind::LISTS.iter().flat_map(|k| items_of(&out_top, *k).into_iter().map(move |(id, _)| (*k, id))).collect();
+    // Taken in: what the plan holds, and what it held before (taken out here since).
+    let taken = |kind: Kind, id: u32, key: &str| now.contains(&(kind, id)) || u.taken_before.contains(key);
+    let link = new_link(&st, &keys_real, &taken, &u.file, &u.file_tasks)?;
+    out.project_xml = Some(std::sync::Arc::new(link));
     done.removed = removed.len();
     done.added = added_real.iter().filter(|k| now.contains(k)).count();
     *p = out;
