@@ -1208,6 +1208,9 @@ fn calculate(p: &mut Project) -> ScheduleReport {
     let mut report = ScheduleReport { warnings: order_warn, ..Default::default() };
     let crit = p.settings.critical_slack;
     let dangling: HashSet<TaskId> = p.ccpm.as_ref().map(|c| c.dangling.iter().copied().collect()).unwrap_or_default();
+    // In Critical Chain mode the critical tasks are the critical chain's (every view, filter and
+    // report then agrees on what is critical).
+    let chain: Option<HashSet<TaskId>> = p.ccpm.as_ref().map(|c| c.critical_chain.iter().copied().collect());
 
     for (i, t) in p.tasks.iter_mut().enumerate() {
         if t.sched.is_summary {
@@ -1230,7 +1233,11 @@ fn calculate(p: &mut Project) -> ScheduleReport {
         t.sched.duration = if t.is_milestone() { 0 } else { t.duration };
         t.sched.rollup_start = None;
         t.sched.rollup_finish = None;
-        t.sched.critical = t.active && !t.is_complete() && t.mode == ScheduleMode::Auto && ts <= crit;
+        let on_path = match &chain {
+            Some(c) => c.contains(&t.id),
+            None => ts <= crit,
+        };
+        t.sched.critical = t.active && !t.is_complete() && t.mode == ScheduleMode::Auto && on_path;
         if let (Some(dl), Some(f)) = (t.deadline, d.ef)
             && f > dl
         {

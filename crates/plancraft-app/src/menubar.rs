@@ -449,7 +449,7 @@ fn toolbar(ui: &mut Ui, st: &mut UiState, info: &MenuInfo, settings: &AppSetting
             sep(ui);
             if button(
                 ui,
-                "⏳",
+                "🛡",
                 Some("Critical Chain"),
                 "Critical Chain scheduling: focused estimates, with the safety pooled into buffers (off unless you turn it on)",
                 doc,
@@ -645,7 +645,13 @@ fn toolbar(ui: &mut Ui, st: &mut UiState, info: &MenuInfo, settings: &AppSetting
                 toggle(ui, "☰", "Project Summary", "Show the project summary bar", &mut g.show_project_summary);
                 return;
             }
-            toggle(ui, "⚠", "Critical Path", "Highlight critical tasks", &mut g.show_critical);
+            // In Critical Chain mode the critical tasks are the critical chain's.
+            let (critical, tip) = if info.chain_on {
+                ("Critical Chain", "Highlight the critical chain")
+            } else {
+                ("Critical Path", "Highlight critical tasks")
+            };
+            toggle(ui, "⚠", critical, tip, &mut g.show_critical);
             toggle(ui, "⌛", "Slack", "Show total slack after each task", &mut g.show_slack);
             toggle(ui, "📏", "Baseline", "Show baseline bars (the Tracking Gantt always does)", &mut g.show_baseline);
             egui::ComboBox::from_id_salt("tb_baseline_slot")

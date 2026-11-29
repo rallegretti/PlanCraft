@@ -171,12 +171,6 @@ pub fn show(ui: &mut Ui, rect: Rect, g: &mut GanttState, scroll_y: &mut f32, inp
     let rh = input.row_height;
     let tracking = input.kind == ChartKind::Tracking;
     let multi = input.kind == ChartKind::Baselines;
-    // In Critical Chain mode the critical tasks shown are the critical chain's.
-    let chain: Option<std::collections::HashSet<TaskId>> = p.ccpm.as_ref().map(|c| c.critical_chain.iter().copied().collect());
-    let is_critical = |t: &Task| match &chain {
-        Some(c) => c.contains(&t.id),
-        None => t.sched.critical,
-    };
     let multi_slots: Vec<u8> = baseline_slots(g.multi_baselines).collect();
     let header = Rect::from_min_size(rect.min, vec2(rect.width() - 12.0, input.header_height));
     let body = Rect::from_min_max(pos2(rect.left(), header.bottom()), pos2(rect.right() - 12.0, rect.bottom() - 12.0));
@@ -301,7 +295,7 @@ pub fn show(ui: &mut Ui, rect: Rect, g: &mut GanttState, scroll_y: &mut f32, inp
                 if (pg.y < top_vis && sg.y < top_vis) || (pg.y > bot_vis && sg.y > bot_vis) {
                     continue;
                 }
-                let critical = g.show_critical && is_critical(t) && p.task(pid).is_some_and(is_critical);
+                let critical = g.show_critical && t.sched.critical && p.task(pid).is_some_and(|pt| pt.sched.critical);
                 let stroke = if critical { Stroke::new(1.2, theme::pal().BAR_CRITICAL_EDGE) } else { link_stroke };
                 let color = stroke.color;
                 let down = sg.y > pg.y;
@@ -413,7 +407,7 @@ pub fn show(ui: &mut Ui, rect: Rect, g: &mut GanttState, scroll_y: &mut f32, inp
         };
         let y = bg.y;
         let (x0, x1) = (bg.x0, bg.x1.max(bg.x0));
-        let critical = (g.show_critical || tracking) && is_critical(t);
+        let critical = (g.show_critical || tracking) && t.sched.critical;
         let summary = t.sched.is_summary;
         let bar_rect = Rect::from_min_max(pos2(x0, y - BAR_H / 2.0), pos2(x1.max(x0 + 1.0), y + BAR_H / 2.0));
 
@@ -574,12 +568,12 @@ pub fn show(ui: &mut Ui, rect: Rect, g: &mut GanttState, scroll_y: &mut f32, inp
                 let sx = g.x_of(chart_left, lf);
                 bp.hline(x1..=sx, yc + BAR_H / 2.0 + 2.0, Stroke::new(1.5, theme::pal().BAR_SLACK));
             }
-            if t.deadline.is_some_and(|dl| t.sched.finish.is_some_and(|f| f > dl)) {
+            if t.buffer.is_none() && t.deadline.is_some_and(|dl| t.sched.finish.is_some_and(|f| f > dl)) {
                 bp.text(pos2(x1 + 3.0, yc - 8.0), Align2::LEFT_CENTER, "⚠", FontId::proportional(10.0), theme::pal().ERROR);
             }
         }
-        // Deadline marker.
-        if let Some(dl) = t.deadline {
+        // Deadline marker (a feeding buffer's deadline is only where it joins the chain).
+        if let Some(dl) = t.deadline.filter(|_| t.buffer.is_none()) {
             let xd = g.x_of(chart_left, dl);
             bp.add(Shape::convex_polygon(
                 vec![pos2(xd, yc - 6.0), pos2(xd + 5.0, yc - 6.0), pos2(xd, yc - 1.0)],
@@ -588,9 +582,12 @@ pub fn show(ui: &mut Ui, rect: Rect, g: &mut GanttState, scroll_y: &mut f32, inp
             ));
             bp.vline(xd, (yc - 6.0)..=(yc + 6.0), Stroke::new(1.0, theme::pal().DEADLINE));
         }
-        // Resource names to the right.
+        // Resource names to the right (a buffer's kind and size: it has no resources).
         if g.show_resource_names && !summary && !t.is_milestone() {
-            let names = p.format_resource_names(t.id);
+            let names = match &t.buffer {
+                Some(b) => format!("{} {}", b.kind.label(), p.format_duration(t.duration, false)),
+                None => p.format_resource_names(t.id),
+            };
             if !names.is_empty() {
                 bp.text(
                     pos2(x1 + 6.0, yc),
@@ -901,10 +898,8 @@ pub fn show(ui: &mut Ui, rect: Rect, g: &mut GanttState, scroll_y: &mut f32, inp
             }
             if let Some(b) = &t.buffer {
                 text += &format!("\n{}", crate::columns::buffer_text(p, t, b));
-            } else if p.ccpm.is_some() {
-                if is_critical(t) {
-                    text += "\nOn the critical chain";
-                }
+            } else if t.sched.critical && p.ccpm.is_some() {
+                text += "\nOn the critical chain";
             } else if t.sched.critical {
                 text += "\nOn the critical path";
             }

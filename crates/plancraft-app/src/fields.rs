@@ -421,6 +421,27 @@ mod tests {
         assert_eq!(Field::from_key(&p, "focused_duration"), Some(focused));
     }
 
+    /// Regression: clearing Focused over a selection that held a buffer failed for all rows, and
+    /// a summary took a value no one could see.
+    #[test]
+    fn estimates_on_rows_without_them_clear_quietly_and_refuse_values() {
+        let mut p = plancraft_core::sample::demo_project(plancraft_core::dates::ymd(2026, 10, 19).unwrap());
+        p.fill_chain_estimates(50);
+        p.enable_critical_chain(Default::default()).unwrap();
+        let focused = Field::Builtin(TaskCol::FocusedDuration);
+        let buffer = p.tasks.iter().find(|t| t.buffer.is_some()).unwrap().id;
+        let summary = p.tasks.iter().find(|t| t.sched.is_summary).unwrap().id;
+        let leaf = p.tasks.iter().find(|t| plancraft_core::ccpm::takes_estimate(t)).unwrap().id;
+        for id in [leaf, buffer, summary] {
+            focused.commit(&mut p, id, "").unwrap();
+        }
+        assert_eq!(p.task(leaf).unwrap().focused_duration, None, "the leaf is cleared");
+        for id in [buffer, summary] {
+            assert!(focused.commit(&mut p, id, "1d").is_err());
+            assert_eq!(p.task(id).unwrap().focused_duration, None);
+        }
+    }
+
     #[test]
     fn every_default_table_column_has_a_key() {
         for table in TaskTable::ALL {

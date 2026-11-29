@@ -69,8 +69,10 @@ fn lanes(p: &Project, st: &UiState) -> Vec<Lane> {
         .iter()
         .enumerate()
         .filter(|(_, t)| {
+            // Critical Chain buffers are nobody's work.
             !t.sched.is_summary
                 && !t.is_milestone()
+                && t.buffer.is_none()
                 && !p.assignments_for_task(t.id).any(|a| p.resource(a.resource).is_some_and(|r| r.kind == ResourceType::Work))
         })
         .map(|(i, _)| i)

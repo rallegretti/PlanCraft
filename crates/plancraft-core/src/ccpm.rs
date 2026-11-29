@@ -304,7 +304,15 @@ fn takes_focus(t: &Task) -> bool {
         && !t.elapsed
         && t.actual_start.is_none()
         && t.actual_finish.is_none()
+        && t.percent_complete == 0
         && t.buffer.is_none()
+}
+
+/// Whether a task can take Critical Chain estimates that the mode uses: an automatically
+/// scheduled, unstarted leaf with a duration of working time (not a buffer). Others keep their
+/// duration when the mode is on.
+pub fn takes_estimate(t: &Task) -> bool {
+    takes_focus(t) && t.duration > 0
 }
 
 /// The earliest start or latest finish among a row's leaves, with the leaf's row.
@@ -736,10 +744,14 @@ impl Project {
     /// duration as safe (unless it has a safe estimate). Returns how many it gave estimates.
     pub fn fill_chain_estimates(&mut self, percent: u8) -> usize {
         let percent = i64::from(percent.clamp(1, 100));
+        // While the mode is on, a task's duration is its focused one: go by the one it had.
+        let had: HashMap<TaskId, Minutes> =
+            self.ccpm.as_ref().map(|c| c.saved.iter().map(|s| (s.task, s.duration)).collect()).unwrap_or_default();
         let mut n = 0usize;
-        for t in self.tasks.iter_mut().filter(|t| takes_focus(t) && t.focused_duration.is_none() && t.duration > 0) {
-            let safe = t.safe_duration.unwrap_or(t.duration).max(1);
-            let focused = (t.duration.saturating_mul(percent) / 100).clamp(1, safe);
+        for t in self.tasks.iter_mut().filter(|t| takes_estimate(t) && t.focused_duration.is_none()) {
+            let duration = had.get(&t.id).copied().unwrap_or(t.duration).max(1);
+            let safe = t.safe_duration.unwrap_or(duration).max(1);
+            let focused = (duration.saturating_mul(percent) / 100).clamp(1, safe);
             t.focused_duration = Some(focused);
             t.safe_duration = Some(safe);
             n = n.saturating_add(1);
@@ -1146,6 +1158,7 @@ impl Project {
             let mut t = Task::new(TaskId(0), name, mpd);
             t.duration = b.size;
             t.estimated = false;
+            t.show_on_board = false;
             t.outline_level = level;
             t.predecessors.push(Dependency { predecessor: TaskRef::Local(b.after), kind: LinkType::FS, lag: Lag::None });
             if b.kind == BufferKind::Feeding {

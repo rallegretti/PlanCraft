@@ -190,10 +190,10 @@ A milestone is a checkpoint with a **deliverable**, such as "Signed project char
 
 ### Critical Chain (optional)
 
-For teams that plan with Critical Chain, **Project ▸ Critical Chain** turns it on for one plan; it stays off otherwise, and nothing about it shows until you use it.
+For teams that plan with Critical Chain, **Project ▸ Critical Chain** turns it on for one plan. It stays off otherwise: apart from that button, nothing about it shows until a plan uses it.
 
-- Give tasks a **focused** estimate (aggressive, about even odds) and a **safe** one (with the usual safety), in the Critical Chain table, or let PlanCraft fill them in from the durations.
-- Turned on, each task is planned on its focused estimate, people are leveled, and the **critical chain** is found: the longest chain of tasks, counting who waits for whom. The safety taken out of the tasks is pooled into **buffers**: a project buffer before the finish, a feeding buffer where each other chain joins (it never pushes the critical chain), and, if you like, one before each milestone on the chain. Buffers show as striped bars.
+- Give tasks a **focused** estimate (the time with no padding, about even odds) and a **safe** one (with the usual padding). The window fills them in from the durations (focused = half, unless you choose another share), and turning it on with none does so first; after that the Critical Chain table shows them, as Focused and Safe columns you can edit.
+- Turned on, each task is planned on its focused estimate, people are leveled, and the **critical chain** is found: the longest chain of tasks, counting who waits for whom. The safety taken out of the tasks is pooled into **buffers**: a project buffer before the finish, a feeding buffer where each other chain joins (it never pushes the critical chain), and, if you like, one before each milestone on the chain. Buffers show as striped bars, and the critical chain in red.
 - The window shows the focused finish (the aggressive date) and the committed finish (the date to promise), and warns about chains no buffer protects. Turning it off puts the plan back.
 
 ### Print and share
