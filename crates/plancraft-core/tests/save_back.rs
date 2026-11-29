@@ -362,3 +362,42 @@ fn critical_chain_saves_back_and_its_fields_keep_their_slots() {
     assert!(back.ccpm.is_none() && back.tasks.iter().all(|t| t.buffer.is_none()));
     assert!(!off.contains("<Value>Project buffer</Value>"));
 }
+
+#[test]
+fn critical_chain_saves_back_when_task_ids_and_unique_ids_differ() {
+    use plancraft_core::ccpm::CcpmSettings;
+    let xml = project_file();
+    let mut p = imported(&xml);
+    // Ids used up (deleted tasks), so a new task's id is not the unique id it gets in the file.
+    for _ in 0..2 {
+        let gone = p.add_task("Gone", None);
+        p.delete_tasks(&[gone]).unwrap();
+    }
+    let live = id(&p, "Product live");
+    let at = p.task_index(live).unwrap();
+    let wrap = p.add_task("Wrap-up", Some(at));
+    p.set_duration(wrap, 3 * 480, false).unwrap();
+    let before_live: Vec<TaskId> = p.task(live).unwrap().predecessors.iter().filter_map(|d| d.predecessor.local()).collect();
+    for pred in before_live {
+        p.link(pred.into(), wrap, LinkType::FS, Lag::None).unwrap();
+    }
+    p.link(wrap.into(), live, LinkType::FS, Lag::None).unwrap();
+    // A newer task above it takes the first new unique id.
+    let prep = p.add_task("Prep", Some(0));
+    p.link(prep.into(), wrap, LinkType::FS, Lag::None).unwrap();
+    p.fill_chain_estimates(50);
+    p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    let names =
+        |q: &Project| -> Vec<String> { q.ccpm.as_ref().unwrap().critical_chain.iter().map(|t| q.task(*t).unwrap().name.clone()).collect() };
+    assert!(names(&p).contains(&"Wrap-up".to_string()), "{:?}", names(&p));
+    let out = save(&mut p, &xml);
+    let rec = record(&out, "Task", "Wrap-up");
+    let uid: u32 = rec[rec.find("<UID>").unwrap() + 5..rec.find("</UID>").unwrap()].parse().unwrap();
+    assert_ne!(uid, wrap.0, "the case: its unique id in the file is not its id");
+    let (back, _) = mspdi::from_xml(&out, "Launch").unwrap();
+    assert_eq!(names(&back), names(&p));
+    let kinds = |q: &Project| -> Vec<(String, plancraft_core::ccpm::BufferKind)> {
+        q.tasks.iter().filter_map(|t| t.buffer.as_ref().map(|b| (t.name.clone(), b.kind))).collect()
+    };
+    assert_eq!(kinds(&back), kinds(&p));
+}

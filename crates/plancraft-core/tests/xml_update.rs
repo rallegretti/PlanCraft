@@ -450,4 +450,12 @@ fn critical_chain_records_stay_through_an_update() {
     assert_eq!(here.task(research).unwrap().focused_duration, Some(480));
     assert_eq!(here.ccpm.as_ref().unwrap().history, history, "the plan keeps its own records");
     assert!(here.tasks.iter().filter_map(|t| t.buffer.as_ref()).all(|b| !b.chain.is_empty()));
+    assert!(!u.notes.iter().any(|n| n.contains("Critical Chain")), "{:?}", u.notes);
+
+    // A buffer's kind changed in the file: kept here, and said.
+    let mut file = here.clone();
+    let b = file.tasks.iter_mut().find(|t| t.buffer.is_some()).unwrap();
+    b.buffer.as_mut().unwrap().kind = plancraft_core::ccpm::BufferKind::Milestone;
+    let u = update(&here, &file);
+    assert!(u.notes.iter().any(|n| n.contains("Critical Chain")), "{:?}", u.notes);
 }

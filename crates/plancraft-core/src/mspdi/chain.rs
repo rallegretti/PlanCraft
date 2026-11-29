@@ -22,10 +22,13 @@ pub enum ChainField {
     PlannedSize,
     /// The mode's settings (as JSON), on one row.
     Settings,
+    /// A task's duration before the mode put it on its focused estimate (what turning the mode
+    /// off puts back), on the tasks it changed.
+    Before,
 }
 
 impl ChainField {
-    pub const ALL: [ChainField; 7] = [
+    pub const ALL: [ChainField; 8] = [
         ChainField::Focused,
         ChainField::Safe,
         ChainField::Buffer,
@@ -33,6 +36,7 @@ impl ChainField {
         ChainField::PlannedStart,
         ChainField::PlannedSize,
         ChainField::Settings,
+        ChainField::Before,
     ];
 
     /// The field's name (its alias in the file).
@@ -45,12 +49,13 @@ impl ChainField {
             ChainField::PlannedStart => "Buffer Planned Start",
             ChainField::PlannedSize => "Buffer Planned Size",
             ChainField::Settings => "Critical Chain Settings",
+            ChainField::Before => "Duration Before Critical Chain",
         }
     }
 
     pub fn kind(self) -> CustomFieldKind {
         match self {
-            ChainField::Focused | ChainField::Safe | ChainField::PlannedSize => CustomFieldKind::Duration,
+            ChainField::Focused | ChainField::Safe | ChainField::PlannedSize | ChainField::Before => CustomFieldKind::Duration,
             ChainField::Buffer | ChainField::Settings => CustomFieldKind::Text,
             ChainField::OnChain => CustomFieldKind::Flag,
             ChainField::PlannedStart => CustomFieldKind::Date,
@@ -62,6 +67,26 @@ impl ChainField {
     pub fn of(name: &str, kind: CustomFieldKind) -> Option<ChainField> {
         let name = name.trim();
         ChainField::ALL.into_iter().find(|f| f.kind() == kind && f.name().eq_ignore_ascii_case(name))
+    }
+}
+
+/// What a plan's own custom field named like a Critical Chain field (of its kind) has after its
+/// name in the file, so reading the file back does not take it for one.
+const OWN: &str = " (field)";
+
+/// The name a plan's own custom field goes by in the file.
+pub fn alias_of_plan_field(name: &str, kind: CustomFieldKind) -> String {
+    match ChainField::of(name, kind) {
+        Some(_) => format!("{}{OWN}", name.trim()),
+        None => name.to_string(),
+    }
+}
+
+/// A plan custom field's name from its name in the file (undoing [`alias_of_plan_field`]).
+pub fn plan_field_name(alias: &str, kind: CustomFieldKind) -> String {
+    match alias.trim().strip_suffix(OWN) {
+        Some(stem) if ChainField::of(stem, kind).is_some() => stem.to_string(),
+        _ => alias.to_string(),
     }
 }
 
@@ -108,5 +133,11 @@ mod tests {
         assert_eq!(settings_of("{\"percent\": 5000}").map(|s| s.percent), Some(crate::ccpm::MAX_PERCENT));
         assert_eq!(settings_of("{\"percent\": 99999}"), None, "not a number it holds");
         assert_eq!(settings_of("not json"), None);
+        // A plan's own field named like one goes by another name in the file, and back.
+        let alias = alias_of_plan_field("Buffer Type", CustomFieldKind::Text);
+        assert_eq!(ChainField::of(&alias, CustomFieldKind::Text), None);
+        assert_eq!(plan_field_name(&alias, CustomFieldKind::Text), "Buffer Type");
+        assert_eq!(alias_of_plan_field("Buffer Type", CustomFieldKind::Number), "Buffer Type");
+        assert_eq!(plan_field_name("Notes (field)", CustomFieldKind::Text), "Notes (field)");
     }
 }

@@ -1383,18 +1383,28 @@ impl Project {
 
     /// Turns Critical Chain mode back on for a plan read from another program's file (Project
     /// XML), where buffers are ordinary rows marked with their kind and the mode's own records
-    /// are not kept. Each row in `found` that can be a buffer (a leaf with a duration of working
-    /// time and no assignments) becomes one; the critical chain is `chain` (the tasks marked as
-    /// on it, put in the order they run) or, when none is marked, the one the schedule shows.
-    /// What each buffer protects follows its links, and the chain whose safety it holds is the
-    /// stretch of critical chain in front of it (for a feeding buffer, the chain driving it).
-    /// Turning the mode off later puts each task on its focused estimate back on its safe one
-    /// (its work following) and a feeding chain's tasks as late as possible back to as soon as
+    /// are not kept. Each row in `found` that can be a buffer (a leaf of working time with no
+    /// assignments; a buffer used up has no duration left) becomes one; the critical chain is
+    /// `chain` (the tasks marked as on it, put in the order they run) or, when none is marked,
+    /// the one the schedule shows. What each buffer protects follows its links, and the chain
+    /// whose safety it holds is the stretch of critical chain in front of it (for a feeding
+    /// buffer, the chain driving it, through the tasks the mode moved as late as possible).
+    /// Turning the mode off later puts each task back on the duration `before` gives for it
+    /// (when the file says; otherwise a task on its focused estimate goes back to its safe one),
+    /// its work following, and a feeding chain's tasks as late as possible back to as soon as
     /// possible; the links and other constraints the file has stay (it does not say which the
     /// mode added). Returns how many rows became buffers.
-    pub fn adopt_critical_chain(&mut self, settings: CcpmSettings, found: &[FoundBuffer], chain: &[TaskId]) -> PlanResult<usize> {
+    pub fn adopt_critical_chain(
+        &mut self,
+        settings: CcpmSettings,
+        found: &[FoundBuffer],
+        chain: &[TaskId],
+        before: Option<&HashMap<TaskId, Minutes>>,
+    ) -> PlanResult<usize> {
         let mut settings = settings;
         settings.sanitize();
+        // Milestone buffers are made only when asked for.
+        settings.milestone_buffers |= found.iter().any(|f| f.kind == BufferKind::Milestone);
         self.ccpm = None;
         for t in &mut self.tasks {
             t.buffer = None;
@@ -1404,9 +1414,10 @@ impl Project {
         let mut kinds: HashMap<TaskId, &FoundBuffer> = HashMap::new();
         for f in found {
             let Some(&i) = index.get(&f.task) else { continue };
-            let can_be = self.tasks.get(i).is_some_and(|t| {
-                t.kind == TaskKind::Task && !t.elapsed && t.recurrence.is_none() && t.duration > 0 && !assigned.contains(&t.id)
-            });
+            let can_be = self
+                .tasks
+                .get(i)
+                .is_some_and(|t| t.kind == TaskKind::Task && !t.elapsed && t.recurrence.is_none() && !assigned.contains(&t.id));
             if can_be && !self.has_children(i) {
                 kinds.entry(f.task).or_insert(f);
             }
@@ -1489,15 +1500,62 @@ impl Project {
                     protects.insert(t.id, joins);
                 }
             }
-            // A stretch of critical chain starts after the last milestone a milestone buffer
-            // protects in front of it.
-            let milestones: Vec<usize> = ends
+            // A stretch of critical chain starts after the milestone on it in front of it (with
+            // milestone buffers, every milestone on the chain but its last task starts one, as
+            // when the mode was turned on, buffered or not).
+            let last = critical.len().saturating_sub(1);
+            let milestones: Vec<usize> = critical
                 .iter()
-                .filter(|(i, _, _)| kind_of(*i) == Some(BufferKind::Milestone))
-                .filter_map(|(i, _, _)| self.tasks.get(*i).and_then(|t| protects.get(&t.id).copied().flatten()))
-                .filter_map(|m| position.get(&m).copied())
+                .enumerate()
+                .filter(|(k, id)| settings.milestone_buffers && *k > 0 && *k < last && g.task(**id).is_some_and(Task::is_milestone))
+                .map(|(k, _)| k)
                 .collect();
             let on_critical: HashSet<TaskId> = critical.iter().copied().collect();
+            // One step back from each task (worked out once): what drives it, or, for a task the
+            // mode moved as late as possible (it leaves a gap in front), the linked task in front
+            // of it finishing last.
+            let mut step: HashMap<TaskId, Option<TaskId>> = HashMap::new();
+            let step_back = |id: TaskId, step: &mut HashMap<TaskId, Option<TaskId>>| -> Option<TaskId> {
+                if let Some(s) = step.get(&id) {
+                    return *s;
+                }
+                let found = g.task(id).and_then(|t| {
+                    if t.constraint.kind == ConstraintKind::Alap {
+                        let r = *g.index.get(&id)?;
+                        g.links_into(r)
+                            .iter()
+                            .filter_map(|d| {
+                                let pid = d.predecessor.local()?;
+                                g.leaf(pid, matches!(d.kind, LinkType::SS | LinkType::SF)).filter(|p| in_chains(p) && p.id != id)
+                            })
+                            .max_by_key(|p| (p.sched.finish, row(p.id)))
+                            .map(|p| p.id)
+                    } else {
+                        g.driver(t).map(|(d, _)| d)
+                    }
+                });
+                step.insert(id, found);
+                found
+            };
+            // The chains rebuilt hold at most this many tasks in all (a hostile file could have
+            // thousands of buffers behind one long chain).
+            let mut budget = crate::limits::MAX_TASKS.saturating_mul(4);
+            let mut walk = |end: TaskId, stop: &dyn Fn(TaskId) -> bool, budget: &mut usize| -> Vec<TaskId> {
+                let mut out = vec![end];
+                let mut seen: HashSet<TaskId> = HashSet::from([end]);
+                let mut at = end;
+                while *budget > 0 {
+                    let Some(d) = step_back(at, &mut step) else { break };
+                    if stop(d) || !seen.insert(d) {
+                        break;
+                    }
+                    out.push(d);
+                    *budget = budget.saturating_sub(1);
+                    at = d;
+                }
+                out.reverse();
+                out
+            };
             let mut details: HashMap<TaskId, (Vec<TaskId>, Option<TaskId>)> = HashMap::new();
             for (i, after, _) in &ends {
                 let Some(t) = self.tasks.get(*i) else { continue };
@@ -1505,13 +1563,16 @@ impl Project {
                 let chain_ids = match (*after, kind) {
                     (None, _) => Vec::new(),
                     (Some(a), Some(BufferKind::Feeding)) if on_critical.contains(&a) => vec![a],
-                    (Some(a), Some(BufferKind::Feeding)) => g.chain_to(a, &|id| on_critical.contains(&id) || is_buffer(id)).0,
+                    (Some(a), Some(BufferKind::Feeding)) => walk(a, &|id| on_critical.contains(&id) || is_buffer(id), &mut budget),
                     (Some(a), _) => match position.get(&a) {
                         Some(&end) => {
                             let start = milestones.iter().filter(|m| **m < end).map(|m| m.saturating_add(1)).max().unwrap_or(0);
-                            critical.get(start..=end).unwrap_or_default().to_vec()
+                            let stretch = critical.get(start..=end).unwrap_or_default();
+                            let take = stretch.len().min(budget);
+                            budget = budget.saturating_sub(take);
+                            stretch.get(stretch.len().saturating_sub(take)..).unwrap_or_default().to_vec()
                         }
-                        None => g.chain_to(a, &|id| is_buffer(id)).0,
+                        None => walk(a, &|id| is_buffer(id), &mut budget),
                     },
                 };
                 details.insert(t.id, (chain_ids, protects.get(&t.id).copied().flatten()));
@@ -1520,9 +1581,10 @@ impl Project {
             (critical, dangling, details)
         };
 
-        // What turning the mode off puts back: a task on its focused estimate goes back to its
-        // safe one, its work assignments following as when a duration is typed, and a feeding
-        // chain's task as late as possible goes back to as soon as possible (the mode set that).
+        // What turning the mode off puts back: the duration a task had (the file's, or for a
+        // task on its focused estimate its safe one), its work assignments following as when a
+        // duration is typed, and a feeding chain's task as late as possible goes back to as soon
+        // as possible (the mode set that).
         let feeding: HashSet<TaskId> = self
             .tasks
             .iter()
@@ -1533,7 +1595,10 @@ impl Project {
         let work: HashSet<ResourceId> = self.resources.iter().filter(|r| r.kind == ResourceType::Work).map(|r| r.id).collect();
         let mut saved = Vec::with_capacity(self.tasks.len());
         for t in self.tasks.iter().filter(|t| t.buffer.is_none()) {
-            let back = t.focused_duration.filter(|f| takes_focus(t) && *f == t.duration).and(t.safe_duration).filter(|s| *s > t.duration);
+            let back = match before {
+                Some(had) => had.get(&t.id).map(|m| (*m).clamp(0, crate::limits::MAX_MINUTES)).filter(|m| *m > 0 && *m != t.duration),
+                None => t.focused_duration.filter(|f| takes_focus(t) && *f == t.duration).and(t.safe_duration).filter(|s| *s > t.duration),
+            };
             let assignments = match back {
                 Some(safe) => self
                     .assignments

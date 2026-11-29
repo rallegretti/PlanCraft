@@ -170,13 +170,19 @@ pub fn import(text: &str, fallback_name: &str) -> Result<(Project, Vec<String>),
     out.extend(limits::sanitize(&mut p));
     // Critical Chain: buffer rows (or the mode's settings) turn the mode back on.
     if !chain_found.buffers.is_empty() || chain_found.settings.is_some() {
-        let settings = chain_found.settings.unwrap_or_default();
-        match p.adopt_critical_chain(settings, &chain_found.buffers, &chain_found.on_chain) {
-            Ok(n) if n < chain_found.buffers.len() => {
-                out.push("rows marked as Critical Chain buffers that have work, subtasks or no duration were kept as ordinary tasks".into())
-            }
+        let settings = chain_found.settings.clone().unwrap_or_default();
+        match p.adopt_critical_chain(settings, &chain_found.buffers, &chain_found.on_chain, chain_found.before.as_ref()) {
+            Ok(n) if n < chain_found.buffers.len() => out.push(
+                "rows marked as Critical Chain buffers that have work or subtasks, or are milestones or elapsed tasks, were kept as ordinary tasks"
+                    .into(),
+            ),
             Ok(_) => {}
             Err(e) => out.push(format!("Critical Chain mode could not be turned back on ({e})")),
+        }
+        // Rows marked as buffers that cannot be ones, and no settings: not PlanCraft's mode.
+        if chain_found.settings.is_none() && !p.tasks.iter().any(|t| t.buffer.is_some()) {
+            p.ccpm = None;
+            crate::schedule::recalculate(&mut p);
         }
     }
     // First, so a long list of notes never hides it.
@@ -704,6 +710,8 @@ struct ChainFound {
     /// The tasks marked as on the critical chain.
     on_chain: Vec<TaskId>,
     settings: Option<CcpmSettings>,
+    /// Each task's duration before the mode changed it, when the file has the field.
+    before: Option<HashMap<TaskId, Minutes>>,
 }
 
 fn field_id_of(e: &Element) -> Option<u32> {
@@ -748,7 +756,7 @@ fn definitions(p: &mut Project, defs: &[Element], notes: &mut Notes) -> Fields {
             continue;
         }
         let id = p.ids.next_custom_field();
-        p.custom_fields.push(CustomFieldDef { id, name, kind: slot.kind, choices });
+        p.custom_fields.push(CustomFieldDef { id, name: chain::plan_field_name(&name, slot.kind), kind: slot.kind, choices });
         out.by_id.insert(fid, (id, slot.kind));
     }
     out
@@ -828,6 +836,9 @@ fn tasks(p: &mut Project, records: &[Element], cals: &Calendars, mut fields: Fie
     let mut links = Vec::new();
     let mut stored = Vec::new();
     let mut found = ChainFound::default();
+    if fields.chain.values().any(|f| *f == ChainField::Before) {
+        found.before = Some(HashMap::new());
+    }
     let mut prev_level = 0u16;
     let now = crate::dates::now();
     let mpd = p.settings.time.minutes_per_day;
@@ -957,6 +968,11 @@ fn tasks(p: &mut Project, records: &[Element], cals: &Calendars, mut fields: Fie
                     ChainField::PlannedSize => duration_value(&raw).map(|m| planned_size = Some(m.max(0))),
                     ChainField::Settings => chain::settings_of(&raw).map(|s| {
                         found.settings.get_or_insert(s);
+                    }),
+                    ChainField::Before => duration_value(&raw).map(|m| {
+                        if let Some(b) = found.before.as_mut() {
+                            b.insert(id, m.max(0));
+                        }
                     }),
                 }
                 .is_none();

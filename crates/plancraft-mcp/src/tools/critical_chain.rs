@@ -21,7 +21,7 @@ pub fn tools() -> Vec<Tool> {
         Tool::new(
             "set_chain_estimates",
             "Set Critical Chain estimates",
-            "Set tasks' Critical Chain estimates: 'focused' (aggressive, about even odds; the mode schedules on it) and 'safe' (with the usual safety, about nine in ten; safe minus focused is the safety pooled into buffers). They change nothing until Critical Chain mode is turned on (enable_critical_chain); while it is on, run enable_critical_chain again to rework the buffers. Only automatically scheduled, unstarted tasks with a duration use them. Finish date odds (simulate_finish) also draw durations from them.",
+            "Set tasks' Critical Chain estimates: 'focused' (aggressive, about even odds; the mode schedules on it) and 'safe' (with the usual safety, about nine in ten; safe minus focused is the safety pooled into buffers). They change nothing until Critical Chain mode is turned on (enable_critical_chain); while it is on, run enable_critical_chain again to rework the buffers (that starts the buffer history afresh). Only automatically scheduled, unstarted tasks with a duration use them. Finish date odds (simulate_finish) also draw durations from them.",
             schema(
                 json!({
                     "estimates": {
@@ -52,7 +52,7 @@ pub fn tools() -> Vec<Tool> {
         Tool::new(
             "enable_critical_chain",
             "Turn on Critical Chain",
-            "Turn Critical Chain mode on, or work it out again when it is on (after estimates or the plan changed): tasks go on their focused estimates, resources are leveled (unless level is false), the resource-aware critical chain is found, and each chain's safety is pooled into buffer rows: a project buffer before the finish, feeding buffers where other chains join the critical chain (each only as big as the room in front of it), and optionally milestone buffers. Settings left out keep their current values (or the defaults: cut and paste, whole days, leveled). Undoable. Returns the critical chain, the buffers, the focused finish (aggressive date) and the committed finish (end of the project buffer, the date to promise).",
+            "Turn Critical Chain mode on, or work it out again when it is on (after estimates or the plan changed; the buffers' tracking history starts afresh): tasks go on their focused estimates, resources are leveled (unless level is false), the resource-aware critical chain is found, and each chain's safety is pooled into buffer rows: a project buffer before the finish, feeding buffers where other chains join the critical chain (each only as big as the room in front of it), and optionally milestone buffers. Settings left out keep their current values (or the defaults: cut and paste, whole days, leveled). Undoable. Returns the critical chain, the buffers, the focused finish (aggressive date) and the committed finish (end of the project buffer, the date to promise).",
             schema(
                 json!({
                     "method": string_enum("How buffers are sized: 'cut_and_paste' (half the chain's safety), 'root_square_error' (square root of the sum of squared safeties, smaller for long chains) or 'percent' (a share of the chain's focused length).", &METHODS),
@@ -192,7 +192,8 @@ fn status_json(p: &Project, status: &[BufferStatus]) -> Vec<Value> {
 
 /// A duration argument that may be null (cleared) or left out (kept).
 fn estimate_arg(p: &Project, e: &Args, key: &str, now: Option<Minutes>) -> ToolResult<Option<Minutes>> {
-    match e.get(key) {
+    // The raw map: `Args::get` reads a null as left out.
+    match e.map().get(key) {
         None => Ok(now),
         Some(Value::Null) => Ok(None),
         Some(v) => Ok(Some(parse_duration_value(p, v, key)?.0)),
@@ -211,6 +212,9 @@ fn set_chain_estimates(ctx: &Ctx, a: &Args) -> ToolResult {
             let mut ids = Vec::with_capacity(list.len());
             for (k, v) in list.iter().enumerate() {
                 let e = Args::from_value(v, &format!("estimates[{k}]"))?;
+                if let Some(bad) = e.map().keys().find(|key| !matches!(key.as_str(), "task" | "focused" | "safe")) {
+                    return err(format!("estimates[{k}]: unknown key '{bad}' (use task, focused and safe)"));
+                }
                 let id = resolve_task(p, e.get("task").ok_or_else(|| missing(&format!("estimates[{k}].task")))?)
                     .map_err(|x| ToolError(format!("estimates[{k}]: {x}")))?;
                 let t = p.task(id).ok_or(PlanError::TaskNotFound(id))?;
@@ -234,6 +238,7 @@ fn set_chain_estimates(ctx: &Ctx, a: &Args) -> ToolResult {
                         "focused": t.focused_duration.map(|m| dur(p, m)),
                         "safe": t.safe_duration.map(|m| dur(p, m)),
                         "uses_estimates": ccpm::takes_estimate(t),
+                        "note": (!ccpm::takes_estimate(t)).then_some("Kept, but unused: only automatically scheduled, unstarted tasks with a duration use estimates."),
                     })
                 })
                 .collect();
@@ -298,6 +303,10 @@ fn enable_critical_chain(ctx: &Ctx, a: &Args) -> ToolResult {
 }
 
 fn disable_critical_chain(ctx: &Ctx, a: &Args) -> ToolResult {
+    // Already off: nothing to undo.
+    if ctx.read(a, |doc| Ok(doc.project.ccpm.is_none()))? {
+        return ctx.read(a, |doc| Ok(json!({ "was_on": false, "enabled": false, "project_finish": fmt_dt(doc.project.sched.finish) })));
+    }
     ctx.edit(
         a,
         "Critical Chain Off",
@@ -379,8 +388,10 @@ fn simulate_finish(ctx: &Ctx, a: &Args) -> ToolResult {
     for (k, v) in listed.into_iter().enumerate() {
         asked.push(parse_date(v, &format!("dates[{k}]"))?);
     }
-    ctx.read(a, |doc| {
-        let p = &doc.project;
+    // Run on a copy, so the plan (and the app showing it) is not held meanwhile.
+    let plan = ctx.read(a, |doc| Ok(doc.project.clone()))?;
+    {
+        let p = &plan;
         let sim = montecarlo::simulate(p, &SimSettings { runs, seed })?;
         let pct = |c: f64| round2(c * 100.0);
         let mut marks: Vec<(&str, Date)> = Vec::new();
@@ -433,5 +444,5 @@ fn simulate_finish(ctx: &Ctx, a: &Args) -> ToolResult {
             set(&mut v, "note_runs", json!(format!("The plan is large: {} runs were made instead of {runs}.", sim.runs)));
         }
         Ok(v)
-    })
+    }
 }

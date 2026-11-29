@@ -141,13 +141,19 @@ pub fn export_with(p: &Project, numbering: &Numbering) -> (String, Vec<String>) 
     let mut used: HashMap<CustomFieldKind, usize> = HashMap::new();
     let mut taken: HashSet<u32> =
         numbering.fields_used.iter().chain(numbering.fields.values()).chain(numbering.chain.values()).copied().collect();
-    let mut defs: Vec<(u32, Slot, &str, &[String])> = Vec::new();
+    let mut defs: Vec<(u32, Slot, String, &[String])> = Vec::new();
     for f in &p.custom_fields {
         let kept = numbering.fields.get(&f.id).and_then(|fid| codes::slot_of(*fid).filter(|s| s.kind == f.kind).map(|s| (*fid, s)));
         match kept.or_else(|| free_slot(f.kind, &mut used, &mut taken)) {
             Some((fid, slot)) => {
                 slots.insert(f.id, (fid, f.kind));
-                defs.push((fid, slot, &f.name, &f.choices));
+                let alias = chain::alias_of_plan_field(&f.name, f.kind);
+                if alias != f.name {
+                    note(
+                        "custom fields named like Critical Chain fields were written with \"(field)\" after their names (PlanCraft reads them back as they were)",
+                    );
+                }
+                defs.push((fid, slot, alias, &f.choices));
             }
             None => note("custom fields beyond the number Microsoft Project has of their kind were left out"),
         }
@@ -644,7 +650,7 @@ fn chain_fields<'a>(
     numbering: &Numbering,
     used: &mut HashMap<CustomFieldKind, usize>,
     taken: &mut HashSet<u32>,
-    defs: &mut Vec<(u32, Slot, &'a str, &'a [String])>,
+    defs: &mut Vec<(u32, Slot, String, &'a [String])>,
     note: &mut impl FnMut(&'static str),
 ) -> ChainOut {
     let mode = p.ccpm.as_ref();
@@ -663,18 +669,15 @@ fn chain_fields<'a>(
             mode.is_some() && p.tasks.iter().any(|t| t.buffer.as_ref().is_some_and(|b| b.planned_start.is_some()))
         }
         ChainField::Settings => settings.is_some(),
+        ChainField::Before => mode.is_some_and(|c| c.saved.iter().any(|s| s.duration != s.set_duration)),
     };
     let mut slots = HashMap::new();
     for f in ChainField::ALL.into_iter().filter(|f| needed(*f)) {
-        if p.custom_fields.iter().any(|c| c.name.trim().eq_ignore_ascii_case(f.name())) {
-            note("a Critical Chain field was left out: the plan has a custom field of that name");
-            continue;
-        }
         let kept = numbering.chain.get(&f).and_then(|fid| codes::slot_of(*fid).filter(|s| s.kind == f.kind()).map(|s| (*fid, s)));
         match kept.or_else(|| free_slot(f.kind(), used, taken)) {
             Some((fid, slot)) => {
                 slots.insert(f, fid);
-                defs.push((fid, slot, f.name(), &[]));
+                defs.push((fid, slot, f.name().to_string(), &[]));
             }
             None => note("a Critical Chain field was left out: Microsoft Project has no more custom fields of its kind"),
         }
@@ -705,6 +708,13 @@ fn chain_values(p: &Project, t: &Task, out: &ChainOut) -> Vec<(ChainField, Strin
     }
     if let Some((_, text)) = out.settings.as_ref().filter(|(id, _)| *id == t.id) {
         v.push((ChainField::Settings, text.clone()));
+    }
+    // What turning the mode off would put back (a duration changed since stays).
+    if let Some(s) = p.ccpm.as_ref().and_then(|c| c.saved.iter().find(|s| s.task == t.id))
+        && s.duration != s.set_duration
+        && t.duration == s.set_duration
+    {
+        v.push((ChainField::Before, codes::duration_text(s.duration)));
     }
     v
 }

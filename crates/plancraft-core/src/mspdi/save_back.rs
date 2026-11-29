@@ -1122,6 +1122,7 @@ pub fn prepare(here: &Project, source: &str, bytes: &[u8]) -> Result<SaveBack, R
     // Custom fields: every slot the file uses (defined, or only holding values), by the name the
     // importer gives it.
     let mut slot_names: Vec<(u32, String)> = Vec::new();
+    let mut chain_slots: HashSet<u32> = HashSet::new();
     if let Some(defs) = root.child("ExtendedAttributes") {
         for d in &defs.children {
             let Some(fid) = d.int("FieldID").and_then(|f| u32::try_from(f).ok()) else { continue };
@@ -1132,11 +1133,13 @@ pub fn prepare(here: &Project, source: &str, bytes: &[u8]) -> Result<SaveBack, R
                 .flatten()
                 .find(|n| !n.is_empty())
                 .map_or_else(|| slot.field_name(), str::to_string);
-            // Critical Chain fields keep their slots (the plan holds their values as its own data).
+            // Critical Chain fields keep their slots (the plan holds their values as its own
+            // data); a second definition of one is the plan's to clean up too.
             if let Some(f) = super::chain::ChainField::of(&name, slot.kind) {
                 numbering.chain.entry(f).or_insert(fid);
+                chain_slots.insert(fid);
             }
-            slot_names.push((fid, name));
+            slot_names.push((fid, super::chain::plan_field_name(&name, slot.kind)));
         }
     }
     for collection in ["Tasks", "Resources", "Assignments"] {
@@ -1220,7 +1223,7 @@ pub fn prepare(here: &Project, source: &str, bytes: &[u8]) -> Result<SaveBack, R
     }
     // The file's Critical Chain fields too: values the plan no longer has go from the records
     // it rewrites.
-    owned_fids.extend(numbering.chain.values().map(u32::to_string));
+    owned_fids.extend(chain_slots.iter().map(u32::to_string));
     for n in 1..=10u8 {
         if let Some((s, f)) = codes::interim_ids(n) {
             owned_fids.insert(s.to_string());
@@ -1284,9 +1287,8 @@ pub fn prepare(here: &Project, source: &str, bytes: &[u8]) -> Result<SaveBack, R
     let orig_tasks: HashMap<i64, &Rec> = file_tasks.iter().filter(|(u, _)| *u > 0).map(|(u, p)| (*u, p)).collect();
     // A task whose Critical Chain values differ from the file's is rewritten too (whether it is
     // on the critical chain is the plan's record, not the task's).
-    let chain_fids: HashSet<String> = numbering
-        .chain
-        .values()
+    let chain_fids: HashSet<String> = chain_slots
+        .iter()
         .map(u32::to_string)
         .chain(new_root.child("ExtendedAttributes").into_iter().flat_map(|d| d.children.iter()).filter_map(|d| {
             let fid = d.int("FieldID").and_then(|f| u32::try_from(f).ok())?;

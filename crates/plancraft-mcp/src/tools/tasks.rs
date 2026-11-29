@@ -337,7 +337,8 @@ pub fn apply_task_fields(p: &mut Project, id: TaskId, a: &Args) -> ToolResult<()
         let t = p.task(id).ok_or(plancraft_core::ops::PlanError::TaskNotFound(id))?;
         let (mut focused, mut safe) = (t.focused_duration, t.safe_duration);
         for (key, slot) in [("focused_duration", &mut focused), ("safe_duration", &mut safe)] {
-            match a.get(key) {
+            // The raw map: `Args::get` reads a null as left out.
+            match a.map().get(key) {
                 None => {}
                 Some(Value::Null) => *slot = None,
                 Some(v) => *slot = Some(parse_duration_value(p, v, key)?.0),
