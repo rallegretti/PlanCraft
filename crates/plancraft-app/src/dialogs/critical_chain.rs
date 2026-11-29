@@ -131,19 +131,21 @@ impl CriticalChain {
 
     /// Updates the buffers' status as of the status date (today when none is set).
     fn track(doc: &mut Document, st: &mut UiState) -> Result<(), String> {
-        let date = doc.project.status_date.unwrap_or_else(plancraft_core::dates::today);
+        let date = as_of(&doc.project);
         let status = doc.edit_msg("Update Buffer Status", |p| p.track_buffers(date).map_err(|e| e.to_string()))?;
         let worst = status.iter().map(|s| s.zone).max_by_key(|z| match z {
             Zone::Green => 0,
             Zone::Yellow => 1,
             Zone::Red => 2,
         });
-        let msg = match worst {
-            Some(Zone::Red) => format!("Buffer status as of {date}: a buffer needs action"),
-            Some(Zone::Yellow) => format!("Buffer status as of {date}: a buffer needs watching"),
-            _ => format!("Buffer status as of {date}: on track"),
+        let day = format::day(date);
+        let (kind, msg) = match worst {
+            None => (ToastKind::Info, "This plan has no buffers to track".to_string()),
+            Some(Zone::Red) => (ToastKind::Warning, format!("Buffer status as of {day}: a buffer needs action")),
+            Some(Zone::Yellow) => (ToastKind::Warning, format!("Buffer status as of {day}: a buffer needs watching")),
+            Some(Zone::Green) => (ToastKind::Info, format!("Buffer status as of {day}: on track")),
         };
-        st.toast(ToastKind::Info, msg);
+        st.toast(kind, msg);
         Ok(())
     }
 
@@ -199,7 +201,7 @@ impl CriticalChain {
                         let history = doc.project.ccpm.as_ref().map(|c| c.history.as_slice()).unwrap_or_default();
                         fever_chart(ui, &doc.project, &tracked, history);
                         ui.horizontal(|ui| {
-                            let date = doc.project.status_date.map_or_else(|| "today".to_string(), |d| d.to_string());
+                            let date = doc.project.status_date.map_or_else(|| "today".to_string(), format::day);
                             if ui
                                 .button("Update Buffer Status")
                                 .on_hover_text(format!(
@@ -282,17 +284,18 @@ impl CriticalChain {
                         });
                         ui.checkbox(&mut self.settings.milestone_buffers, "A buffer before each milestone on the critical chain");
                         ui.checkbox(&mut self.settings.level, "Level resources first (the chain follows who waits for whom)");
-                        if on && (has_progress(&doc.project) || doc.project.ccpm.as_ref().is_some_and(|c| !c.history.is_empty())) {
-                            ui.label(
-                            RichText::new(
-                                "Re-planning sizes the buffers afresh: their status is tracked from then on, and the chart starts over.",
-                            )
-                            .small()
-                            .color(theme::pal().ERROR),
-                        );
-                        }
                     });
                 });
+                // Next to the button it is about, so it shows with the settings folded away.
+                if on && (has_progress(&doc.project) || doc.project.ccpm.as_ref().is_some_and(|c| !c.history.is_empty())) {
+                    ui.label(
+                        RichText::new(
+                            "Re-planning sizes the buffers afresh: their status is tracked from then on, and the chart starts over.",
+                        )
+                        .small()
+                        .color(theme::pal().WARN),
+                    );
+                }
 
                 if let Some(e) = &self.error {
                     ui.colored_label(theme::pal().ERROR, e);
@@ -377,8 +380,13 @@ fn has_progress(p: &Project) -> bool {
 }
 
 /// A short name for a buffer: its kind, and what it protects.
+/// The day buffer status is updated as of: the status date, or today when none is set.
+pub(crate) fn as_of(p: &Project) -> Date {
+    p.status_date.unwrap_or_else(plancraft_core::dates::today)
+}
+
 fn buffer_name(p: &Project, s: &BufferStatus) -> String {
-    let short = |n: &str| if n.chars().count() > 28 { format!("{}…", n.chars().take(27).collect::<String>()) } else { n.to_string() };
+    let short = |n: &str| if n.chars().count() > 18 { format!("{}…", n.chars().take(17).collect::<String>()) } else { n.to_string() };
     match (s.kind, s.protects.and_then(|id| p.task(id))) {
         (BufferKind::Project, _) | (_, None) => s.kind.label().to_string(),
         (_, Some(t)) => format!("{} ({})", s.kind.label(), short(&t.name)),
@@ -405,7 +413,12 @@ fn status_table(ui: &mut egui::Ui, p: &Project, status: &[BufferStatus]) {
         for s in status {
             ui.label(buffer_name(p, s));
             ui.label(format!("{:.0}%", s.complete_pct));
-            ui.label(format!("{:.0}% of {}", s.consumed_pct, p.format_duration(s.planned_size, false)));
+            ui.label(format!(
+                "{} of {} ({:.0}%)",
+                p.format_duration(s.consumed, false),
+                p.format_duration(s.planned_size, false),
+                s.consumed_pct
+            ));
             let chip = egui::RichText::new(format!(" {} ", s.zone.label())).small().color(theme::pal().CHIP_TEXT);
             ui.label(chip.background_color(zone_color(s.zone)));
             ui.end_row();
@@ -441,7 +454,8 @@ fn fever_chart(ui: &mut egui::Ui, p: &Project, status: &[BufferStatus], history:
     band(&|d| 30.0 + 0.7 * d, &|_| top, zone_color(Zone::Red));
     painter.rect_stroke(plot, 0.0, Stroke::new(1.0, pal.GRID_LINE_STRONG), egui::StrokeKind::Inside);
     let small = FontId::proportional(10.0);
-    let mut used = vec![0.0, 50.0, 100.0];
+    // (0% shows once, under the corner.)
+    let mut used = vec![50.0, 100.0];
     if top > 150.0 {
         used.push(top);
     }
@@ -454,25 +468,33 @@ fn fever_chart(ui: &mut egui::Ui, p: &Project, status: &[BufferStatus], history:
     painter.text(pos2(plot.center().x, frame.bottom()), Align2::CENTER_BOTTOM, "chain done", small.clone(), pal.TEXT_WEAK);
     painter.text(pos2(plot.left() + 4.0, plot.top() + 2.0), Align2::LEFT_TOP, "buffer used", small.clone(), pal.TEXT_WEAK);
     // Each buffer: its trail of updates, then where it is now.
-    let mut hover: Option<String> = None;
+    let mut hover: Vec<String> = Vec::new();
+    let as_of = as_of(p);
     for s in status {
-        let mut trail: Vec<Pos2> = history.iter().filter(|h| h.buffer == s.id).map(|h| at(h.complete, h.consumed)).collect();
+        let points: Vec<&BufferPoint> = history.iter().filter(|h| h.buffer == s.id).collect();
+        let mut trail: Vec<Pos2> = points.iter().map(|h| at(h.complete, h.consumed)).collect();
         let now = at(s.complete_pct, s.consumed_pct);
-        trail.push(now);
+        // Where it is now follows the trail unless an update was recorded for a later day.
+        if points.last().is_none_or(|h| h.date <= as_of) {
+            trail.push(now);
+        }
         if trail.len() > 1 {
             painter.add(Shape::line(trail.clone(), Stroke::new(1.2, pal.TEXT_WEAK)));
-            for pt in trail.iter().take(trail.len().saturating_sub(1)) {
-                painter.circle_filled(*pt, 2.0, pal.TEXT_WEAK);
+        }
+        for (pt, h) in trail.iter().zip(&points) {
+            painter.circle_filled(*pt, 2.0, pal.TEXT_WEAK);
+            if resp.hover_pos().is_some_and(|m| m.distance(*pt) < 5.0) {
+                hover.push(format!("{}, {}: {:.0}% done, {:.0}% used", buffer_name(p, s), format::day(h.date), h.complete, h.consumed));
             }
         }
         let big = s.kind == BufferKind::Project;
         painter.circle(now, if big { 5.0 } else { 3.5 }, zone_color(s.zone), Stroke::new(1.0, pal.TEXT));
         if resp.hover_pos().is_some_and(|h| h.distance(now) < 7.0) {
-            hover = Some(format!("{}\n{:.0}% done, {:.0}% of the buffer used", buffer_name(p, s), s.complete_pct, s.consumed_pct));
+            hover.push(format!("{} now: {:.0}% done, {:.0}% of the buffer used", buffer_name(p, s), s.complete_pct, s.consumed_pct));
         }
     }
-    if let Some(text) = hover {
-        resp.on_hover_text(text);
+    if !hover.is_empty() {
+        resp.on_hover_text(hover.join("\n"));
     }
 }
 
@@ -593,6 +615,20 @@ mod tests {
         let project = ccpm::buffer_status(&doc.project).into_iter().find(|s| s.kind == BufferKind::Project).unwrap();
         assert!(project.consumed > 0, "{project:?}");
         assert!(has_progress(&doc.project), "re-planning now warns that tracking starts over");
+        // The toast says the day as the app shows dates, and warns when a buffer needs watching.
+        let last = st.toasts.last().unwrap();
+        assert!(last.text.contains(&format::day(day)), "{}", last.text);
+        assert_eq!(last.kind == ToastKind::Warning, project.zone != Zone::Green, "{}", last.text);
+    }
+
+    #[test]
+    fn buffer_names_stay_short_and_without_a_status_date_it_is_today() {
+        let mut doc = demo();
+        CriticalChain::new(&doc.project).turn_on(&mut doc, &mut UiState::default(), true).unwrap();
+        assert_eq!(as_of(&doc.project), plancraft_core::dates::today());
+        for s in ccpm::buffer_status(&doc.project) {
+            assert!(buffer_name(&doc.project, &s).chars().count() <= "Feeding buffer ()".len() + 18, "{}", buffer_name(&doc.project, &s));
+        }
     }
 
     #[test]

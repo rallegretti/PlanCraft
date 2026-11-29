@@ -291,6 +291,22 @@ pub struct Ccpm {
 }
 
 impl Ccpm {
+    /// Puts the fever chart's history in order (from a file, once its dates are in range):
+    /// only points of rows that are buffers, oldest first, one per buffer per day (the last
+    /// one wins), at most [`MAX_HISTORY`] (the oldest go first). Returns whether it changed.
+    pub fn tidy_history(&mut self, buffers: &HashSet<TaskId>) -> bool {
+        let before = self.history.clone();
+        self.history.retain(|h| buffers.contains(&h.buffer));
+        self.history.sort_by_key(|h| h.date);
+        let mut seen = HashSet::new();
+        let mut kept: Vec<BufferPoint> = self.history.iter().rev().filter(|h| seen.insert((h.buffer, h.date))).copied().collect();
+        kept.reverse();
+        let extra = kept.len().saturating_sub(MAX_HISTORY);
+        kept.drain(..extra);
+        self.history = kept;
+        self.history != before
+    }
+
     /// Within bounds (from a file, or after edits): ids of tasks that no longer exist are dropped
     /// quietly (deleting a task while the mode is on is an ordinary edit). Returns whether a
     /// value was out of range.
@@ -307,8 +323,7 @@ impl Ccpm {
         self.pushed.retain(|t| tasks.contains(t));
         self.history.retain(|h| tasks.contains(&h.buffer));
         if self.history.len() > MAX_HISTORY {
-            let extra = self.history.len().saturating_sub(MAX_HISTORY);
-            self.history.drain(..extra);
+            self.history.truncate(MAX_HISTORY);
             changed = true;
         }
         for h in &mut self.history {
@@ -1382,11 +1397,12 @@ pub fn buffer_status(p: &Project) -> Vec<BufferStatus> {
             let b = t.buffer.as_ref()?;
             let chain: Vec<&Task> = b.chain.iter().filter_map(|id| index.get(id).and_then(|i| p.tasks.get(*i))).collect();
             let chain_end = chain.iter().filter_map(|c| c.sched.finish).max();
-            let consumed = match (b.planned_start, chain_end) {
+            let (planned_start, planned_size) = baseline(t, b);
+            let consumed = match (planned_start, chain_end) {
                 (Some(planned), Some(end)) => cal.between(planned, end).max(0),
                 _ => 0,
             };
-            let size = b.planned_size.max(0);
+            let size = planned_size.max(0);
             let consumed_pct = if size > 0 {
                 consumed as f64 / size as f64 * 100.0
             } else if consumed > 0 {
@@ -1420,6 +1436,16 @@ pub fn buffer_status(p: &Project) -> Vec<BufferStatus> {
         .collect()
 }
 
+/// Where a buffer's use is measured from: where it was planned to start and its size then, or,
+/// for a buffer placed before buffers remembered these (a plan from an older PlanCraft), where it
+/// starts now and its size now (tracking starts from here).
+fn baseline(t: &Task, b: &Buffer) -> (Option<DateTime>, Minutes) {
+    match b.planned_start {
+        Some(start) => (Some(start), b.planned_size),
+        None => (t.sched.start, t.duration),
+    }
+}
+
 impl Project {
     /// Updates the buffers' status as of `date`: each buffer gives up what its chain has used
     /// of it (so the dates it protects hold until it runs out), and each one's status goes
@@ -1428,14 +1454,37 @@ impl Project {
         if self.ccpm.is_none() {
             return Err(PlanError::Invalid("Critical Chain is off for this plan".into()));
         }
-        let status = buffer_status(self);
-        let by_id: HashMap<TaskId, &BufferStatus> = status.iter().map(|s| (s.id, s)).collect();
+        // Measured on the schedule as the plan stands.
+        recalculate(self);
+        // A buffer from an older plan: what it is now becomes what its use is measured from.
         for t in self.tasks.iter_mut() {
-            let Some(s) = by_id.get(&t.id) else { continue };
-            t.duration = s.planned_size.saturating_sub(s.consumed).max(0);
+            let (start, size) = (t.sched.start, t.duration);
+            if let Some(b) = t.buffer.as_mut().filter(|b| b.planned_start.is_none()) {
+                (b.planned_start, b.planned_size) = (start, size);
+            }
         }
+        // A slip a feeding (or milestone) buffer takes no longer reaches the buffer after it only
+        // once the first one has shrunk: settle the sizes in a few rounds (buffers nest at most
+        // three deep: feeding, milestone, project).
+        let mut status = buffer_status(self);
+        for _ in 0..8 {
+            let by_id: HashMap<TaskId, Minutes> = status.iter().map(|s| (s.id, s.planned_size.saturating_sub(s.consumed).max(0))).collect();
+            let mut changed = false;
+            for t in self.tasks.iter_mut() {
+                if let Some(size) = by_id.get(&t.id) {
+                    changed |= t.duration != *size;
+                    t.duration = *size;
+                }
+            }
+            if !changed {
+                break;
+            }
+            recalculate(self);
+            status = buffer_status(self);
+        }
+        let by_id: HashSet<TaskId> = status.iter().map(|s| s.id).collect();
         if let Some(c) = self.ccpm.as_mut() {
-            c.history.retain(|h| !(h.date == date && by_id.contains_key(&h.buffer)));
+            c.history.retain(|h| !(h.date == date && by_id.contains(&h.buffer)));
             c.history.extend(status.iter().map(|s| BufferPoint { buffer: s.id, date, complete: s.complete_pct, consumed: s.consumed_pct }));
             c.history.sort_by_key(|h| h.date);
             if c.history.len() > MAX_HISTORY {

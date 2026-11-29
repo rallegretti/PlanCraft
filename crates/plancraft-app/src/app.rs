@@ -2311,7 +2311,7 @@ impl PlanCraftApp {
                     // Buffer status as of the status date (after ChainOn and Track: a fever chart).
                     "ChainStatus" => {
                         if let Some(doc) = lock(&self.ws).active_doc_mut() {
-                            let date = doc.project.status_date.unwrap_or_else(plancraft_core::dates::today);
+                            let date = crate::dialogs::critical_chain::as_of(&doc.project);
                             if let Err(e) = doc.try_edit("Update Buffer Status", ChangeSource::User, |p| p.track_buffers(date)) {
                                 eprintln!("ChainStatus: {e}");
                             }

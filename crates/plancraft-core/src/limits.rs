@@ -248,6 +248,7 @@ pub fn sanitize(p: &mut Project) -> Vec<String> {
     // Critical Chain: its lists name tasks that exist (dropped quietly: deleting a task while
     // the mode is on is an ordinary edit); buffer rows without the mode are plain tasks again
     // (turning it off could not take them away).
+    let buffers: HashSet<_> = p.tasks.iter().filter(|t| t.buffer.is_some()).map(|t| t.id).collect();
     if let Some(c) = p.ccpm.as_mut() {
         for v in [&mut c.critical_chain, &mut c.dangling] {
             v.truncate(MAX_TASKS);
@@ -263,6 +264,9 @@ pub fn sanitize(p: &mut Project) -> Vec<String> {
         }
         for h in &mut c.history {
             s.date(&mut h.date);
+        }
+        if c.tidy_history(&buffers) {
+            s.note("the buffer history was out of order");
         }
     }
     let mode_on = p.ccpm.is_some();
