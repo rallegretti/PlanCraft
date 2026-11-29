@@ -71,17 +71,16 @@ fn worked() -> Worked {
     Worked { p, a, b, c, dd, m }
 }
 
-/// The plan as people see it: rows, durations, constraints, links, dates.
+/// Everything the plan holds per task and assignment (the schedule aside, but for the dates).
 fn shape(p: &Project) -> Vec<String> {
     p.tasks
         .iter()
         .map(|t| {
-            format!(
-                "{:?} {} {} {:?} {:?} {:?} {:?} {:?}",
-                t.id, t.name, t.duration, t.constraint, t.predecessors, t.leveling_delay, t.sched.start, t.sched.finish
-            )
+            let mut c = t.clone();
+            c.sched = Default::default();
+            format!("{c:?} {:?} {:?}", t.sched.start, t.sched.finish)
         })
-        .chain(p.assignments.iter().map(|a| format!("{:?} {} {}", a.id, a.work, a.units)))
+        .chain(p.assignments.iter().map(|a| format!("{a:?}")))
         .collect()
 }
 
@@ -151,9 +150,10 @@ fn root_square_error_and_percent_buffers() {
     let r = p.enable_critical_chain(CcpmSettings { method: BufferMethod::RootSquareError, ..CcpmSettings::default() }).unwrap();
     // sqrt(4² + 4² + 3²) = 6.4 days, rounded up to 7.
     assert_eq!(r.buffers.iter().find(|x| x.kind == BufferKind::Project).unwrap().size, 7 * DAY);
-    let r = p.enable_critical_chain(CcpmSettings { method: BufferMethod::Percent, percent: 50, ..CcpmSettings::default() }).unwrap();
-    // Half of 4 + 6 + 3 focused days = 6.5, rounded up to 7.
-    assert_eq!(r.buffers.iter().find(|x| x.kind == BufferKind::Project).unwrap().size, 7 * DAY);
+    let r = p.enable_critical_chain(CcpmSettings { method: BufferMethod::Percent, percent: 100, ..CcpmSettings::default() }).unwrap();
+    // All of 4 + 6 + 3 focused days.
+    let project = r.buffers.iter().find(|x| x.kind == BufferKind::Project).unwrap();
+    assert_eq!((project.size, project.method), (13 * DAY, BufferMethod::Percent));
     assert_eq!(r.buffers.len(), 2, "working it out again replaces the buffers");
 }
 
@@ -314,6 +314,10 @@ fn estimates_are_checked() {
     p.set_chain_estimates(a, Some(DAY), None).unwrap();
     assert_eq!(p.task(a).unwrap().focused_duration, Some(DAY));
     assert!(p.set_chain_estimates(TaskId(999), None, None).is_err());
+    // A buffer has none of its own.
+    let Worked { p: mut w, .. } = worked();
+    let r = w.enable_critical_chain(CcpmSettings::default()).unwrap();
+    assert!(w.set_chain_estimates(r.buffers[0].id, Some(DAY), None).is_err());
 }
 
 #[test]
@@ -388,4 +392,277 @@ fn work_follows_the_focused_duration_and_comes_back() {
     assert_eq!(work(&p), 2 * DAY);
     p.disable_critical_chain().unwrap();
     assert_eq!(shape(&p), before);
+}
+
+// Regressions from the review of the first version.
+
+/// No summary above a buffer row has links (it would inherit them).
+fn row_inherits_nothing(p: &Project, id: TaskId) {
+    let mut i = p.task_index(id).unwrap();
+    while let Some(up) = p.parent_index(i) {
+        let t = &p.tasks[up];
+        assert!(
+            t.predecessors.is_empty() && p.successors(t.id).is_empty(),
+            "{} sits under linked {}",
+            p.tasks[p.task_index(id).unwrap()].name,
+            t.name
+        );
+        i = up;
+    }
+}
+
+#[test]
+fn a_buffer_never_sits_under_a_linked_summary() {
+    // A → X → D on the chain; C, in Phase, feeds D, and Phase is linked to X.
+    let mut p = project();
+    let a = task(&mut p, "A", 2, 2);
+    let x = task(&mut p, "X", 5, 5);
+    let dd = task(&mut p, "D", 5, 5);
+    let phase = p.add_task("Phase", None);
+    let c = task(&mut p, "C", 1, 9);
+    p.indent(c).unwrap();
+    fs(&mut p, a, x);
+    fs(&mut p, x, dd);
+    fs(&mut p, phase, x);
+    fs(&mut p, c, dd);
+    recalculate(&mut p);
+    let r = p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    assert!(r.pushed.is_empty(), "{:?}", r.pushed);
+    assert_eq!(start(&p, x), dt(2026, 10, 21, 8));
+    for b in &r.buffers {
+        row_inherits_nothing(&p, b.id);
+    }
+    let feeding = r.buffers.iter().find(|b| b.kind == BufferKind::Feeding).unwrap();
+    assert!(finish(&p, feeding.id) <= start(&p, dd));
+}
+
+#[test]
+fn a_feeding_chain_does_not_run_into_a_shared_resource() {
+    // B (Rae) is on the chain; C (Rae too) feeds the finish. Moving C late must not put it on
+    // top of B.
+    let mut p = project();
+    let a = task(&mut p, "A", 3, 3);
+    let b = task(&mut p, "B", 5, 5);
+    let c = task(&mut p, "C", 2, 4);
+    let e = milestone(&mut p, "E");
+    fs(&mut p, a, b);
+    fs(&mut p, b, e);
+    fs(&mut p, c, e);
+    let (sam, rae) = (p.add_resource("Sam"), p.add_resource("Rae"));
+    p.assign(a, sam, None, None).unwrap();
+    p.assign(b, rae, None, None).unwrap();
+    p.assign(c, rae, None, None).unwrap();
+    recalculate(&mut p);
+    p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    let apart = finish(&p, c) <= start(&p, b) || start(&p, c) >= finish(&p, b);
+    assert!(apart, "C {:?}-{:?} overlaps B {:?}-{:?}", start(&p, c), finish(&p, c), start(&p, b), finish(&p, b));
+}
+
+#[test]
+fn a_feeding_chain_into_the_finish_joins_at_the_project_buffer() {
+    let mut p = project();
+    let a = task(&mut p, "A", 5, 10);
+    let c = task(&mut p, "C", 2, 4);
+    let fin = milestone(&mut p, "Finish");
+    fs(&mut p, a, fin);
+    fs(&mut p, c, fin);
+    recalculate(&mut p);
+    let r = p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    let pb = r.buffers.iter().find(|b| b.kind == BufferKind::Project).unwrap();
+    let fb = r.buffers.iter().find(|b| b.kind == BufferKind::Feeding).unwrap();
+    assert_eq!(fb.protects, Some(fin));
+    assert!(finish(&p, fb.id) <= start(&p, pb.id), "the feeding buffer runs into the project buffer");
+    assert!(finish(&p, c) <= start(&p, pb.id));
+    assert!(p.task(pb.id).unwrap().predecessors.iter().any(|d| d.predecessor == TaskRef::Local(fb.id)));
+    assert_eq!(p.task(fb.id).unwrap().deadline, Some(start(&p, pb.id)));
+}
+
+#[test]
+fn a_feeding_chain_into_a_buffered_milestone_joins_at_its_buffer() {
+    let mut p = project();
+    let a = task(&mut p, "A", 4, 8);
+    let gate = milestone(&mut p, "Gate");
+    let b = task(&mut p, "B", 2, 2);
+    let c = task(&mut p, "C", 1, 2);
+    fs(&mut p, a, gate);
+    fs(&mut p, gate, b);
+    fs(&mut p, c, gate);
+    recalculate(&mut p);
+    let r = p.enable_critical_chain(CcpmSettings { milestone_buffers: true, ..CcpmSettings::default() }).unwrap();
+    let mb = r.buffers.iter().find(|x| x.kind == BufferKind::Milestone).unwrap();
+    let fb = r.buffers.iter().find(|x| x.kind == BufferKind::Feeding).unwrap();
+    assert!(finish(&p, fb.id) <= start(&p, mb.id), "the feeding buffer runs into the milestone buffer");
+    assert!(finish(&p, c) <= start(&p, mb.id));
+}
+
+#[test]
+fn a_start_link_from_a_summary_is_driven_by_its_first_task() {
+    // Phase {X → Y} starts T (start to start): X drives T, not Y.
+    let mut p = project();
+    let phase = p.add_task("Phase", None);
+    let x = task(&mut p, "X", 1, 2);
+    p.indent(x).unwrap();
+    let y = task(&mut p, "Y", 3, 5);
+    fs(&mut p, x, y);
+    let t = task(&mut p, "T", 10, 12);
+    p.outdent(t).unwrap();
+    let fin = milestone(&mut p, "Fin");
+    p.link(phase.into(), t, LinkType::SS, Lag::None).unwrap();
+    fs(&mut p, t, fin);
+    recalculate(&mut p);
+    let r = p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    assert_eq!(r.critical_chain, vec![x, t, fin]);
+}
+
+#[test]
+fn a_manual_task_keeps_its_dates_and_duration() {
+    let Worked { mut p, c, .. } = worked();
+    p.set_schedule_mode(&[c], ScheduleMode::Manual).unwrap();
+    p.set_manual_date(c, dt(2026, 10, 19, 8), false).unwrap();
+    p.set_manual_date(c, dt(2026, 10, 27, 17), true).unwrap();
+    recalculate(&mut p);
+    let before = shape(&p);
+    let duration = p.task(c).unwrap().duration;
+    let r = p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    assert_eq!(p.task(c).unwrap().duration, duration, "a manual task keeps its duration");
+    assert_eq!(finish(&p, c), dt(2026, 10, 27, 17));
+    // It adds no safety: no feeding buffer for C alone.
+    assert!(!r.buffers.iter().any(|b| b.chain == vec![c]));
+    p.disable_critical_chain().unwrap();
+    assert_eq!(shape(&p), before);
+}
+
+#[test]
+fn milestone_members_feed_the_chain() {
+    let mut p = project();
+    let a = task(&mut p, "A", 5, 10);
+    let c = task(&mut p, "C", 1, 4);
+    let gate = milestone(&mut p, "Gate");
+    let b = task(&mut p, "B", 2, 2);
+    p.add_milestone_members(gate, &[a.into(), c.into()]).unwrap();
+    fs(&mut p, gate, b);
+    recalculate(&mut p);
+    let r = p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    assert_eq!(r.critical_chain, vec![a, gate, b]);
+    let fb = r.buffers.iter().find(|x| x.kind == BufferKind::Feeding).expect("C feeds the gate");
+    assert_eq!((fb.chain.clone(), fb.protects), (vec![c], Some(gate)));
+    assert!(r.dangling.is_empty());
+}
+
+#[test]
+fn tasks_can_be_deleted_while_it_is_on() {
+    let Worked { p, a, c, dd, .. } = worked();
+    let mut doc = Document::new(1, p, None);
+    let r = doc.try_edit("on", ChangeSource::User, |p| p.enable_critical_chain(CcpmSettings::default())).unwrap();
+    let feeding = r.buffers.iter().find(|b| b.kind == BufferKind::Feeding).unwrap().id;
+    for id in [c, feeding, dd, a] {
+        doc.try_edit("delete", ChangeSource::User, |p| p.delete_tasks(&[id])).unwrap();
+    }
+    assert!(plancraft_core::limits::sanitize(&mut doc.project.clone()).is_empty());
+    doc.try_edit("off", ChangeSource::User, |p| p.disable_critical_chain()).unwrap();
+    assert!(doc.project.tasks.iter().all(|t| t.buffer.is_none()));
+}
+
+#[test]
+fn rows_indented_under_a_buffer_stay_when_it_goes() {
+    let Worked { mut p, .. } = worked();
+    let r = p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    let feeding = r.buffers.iter().find(|b| b.kind == BufferKind::Feeding).unwrap().id;
+    let y = p.add_task("Y", Some(p.task_index(feeding).unwrap() + 1));
+    p.task_mut(y).unwrap().outline_level = p.task(feeding).unwrap().outline_level + 1;
+    recalculate(&mut p);
+    assert!(p.has_children(p.task_index(feeding).unwrap()));
+    p.disable_critical_chain().unwrap();
+    assert!(p.task(y).is_some(), "the task under the buffer stays");
+    assert!(plancraft_core::limits::sanitize(&mut p.clone()).is_empty());
+}
+
+#[test]
+fn one_task_never_blocks_turning_it_on() {
+    // A finish milestone with as many predecessors as it may have, and a fixed-work task whose
+    // focused estimate would need more units than allowed.
+    let mut p = project();
+    let a = task(&mut p, "A", 2, 4);
+    let fixed = task(&mut p, "Fixed work", 1, 2);
+    p.task_mut(fixed).unwrap().task_type = TaskType::FixedWork;
+    let r = p.add_resource("Ana");
+    p.assign(fixed, r, Some(1.0), Some(5000 * DAY / 10)).unwrap();
+    p.set_chain_estimates(fixed, Some(10), Some(2 * DAY)).unwrap();
+    let fin = milestone(&mut p, "Finish");
+    fs(&mut p, a, fin);
+    fs(&mut p, fixed, fin);
+    let max = plancraft_core::limits::MAX_LINKS_PER_TASK;
+    while p.task(fin).unwrap().predecessors.len() < max {
+        let t = p.add_task("Filler", None);
+        p.set_duration(t, 60, false).unwrap();
+        fs(&mut p, t, fin);
+    }
+    recalculate(&mut p);
+    let mut doc = Document::new(1, p, None);
+    let r = doc.try_edit("on", ChangeSource::User, |p| p.enable_critical_chain(CcpmSettings::default()));
+    assert!(r.is_ok(), "{r:?}");
+    assert_ne!(doc.project.task(fixed).unwrap().duration, 10, "the fixed-work task keeps its duration");
+}
+
+#[test]
+fn a_feeding_buffer_gets_only_the_room_there_is() {
+    // A (5 days) → D; C (focused 4, safe 12) → D wants a 4-day buffer but has 1 day of room.
+    let mut p = project();
+    let a = task(&mut p, "A", 5, 5);
+    let dd = task(&mut p, "D", 1, 1);
+    let c = task(&mut p, "C", 4, 12);
+    fs(&mut p, a, dd);
+    fs(&mut p, c, dd);
+    recalculate(&mut p);
+    let r = p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    let fb = r.buffers.iter().find(|b| b.kind == BufferKind::Feeding).unwrap();
+    assert_eq!((fb.size, fb.shortened_by), (DAY, 3 * DAY));
+    assert_eq!(p.task(fb.id).unwrap().deadline, Some(start(&p, dd)));
+    assert!(finish(&p, fb.id) <= start(&p, dd));
+    assert_eq!(start(&p, c), dt(2026, 10, 19, 8));
+    assert!(r.pushed.is_empty());
+}
+
+#[test]
+fn the_first_task_of_the_chain_is_held_and_leveling_delays_come_back() {
+    // T waits two days after Q (a leveling delay), so nothing drives it closely: it starts
+    // the chain, is held at its date while the mode is on, and gets its delay back after.
+    let mut p = project();
+    let q = task(&mut p, "Q", 1, 1);
+    let t = task(&mut p, "T", 3, 6);
+    let fin = milestone(&mut p, "Fin");
+    fs(&mut p, q, t);
+    fs(&mut p, t, fin);
+    p.task_mut(t).unwrap().leveling_delay = 2 * DAY;
+    recalculate(&mut p);
+    let before = shape(&p);
+    let begins = start(&p, t);
+    let r = p.enable_critical_chain(CcpmSettings { level: false, ..CcpmSettings::default() }).unwrap();
+    assert_eq!(r.critical_chain.first(), Some(&t));
+    let held = p.task(t).unwrap();
+    assert_eq!((held.constraint.kind, held.leveling_delay), (ConstraintKind::Snet, 0));
+    assert_eq!(start(&p, t), begins);
+    p.disable_critical_chain().unwrap();
+    assert_eq!(shape(&p), before);
+}
+
+#[test]
+fn a_task_under_an_unlinked_summary_can_dangle() {
+    let Worked { mut p, .. } = worked();
+    p.add_task("Side work", None);
+    let z = task(&mut p, "Loose", 1, 2);
+    p.indent(z).unwrap();
+    recalculate(&mut p);
+    let r = p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    assert_eq!(r.dangling, vec![z]);
+}
+
+#[test]
+fn project_xml_says_what_it_leaves_out() {
+    let Worked { mut p, .. } = worked();
+    let (_, notes) = plancraft_core::mspdi::to_xml(&p);
+    assert!(notes.iter().any(|n| n.contains("Critical Chain estimates")), "{notes:?}");
+    p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    let (_, notes) = plancraft_core::mspdi::to_xml(&p);
+    assert!(notes.iter().any(|n| n.contains("Critical Chain mode")), "{notes:?}");
 }

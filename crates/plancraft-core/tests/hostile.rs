@@ -145,7 +145,7 @@ proptest! {
 
     /// Valid documents with junk spliced into one value are refused or clamped, never a panic.
     #[test]
-    fn mutated_documents_load_or_fail_cleanly(path in 0usize..400, junk in prop_oneof![
+    fn mutated_documents_load_or_fail_cleanly(chain in any::<bool>(), path in 0usize..2000, junk in prop_oneof![
         Just(serde_json::json!(null)),
         Just(serde_json::json!(-1)),
         Just(serde_json::json!(i64::MAX)),
@@ -165,6 +165,14 @@ proptest! {
         p.status_date = Some(start());
         let t = p.tasks.iter_mut().find(|t| (1..100).contains(&t.percent_complete)).unwrap();
         t.splits.push(Split { work: 60, resume: shift(start().and_hms_opt(8, 0, 0).unwrap(), 20 * 480) });
+        if chain {
+            // Critical Chain on, every task estimated: its settings, saved values and buffers.
+            let leaves: Vec<(TaskId, Minutes)> = p.tasks.iter().filter(|t| !t.sched.is_summary).map(|t| (t.id, t.duration)).collect();
+            for (id, d) in leaves {
+                p.set_chain_estimates(id, Some(d / 2), Some(d)).unwrap();
+            }
+            p.enable_critical_chain(plancraft_core::ccpm::CcpmSettings { milestone_buffers: true, ..Default::default() }).unwrap();
+        }
         let mut json: serde_json::Value = serde_json::from_str(&to_json(&p).unwrap()).unwrap();
         let mut leaves = Vec::new();
         collect_leaves(&mut json, &mut leaves);
@@ -184,6 +192,12 @@ proptest! {
             let report = recalculate(&mut q);
             prop_assert!(!report.warnings.iter().any(|w| w.contains("internal error")), "{:?}", report.warnings);
             check_csv_tables(&q)?;
+            // Whatever was opened, Critical Chain mode turns off, and on again, as edits.
+            let mut doc = Document::new(1, q, None);
+            let off = doc.try_edit("off", ChangeSource::User, |p| p.disable_critical_chain());
+            prop_assert!(off.is_ok(), "{off:?}");
+            let on = doc.try_edit("on", ChangeSource::User, |p| p.enable_critical_chain(Default::default()));
+            prop_assert!(!matches!(on, Err(PlanError::Internal(_))), "{on:?}");
         }
     }
 
@@ -383,18 +397,24 @@ proptest! {
             Ok::<(), PlanError>(())
         });
         prop_assert!(estimated.is_ok(), "{estimated:?}");
+        // Everything a task and an assignment hold (the schedule aside, but for the dates).
         let shape = |p: &Project| -> Vec<String> {
             p.tasks
                 .iter()
-                .map(|t| format!("{:?} {} {} {:?} {:?} {:?} {:?} {:?} {:?}", t.id, t.name, t.duration, t.constraint, t.predecessors, t.leveling_delay, t.sched.start, t.sched.finish, t.buffer))
-                .chain(p.assignments.iter().map(|a| format!("{:?} {} {}", a.id, a.work, a.units)))
+                .map(|t| {
+                    let mut c = t.clone();
+                    c.sched = Default::default();
+                    format!("{c:?} {:?} {:?}", t.sched.start, t.sched.finish)
+                })
+                .chain(p.assignments.iter().map(|a| format!("{a:?}")))
                 .collect()
         };
         let before = shape(&doc.project);
         let method = [BufferMethod::CutAndPaste, BufferMethod::RootSquareError, BufferMethod::Percent][usize::from(method)];
         let settings = CcpmSettings { method, milestone_buffers, level, whole_days, ..CcpmSettings::default() };
+        let scheduled = doc.project.tasks.iter().any(|t| t.active && !t.sched.is_summary && t.sched.start.is_some());
         let on = doc.try_edit("on", ChangeSource::Agent, |p| p.enable_critical_chain(settings));
-        prop_assert!(!matches!(on, Err(PlanError::Internal(_))), "{on:?}");
+        prop_assert!(on.is_ok() || !scheduled, "{on:?}");
         if let Ok(r) = &on {
             prop_assert!(r.pushed.is_empty(), "buffers pushed the critical chain: {:?}", r.pushed);
             for b in r.buffers.iter().filter(|b| b.kind == plancraft_core::ccpm::BufferKind::Feeding) {

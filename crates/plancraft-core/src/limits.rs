@@ -245,8 +245,9 @@ pub fn sanitize(p: &mut Project) -> Vec<String> {
             s.note("an id counter is out of range");
         }
     }
-    // Critical Chain: its lists name tasks that exist; buffer rows without the mode are plain
-    // tasks again (turning it off could not take them away).
+    // Critical Chain: its lists name tasks that exist (dropped quietly: deleting a task while
+    // the mode is on is an ordinary edit); buffer rows without the mode are plain tasks again
+    // (turning it off could not take them away).
     if let Some(c) = p.ccpm.as_mut() {
         for v in [&mut c.critical_chain, &mut c.dangling] {
             v.truncate(MAX_TASKS);
@@ -266,14 +267,11 @@ pub fn sanitize(p: &mut Project) -> Vec<String> {
         if !mode_on && t.buffer.take().is_some() {
             s.note("a Critical Chain buffer was left without the mode");
         }
+        // A task deleted while the mode is on leaves the chains quietly (an ordinary edit).
         if let Some(b) = t.buffer.as_mut() {
-            let before = b.chain.len();
             b.chain.retain(|id| tasks.contains(id));
             if b.protects.is_some_and(|id| !tasks.contains(&id)) {
                 b.protects = None;
-            }
-            if b.chain.len() != before {
-                s.note("a Critical Chain buffer named a task that does not exist");
             }
         }
     }

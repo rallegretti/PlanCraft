@@ -3,30 +3,41 @@
 //! Each task may have a *focused* estimate (aggressive, about even odds) and a *safe* one (with
 //! the usual safety). Turning the mode on ([`Project::enable_critical_chain`]):
 //!
-//! 1. schedules every task on its focused duration (a task without one keeps its duration), and
-//!    levels resources on those durations;
+//! 1. puts each automatically scheduled, unstarted task on its focused estimate (its work
+//!    follows, as when a duration is typed; manual, started and elapsed tasks keep theirs), and,
+//!    unless the settings say not to, levels resources on those durations;
 //! 2. finds the *critical chain*: from the task that finishes last, back through what drives
-//!    each task's start, a link or a resource it waits for after leveling (so where people are
-//!    shared it can differ from the critical path);
+//!    each task, a link or a work resource it waits for, the one leaving the smallest gap within
+//!    a working day (leveling moves tasks by whole days). Where people are shared it can differ
+//!    from the critical path. Steps where a task waits for a resource get a link while the mode
+//!    is on, the chain loses its leveling delays, and its first task is held where it starts
+//!    (Start No Earlier Than) when links would otherwise move it;
 //! 3. finds the *feeding chains*, the chains of other tasks linked into a critical chain task,
-//!    and the *dangling* ones, tasks that lead nowhere near the critical chain (reported, as no
-//!    buffer protects them);
-//! 4. pools the safety taken out of each chain's tasks into a buffer: a *project buffer* after
-//!    the critical chain (before its finish milestone), a *feeding buffer* where each feeding
-//!    chain joins it (that chain then runs as late as possible, just in front of its buffer),
-//!    and, when asked for, a *milestone buffer* before each milestone on the critical chain;
+//!    and the *dangling* ones, tasks that lead nowhere near it (warned about, as no buffer
+//!    protects them);
+//! 4. pools the safety taken out of each chain's tasks into a buffer row: a *project buffer*
+//!    after the critical chain (before its finish milestone), when asked for a *milestone buffer*
+//!    before each milestone on the critical chain, and a *feeding buffer* where each feeding
+//!    chain joins it (at the buffer, when it joins a buffered milestone). A feeding buffer only
+//!    gets the room there is in front of the chain ([`Buffer::shortened_by`] says what it lacks)
+//!    and is due when the chain task starts, so it never pushes the critical chain; the end of
+//!    its feeding chain then runs as late as possible, up to a task with other successors or one
+//!    sharing a resource with a task it would run into;
 //! 5. reports the *focused finish* (the end of the critical chain) and the *committed finish*
 //!    (the end of the project buffer).
 //!
-//! Buffers are task rows with a duration, no work and no resources ([`crate::model::Task::buffer`]).
-//! Turning the mode off ([`Project::disable_critical_chain`]) takes them out and puts back each
-//! task's duration, constraint and leveling delay, unless it was changed meanwhile. Both are
-//! ordinary edits: undo takes them back.
+//! Buffers are task rows with a duration, no work and no resources ([`crate::model::Task::buffer`]),
+//! placed where no summary above them has links. Turning the mode off
+//! ([`Project::disable_critical_chain`]) takes them out (rows indented under one are kept) with
+//! the links it added, puts back each task's leveling delay, and puts back its duration (with
+//! its work) and constraint unless they were changed meanwhile. Both are ordinary edits: undo
+//! takes them back.
 //!
 //! Buffer sizes ([`BufferMethod`]): *cut and paste*, half the chain's safety (the classic
 //! default); *root square error*, the square root of the sum of each task's safety squared
 //! (smaller for long chains, as not every task overruns at once); or a *percentage* of the
-//! chain's focused length. A task's safety is its safe estimate less its focused one.
+//! chain's focused length. A task's safety is its safe estimate less its focused one (none for a
+//! task that keeps its duration).
 
 use std::collections::{HashMap, HashSet};
 
@@ -36,7 +47,9 @@ use crate::dates::{DateTime, add_minutes};
 use crate::duration::{Lag, Minutes};
 use crate::ids::{AssignmentId, ResourceId, TaskId};
 use crate::leveling::{LevelingOptions, level_resources};
-use crate::model::{Constraint, ConstraintKind, Dependency, LinkType, Project, ResourceType, ScheduleMode, Task, TaskKind, TaskRef};
+use crate::model::{
+    Constraint, ConstraintKind, Dependency, LinkType, Project, ResourceType, ScheduleMode, Task, TaskKind, TaskRef, TaskType,
+};
 use crate::ops::{PlanError, PlanResult};
 use crate::schedule::{project_calendar, recalculate};
 
@@ -176,6 +189,7 @@ pub struct SavedAssignment {
 
 /// A plan's Critical Chain mode, while it is on.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Ccpm {
     pub settings: CcpmSettings,
     /// What turning the mode off puts back.
@@ -197,23 +211,26 @@ pub struct Ccpm {
 }
 
 impl Ccpm {
-    /// Within bounds (from a file): lists capped, ids that no longer exist dropped. Returns
-    /// whether anything changed.
+    /// Within bounds (from a file, or after edits): ids of tasks that no longer exist are dropped
+    /// quietly (deleting a task while the mode is on is an ordinary edit). Returns whether a
+    /// value was out of range.
     pub fn sanitize(&mut self, tasks: &HashSet<TaskId>) -> bool {
         let mut changed = self.settings.sanitize();
-        let before = (self.saved.len(), self.added_links.len(), self.critical_chain.len(), self.dangling.len());
         self.saved.retain(|s| tasks.contains(&s.task));
+        let before = self.saved.len();
         let mut seen = HashSet::new();
         self.saved.retain(|s| seen.insert(s.task));
+        changed |= before != self.saved.len();
         self.added_links.retain(|(a, b)| tasks.contains(a) && tasks.contains(b));
         self.critical_chain.retain(|t| tasks.contains(t));
         self.dangling.retain(|t| tasks.contains(t));
+        self.pushed.retain(|t| tasks.contains(t));
         for s in &mut self.saved {
             let clamped = (s.duration.clamp(0, crate::limits::MAX_MINUTES), s.leveling_delay.clamp(0, crate::limits::MAX_MINUTES));
             changed |= clamped != (s.duration, s.leveling_delay);
             (s.duration, s.leveling_delay) = clamped;
             let before = s.assignments.len();
-            s.assignments.truncate(crate::limits::MAX_LINKS_PER_TASK);
+            s.assignments.truncate(crate::limits::MAX_ASSIGNMENTS);
             for a in &mut s.assignments {
                 let units = if a.units.is_finite() { a.units.clamp(0.0, crate::limits::MAX_UNITS) } else { 1.0 };
                 let work = a.work.clamp(0, crate::limits::MAX_MINUTES);
@@ -222,7 +239,7 @@ impl Ccpm {
             }
             changed |= before != s.assignments.len();
         }
-        changed | (before != (self.saved.len(), self.added_links.len(), self.critical_chain.len(), self.dangling.len()))
+        changed
     }
 }
 
@@ -277,19 +294,45 @@ fn in_chains(t: &Task) -> bool {
     t.active && !t.sched.is_summary && t.buffer.is_none() && t.sched.start.is_some() && t.sched.finish.is_some()
 }
 
-/// A plan's tasks as a graph: rows, parents, and who shares which work resource.
+/// Whether Critical Chain mode puts a task on its focused estimate: an automatically scheduled,
+/// unstarted leaf with a duration of working time. Others keep their duration (and add no safety).
+fn takes_focus(t: &Task) -> bool {
+    !t.sched.is_summary
+        && !t.is_milestone()
+        && t.kind == TaskKind::Task
+        && t.mode == ScheduleMode::Auto
+        && !t.elapsed
+        && t.actual_start.is_none()
+        && t.actual_finish.is_none()
+        && t.buffer.is_none()
+}
+
+/// The earliest start or latest finish among a row's leaves, with the leaf's row.
+type Extreme = Option<(DateTime, usize)>;
+
+/// A plan's tasks as a graph: rows, parents, the leaves summaries stand for, and who shares
+/// which work resource.
 struct Graph<'a> {
     p: &'a Project,
     index: HashMap<TaskId, usize>,
     parent: Vec<Option<usize>>,
+    /// Per row: its leaf that starts first, and the one that finishes last.
+    first_leaf: Vec<Extreme>,
+    last_leaf: Vec<Extreme>,
     resources: HashMap<TaskId, Vec<ResourceId>>,
-    by_resource: HashMap<ResourceId, Vec<usize>>,
+    /// Per work resource: (finish, task) of the tasks using it, in order.
+    by_finish: HashMap<ResourceId, Vec<(DateTime, TaskId)>>,
+    /// Per work resource: (start, row) of the tasks using it, in order.
+    by_start: HashMap<ResourceId, Vec<(DateTime, usize)>>,
+    /// Per row: the rows whose links or memberships name it.
+    successors: Vec<Vec<usize>>,
 }
 
 impl<'a> Graph<'a> {
     fn new(p: &'a Project) -> Self {
+        let n = p.tasks.len();
         let index: HashMap<TaskId, usize> = p.tasks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
-        let mut parent = vec![None; p.tasks.len()];
+        let mut parent = vec![None; n];
         let mut stack: Vec<usize> = Vec::new();
         for (i, t) in p.tasks.iter().enumerate() {
             while stack.last().is_some_and(|&top| p.tasks.get(top).is_some_and(|s| s.outline_level >= t.outline_level)) {
@@ -300,16 +343,62 @@ impl<'a> Graph<'a> {
             }
             stack.push(i);
         }
-        let work: HashSet<ResourceId> = p.resources.iter().filter(|r| r.kind == ResourceType::Work).map(|r| r.id).collect();
-        let mut resources: HashMap<TaskId, Vec<ResourceId>> = HashMap::new();
-        let mut by_resource: HashMap<ResourceId, Vec<usize>> = HashMap::new();
-        for a in p.assignments.iter().filter(|a| a.units > 0.0 && work.contains(&a.resource)) {
-            if let Some(i) = index.get(&a.task) {
-                resources.entry(a.task).or_default().push(a.resource);
-                by_resource.entry(a.resource).or_default().push(*i);
+        // Children come after their parent: one pass from the end carries each leaf up.
+        let mut first_leaf: Vec<Extreme> = vec![None; n];
+        let mut last_leaf: Vec<Extreme> = vec![None; n];
+        for i in (0..n).rev() {
+            if let Some(t) = p.tasks.get(i).filter(|t| in_chains(t))
+                && let (Some(s), Some(f)) = (t.sched.start, t.sched.finish)
+            {
+                if let Some(slot) = first_leaf.get_mut(i) {
+                    *slot = Some((s, i));
+                }
+                if let Some(slot) = last_leaf.get_mut(i) {
+                    *slot = Some((f, i));
+                }
+            }
+            let Some(up) = parent.get(i).copied().flatten() else { continue };
+            let (first, last) = (first_leaf.get(i).copied().flatten(), last_leaf.get(i).copied().flatten());
+            if let (Some(c), Some(slot)) = (first, first_leaf.get_mut(up))
+                && slot.is_none_or(|x| c < x)
+            {
+                *slot = Some(c);
+            }
+            if let (Some(c), Some(slot)) = (last, last_leaf.get_mut(up))
+                && slot.is_none_or(|x| c.0 > x.0)
+            {
+                *slot = Some(c);
             }
         }
-        Graph { p, index, parent, resources, by_resource }
+        let work: HashSet<ResourceId> = p.resources.iter().filter(|r| r.kind == ResourceType::Work).map(|r| r.id).collect();
+        let mut resources: HashMap<TaskId, Vec<ResourceId>> = HashMap::new();
+        let mut by_finish: HashMap<ResourceId, Vec<(DateTime, TaskId)>> = HashMap::new();
+        let mut by_start: HashMap<ResourceId, Vec<(DateTime, usize)>> = HashMap::new();
+        for a in p.assignments.iter().filter(|a| a.units > 0.0 && work.contains(&a.resource)) {
+            let Some(&i) = index.get(&a.task) else { continue };
+            let Some(t) = p.tasks.get(i).filter(|t| in_chains(t)) else { continue };
+            let (Some(s), Some(f)) = (t.sched.start, t.sched.finish) else { continue };
+            resources.entry(a.task).or_default().push(a.resource);
+            by_finish.entry(a.resource).or_default().push((f, t.id));
+            by_start.entry(a.resource).or_default().push((s, i));
+        }
+        for v in by_finish.values_mut() {
+            v.sort_unstable();
+            v.dedup();
+        }
+        for v in by_start.values_mut() {
+            v.sort_unstable();
+            v.dedup();
+        }
+        let mut successors: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (si, t) in p.tasks.iter().enumerate() {
+            for pid in t.predecessors.iter().map(|d| d.predecessor).chain(t.members.iter().copied()).filter_map(|r| r.local()) {
+                if let Some(list) = index.get(&pid).and_then(|pi| successors.get_mut(*pi)) {
+                    list.push(si);
+                }
+            }
+        }
+        Graph { p, index, parent, first_leaf, last_leaf, resources, by_finish, by_start, successors }
     }
 
     fn task(&self, id: TaskId) -> Option<&'a Task> {
@@ -322,42 +411,45 @@ impl<'a> Graph<'a> {
     }
 
     /// The leaf a link from `id` stands for: the task itself, or, for a summary, its subtask
-    /// that finishes last.
-    fn leaf(&self, id: TaskId) -> Option<&'a Task> {
+    /// that starts first (for a link from its start) or finishes last.
+    fn leaf(&self, id: TaskId, from_start: bool) -> Option<&'a Task> {
         let i = *self.index.get(&id)?;
         let t = self.p.tasks.get(i)?;
         if !t.sched.is_summary {
             return Some(t);
         }
-        self.p.tasks.get(self.p.descendants_range(i))?.iter().filter(|c| in_chains(c)).max_by_key(|c| c.sched.finish)
+        let pick = if from_start { self.first_leaf.get(i) } else { self.last_leaf.get(i) };
+        pick.copied().flatten().and_then(|(_, row)| self.p.tasks.get(row))
     }
 
-    /// The task that drives `t`'s start (or finish, for finish links): of its link
-    /// predecessors (its own, a summary's above it, or a milestone member) and the tasks sharing
-    /// a work resource that finish before it starts, the one leaving the smallest gap, within a
-    /// working day (leveling moves tasks by whole days). Links win ties, then the later one.
-    fn driver(&self, t: &Task) -> Option<TaskId> {
+    /// The links into row `i`: its own, the summaries' above it, and milestone memberships.
+    fn links_into(&self, i: usize) -> Vec<Dependency> {
+        let Some(t) = self.p.tasks.get(i) else { return Vec::new() };
+        let above = self.ancestors(i).filter_map(|a| self.p.tasks.get(a)).flat_map(|a| a.predecessors.iter().copied());
+        let members = t.members.iter().map(|m| Dependency { predecessor: *m, kind: LinkType::FS, lag: Lag::None });
+        t.predecessors.iter().copied().chain(above).chain(members).collect()
+    }
+
+    /// What drives `t`: of its link predecessors and the tasks sharing a work resource that
+    /// finish before it starts, the one leaving the smallest gap, within a working day (leveling
+    /// moves tasks by whole days). Links win ties, then the later one. The flag says it is a
+    /// resource it waits for.
+    fn driver(&self, t: &Task) -> Option<(TaskId, bool)> {
         let cal = project_calendar(self.p);
         let tolerance = self.p.settings.time.minutes_per_day.max(1);
         let (start, finish) = (t.sched.start?, t.sched.finish?);
-        let row = self.index.get(&t.id).copied();
-        let links = t.predecessors.iter().copied().chain(
-            row.into_iter()
-                .flat_map(|i| self.ancestors(i))
-                .filter_map(|a| self.p.tasks.get(a))
-                .flat_map(|a| a.predecessors.iter().copied()),
-        );
-        let members = t.members.iter().map(|m| Dependency { predecessor: *m, kind: LinkType::FS, lag: Lag::None });
+        let row = *self.index.get(&t.id)?;
         // (gap, resource rather than link, earlier rather than later, id): the smallest wins.
         let mut best: Option<(Minutes, bool, std::cmp::Reverse<DateTime>, TaskId)> = None;
         let mut offer = |c: (Minutes, bool, std::cmp::Reverse<DateTime>, TaskId)| {
-            if c.0 <= tolerance && best.is_none_or(|b| (c.0, c.1, c.2) < (b.0, b.1, b.2)) {
+            if (0..=tolerance).contains(&c.0) && best.is_none_or(|b| (c.0, c.1, c.2) < (b.0, b.1, b.2)) {
                 best = Some(c);
             }
         };
-        for d in links.chain(members) {
+        for d in self.links_into(row) {
             let TaskRef::Local(pid) = d.predecessor else { continue };
-            let Some(pred) = self.leaf(pid).filter(|p| in_chains(p) && p.id != t.id) else { continue };
+            let from_start = matches!(d.kind, LinkType::SS | LinkType::SF);
+            let Some(pred) = self.leaf(pid, from_start).filter(|p| in_chains(p) && p.id != t.id) else { continue };
             let (Some(ps), Some(pf)) = (pred.sched.start, pred.sched.finish) else { continue };
             let (from, to) = match d.kind {
                 LinkType::FS => (pf, start),
@@ -371,34 +463,53 @@ impl<'a> Graph<'a> {
                 Lag::Percent(pc) => cal.between(from, to).saturating_sub(pred.duration.saturating_mul(i64::from(pc)) / 100),
                 Lag::Elapsed(m) => cal.between(add_minutes(from, m), to),
             };
-            offer((gap.max(0), false, std::cmp::Reverse(from), pred.id));
+            // A negative gap is a link the task does not follow (manual, or started early).
+            offer((gap, false, std::cmp::Reverse(from), pred.id));
         }
         for r in self.resources.get(&t.id).into_iter().flatten() {
-            for i in self.by_resource.get(r).into_iter().flatten() {
-                let Some(other) = self.p.tasks.get(*i).filter(|o| o.id != t.id && in_chains(o)) else { continue };
-                let Some(of) = other.sched.finish.filter(|f| *f <= start) else { continue };
-                offer((cal.between(of, start).max(0), true, std::cmp::Reverse(of), other.id));
+            let Some(list) = self.by_finish.get(r) else { continue };
+            // The latest finish at or before its start (the smallest id among equals).
+            let mut j = list.partition_point(|(f, _)| *f <= start);
+            let mut found: Option<(DateTime, TaskId)> = None;
+            while let Some(k) = j.checked_sub(1) {
+                j = k;
+                let Some(&(f, id)) = list.get(k) else { break };
+                if id == t.id {
+                    continue;
+                }
+                match found {
+                    Some((ff, _)) if ff != f => break,
+                    _ => found = Some((f, id)),
+                }
+            }
+            if let Some((of, id)) = found {
+                offer((cal.between(of, start), true, std::cmp::Reverse(of), id));
             }
         }
-        best.map(|b| b.3)
+        best.map(|b| (b.3, b.1))
     }
 
-    /// The chain ending at `end`, first to last: back through what drives each task, stopping
-    /// at a task nothing drives or before one `stop` says to.
-    fn chain_to(&self, end: TaskId, stop: &dyn Fn(TaskId) -> bool) -> Vec<TaskId> {
+    /// The chain ending at `end`, first to last, back through what drives each task, stopping
+    /// at a task nothing drives or before one `stop` says to; with the steps where a task waits
+    /// for a resource (predecessor, successor).
+    fn chain_to(&self, end: TaskId, stop: &dyn Fn(TaskId) -> bool) -> (Vec<TaskId>, Vec<(TaskId, TaskId)>) {
         let mut chain = vec![end];
+        let mut waits = Vec::new();
         let mut seen: HashSet<TaskId> = HashSet::from([end]);
         let mut at = end;
         while let Some(t) = self.task(at) {
-            let Some(d) = self.driver(t) else { break };
+            let Some((d, resource)) = self.driver(t) else { break };
             if stop(d) || !seen.insert(d) {
                 break;
+            }
+            if resource {
+                waits.push((d, at));
             }
             chain.push(d);
             at = d;
         }
         chain.reverse();
-        chain
+        (chain, waits)
     }
 
     /// Rows that lead to `target` through links and milestone members (a summary's links
@@ -420,69 +531,150 @@ impl<'a> Graph<'a> {
         seen
     }
 
+    /// Whether row `i` (or a summary above it) has a successor.
+    fn has_successor(&self, i: usize) -> bool {
+        std::iter::once(i).chain(self.ancestors(i)).any(|r| self.successors.get(r).is_some_and(|s| !s.is_empty()))
+    }
+
+    /// Whether row `i` (or a summary above it) has a successor other than `allowed`: a summary
+    /// successor counts unless all it holds is allowed.
+    fn has_successor_besides(&self, i: usize, allowed: &[TaskId]) -> bool {
+        std::iter::once(i).chain(self.ancestors(i)).filter_map(|r| self.successors.get(r)).flatten().any(|s| {
+            let range = self.p.descendants_range(*s);
+            let rows = if range.is_empty() { *s..s.saturating_add(1) } else { range };
+            rows.len() > allowed.len()
+                || self.p.tasks.get(rows).unwrap_or_default().iter().any(|x| !x.sched.is_summary && !allowed.contains(&x.id))
+        })
+    }
+
     /// Tasks ending chains that never reach `target`: no successor of their own (or of a
     /// summary above them), and no way through links to it.
     fn dangling(&self, target: TaskId) -> Vec<TaskId> {
         let led = self.leading_to(target);
-        let has_successors: HashSet<TaskId> = self
-            .p
-            .tasks
-            .iter()
-            .flat_map(|t| t.predecessors.iter().map(|d| d.predecessor).chain(t.members.iter().copied()))
-            .filter_map(|r| r.local())
-            .collect();
         self.p
             .tasks
             .iter()
             .enumerate()
-            .filter(|(i, t)| in_chains(t) && !led.contains(i))
-            .filter(|(i, t)| {
-                !has_successors.contains(&t.id)
-                    && !self.ancestors(*i).filter_map(|a| self.p.tasks.get(a)).any(|a| has_successors.contains(&a.id))
-            })
+            .filter(|(i, t)| in_chains(t) && !led.contains(i) && !self.has_successor(*i))
             .map(|(_, t)| t.id)
+            .collect()
+    }
+
+    /// Whether the task in row `i` shares a work resource with another task (not in `moving`)
+    /// starting from its start until `until`: moving it later would run into that task.
+    fn would_meet(&self, i: usize, until: DateTime, moving: &HashSet<TaskId>) -> bool {
+        let Some(t) = self.p.tasks.get(i) else { return false };
+        let Some(start) = t.sched.start else { return false };
+        self.resources.get(&t.id).into_iter().flatten().filter_map(|r| self.by_start.get(r)).any(|list| {
+            let from = list.partition_point(|(s, _)| *s < start);
+            list.get(from..)
+                .unwrap_or_default()
+                .iter()
+                .take_while(|(s, _)| *s < until)
+                .any(|(_, row)| *row != i && self.p.tasks.get(*row).is_some_and(|o| !moving.contains(&o.id)))
+        })
+    }
+
+    /// One order of the plan's tasks along its links, a start and a finish position per task
+    /// (a summary's links standing for its whole subtree, as `Project::reaches` sees them). A
+    /// link from `a` to `b` closes no loop when `a`'s finish comes before `b`'s start.
+    fn link_order(&self) -> HashMap<TaskId, (usize, usize)> {
+        let n = self.p.tasks.len();
+        let node = |i: usize, finish: bool| i.saturating_mul(2).saturating_add(usize::from(finish));
+        let size = n.saturating_mul(2);
+        let mut edges: Vec<Vec<usize>> = vec![Vec::new(); size];
+        let mut incoming = vec![0usize; size];
+        let mut add = |a: usize, b: usize| {
+            if let (Some(e), Some(d)) = (edges.get_mut(a), incoming.get_mut(b)) {
+                e.push(b);
+                *d = d.saturating_add(1);
+            }
+        };
+        for i in 0..n {
+            if !self.p.has_children(i) {
+                add(node(i, false), node(i, true));
+            }
+            if let Some(up) = self.parent.get(i).copied().flatten() {
+                add(node(up, false), node(i, false));
+                add(node(i, true), node(up, true));
+            }
+            for s in self.successors.get(i).into_iter().flatten() {
+                add(node(i, true), node(*s, false));
+            }
+        }
+        // Earliest dates first among what is ready: tasks one after another in time (on a shared
+        // resource, say) come in that order.
+        let time = |v: usize| {
+            let t = self.p.tasks.get(v / 2)?;
+            if v.is_multiple_of(2) { t.sched.start } else { t.sched.finish }
+        };
+        let mut ready: std::collections::BinaryHeap<std::cmp::Reverse<(Option<DateTime>, usize)>> =
+            (0..size).filter(|v| incoming.get(*v) == Some(&0)).map(|v| std::cmp::Reverse((time(v), v))).collect();
+        let mut position = vec![usize::MAX; size];
+        let mut next = 0usize;
+        while let Some(std::cmp::Reverse((_, v))) = ready.pop() {
+            if let Some(slot) = position.get_mut(v) {
+                *slot = next;
+            }
+            next = next.saturating_add(1);
+            for w in edges.get(v).into_iter().flatten() {
+                if let Some(d) = incoming.get_mut(*w) {
+                    *d = d.saturating_sub(1);
+                    if *d == 0 {
+                        ready.push(std::cmp::Reverse((time(*w), *w)));
+                    }
+                }
+            }
+        }
+        self.p
+            .tasks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| {
+                let (s, f) = (position.get(node(i, false)).copied()?, position.get(node(i, true)).copied()?);
+                (s != usize::MAX && f != usize::MAX).then_some((t.id, (s, f)))
+            })
             .collect()
     }
 }
 
+impl Graph<'_> {
+    /// Whether row `from` leads to row `to` through links, milestone memberships and `extra`
+    /// links (row to rows), a summary's links standing for its whole subtree.
+    fn leads(&self, from: usize, to: usize, extra: &HashMap<usize, Vec<usize>>) -> bool {
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut stack = vec![from];
+        while let Some(i) = stack.pop() {
+            if i == to {
+                return true;
+            }
+            if !seen.insert(i) {
+                continue;
+            }
+            stack.extend(self.p.descendants_range(i).filter(|r| !seen.contains(r)));
+            for r in std::iter::once(i).chain(self.ancestors(i)) {
+                let next = self.successors.get(r).into_iter().flatten().chain(extra.get(&r).into_iter().flatten());
+                stack.extend(next.filter(|r| !seen.contains(r)));
+            }
+        }
+        false
+    }
+}
+
+/// Whether a link from `a` to `b` keeps the links free of loops (by [`Graph::link_order`]).
+fn in_order(order: &HashMap<TaskId, (usize, usize)>, a: TaskId, b: TaskId) -> bool {
+    matches!((order.get(&a), order.get(&b)), (Some((_, af)), Some((bs, _))) if af < bs)
+}
+
 /// The critical chain of a plan as scheduled: back from the task that finishes last (a
 /// milestone, on a tie).
-fn find_critical_chain(g: &Graph) -> Vec<TaskId> {
+fn find_critical_chain(g: &Graph) -> (Vec<TaskId>, Vec<(TaskId, TaskId)>) {
     let end =
         g.p.tasks
             .iter()
             .filter(|t| in_chains(t))
             .max_by(|a, b| a.sched.finish.cmp(&b.sched.finish).then(a.is_milestone().cmp(&b.is_milestone())));
-    end.map_or_else(Vec::new, |e| g.chain_to(e.id, &|_| false))
-}
-
-/// Each task's successors: links and milestone memberships, its own and those of the summaries
-/// above it (a link from a summary counts for its subtasks), to the leaves they stand for.
-fn successor_map(p: &Project) -> HashMap<TaskId, Vec<TaskId>> {
-    let g = Graph::new(p);
-    let mut direct: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (si, t) in p.tasks.iter().enumerate() {
-        for pid in t.predecessors.iter().map(|d| d.predecessor).chain(t.members.iter().copied()).filter_map(|r| r.local()) {
-            if let Some(pi) = g.index.get(&pid) {
-                direct.entry(*pi).or_default().push(si);
-            }
-        }
-    }
-    let mut out: HashMap<TaskId, Vec<TaskId>> = HashMap::new();
-    for (i, t) in p.tasks.iter().enumerate().filter(|(_, t)| !t.sched.is_summary) {
-        let rows = std::iter::once(i).chain(g.ancestors(i));
-        let mut succ: Vec<TaskId> = Vec::new();
-        for s in rows.filter_map(|r| direct.get(&r)).flatten() {
-            let range = p.descendants_range(*s);
-            if range.is_empty() {
-                succ.extend(p.tasks.get(*s).map(|x| x.id));
-            } else {
-                succ.extend(p.tasks.get(range).unwrap_or_default().iter().filter(|x| !x.sched.is_summary).map(|x| x.id));
-            }
-        }
-        out.insert(t.id, succ);
-    }
-    out
+    end.map_or_else(|| (Vec::new(), Vec::new()), |e| g.chain_to(e.id, &|_| false))
 }
 
 /// A task's focused duration and safety, from what Critical Chain mode saved and its estimates.
@@ -490,10 +682,29 @@ fn estimates(t: &Task, saved: &HashMap<TaskId, Saved>) -> (Minutes, Minutes) {
     if t.is_milestone() {
         return (0, 0);
     }
+    if !takes_focus(t) {
+        return (t.duration.max(0), 0);
+    }
     let original = saved.get(&t.id).map_or(t.duration, |s| s.duration);
     let focused = t.focused_duration.unwrap_or(original).max(0);
     let safe = t.safe_duration.unwrap_or(focused).max(focused);
     (focused, safe.saturating_sub(focused))
+}
+
+/// A buffer about to be added.
+struct Planned {
+    kind: BufferKind,
+    size: Minutes,
+    chain: Vec<TaskId>,
+    /// The chain's last task, linked in front of it.
+    after: TaskId,
+    /// The task it protects (named after it).
+    protects: Option<TaskId>,
+    /// The task it is linked in front of: `protects`, or the buffer protecting that.
+    before: Option<TaskId>,
+    shortened_by: Minutes,
+    /// For a feeding buffer: when the task it joins starts (its deadline).
+    due: Option<DateTime>,
 }
 
 impl Project {
@@ -529,265 +740,477 @@ impl Project {
         let mpd = self.settings.time.minutes_per_day;
         recalculate(self);
 
-        // 1. Every leaf on its focused duration (what every task had is kept to put back:
+        // 1. Tasks on their focused estimates (what every task had is kept to put back:
         //    leveling clears all delays).
-        let mut saved: Vec<Saved> = Vec::new();
-        let leaves: Vec<(TaskId, Option<Minutes>)> = self
-            .tasks
-            .iter()
-            .filter(|t| t.buffer.is_none())
-            .map(|t| {
-                let leaf = !t.sched.is_summary && !t.is_milestone() && t.kind == TaskKind::Task;
-                (t.id, t.focused_duration.filter(|f| leaf && *f > 0 && *f != t.duration))
-            })
-            .collect();
-        for (id, focused) in leaves {
-            let Some(t) = self.task(id) else { continue };
-            let (duration, constraint, leveling_delay, estimated) = (t.duration, t.constraint, t.leveling_delay, t.estimated);
-            let mut assignments = Vec::new();
-            if let Some(f) = focused {
-                assignments = self
-                    .assignments
-                    .iter()
-                    .filter(|a| a.task == id)
-                    .map(|a| SavedAssignment { id: a.id, work: a.work, units: a.units })
-                    .collect();
-                self.set_duration(id, f, estimated)?;
-            }
-            let set_duration = self.task(id).map_or(duration, |t| t.duration);
-            saved.push(Saved { task: id, duration, set_duration, constraint, set_constraint: constraint, leveling_delay, assignments });
-        }
-        recalculate(self);
+        let saved = self.focus();
         if settings.level {
             level_resources(self, &LevelingOptions::default());
         }
         recalculate(self);
         let by_task: HashMap<TaskId, Saved> = saved.iter().map(|s| (s.task, s.clone())).collect();
 
-        // 2. The critical chain, and the feeding chains joining it.
-        let (chain, feeding) = {
+        // 2. The critical chain, the feeding chains joining it, and the steps where a task waits
+        //    for a resource.
+        let (chain, feeding, waits, mut refused) = {
             let g = Graph::new(self);
-            let chain = find_critical_chain(&g);
+            let (chain, mut waits) = find_critical_chain(&g);
             let on_chain: HashSet<TaskId> = chain.iter().copied().collect();
             let mut feeding: Vec<(TaskId, Vec<TaskId>)> = Vec::new();
             for c in &chain {
-                let Some((ct, row)) = g.task(*c).zip(g.index.get(c).copied()) else { continue };
-                let above = g.ancestors(row).filter_map(|a| g.p.tasks.get(a)).flat_map(|a| a.predecessors.iter());
-                for d in ct.predecessors.iter().chain(above) {
+                let Some(row) = g.index.get(c).copied() else { continue };
+                for d in g.links_into(row) {
                     let TaskRef::Local(pid) = d.predecessor else { continue };
-                    let Some(feeder) = g.leaf(pid).filter(|f| in_chains(f) && !on_chain.contains(&f.id)) else { continue };
+                    let Some(feeder) = g.leaf(pid, false).filter(|f| in_chains(f) && !on_chain.contains(&f.id)) else { continue };
                     if feeding.iter().any(|(into, f)| into == c && f.last() == Some(&feeder.id)) {
                         continue;
                     }
-                    feeding.push((*c, g.chain_to(feeder.id, &|id| on_chain.contains(&id))));
+                    let (fc, w) = g.chain_to(feeder.id, &|id| on_chain.contains(&id));
+                    waits.extend(w);
+                    feeding.push((*c, fc));
                 }
             }
-            (chain, feeding)
+            // A link for a step closes no loop when the order of the links (by date) already has
+            // them so, or when the successor leads nowhere back to the predecessor.
+            let order = g.link_order();
+            let mut trusted = true;
+            let mut extra: HashMap<usize, Vec<usize>> = HashMap::new();
+            let mut safe: Vec<(TaskId, TaskId)> = Vec::new();
+            let mut refused: Vec<(TaskId, TaskId)> = Vec::new();
+            for (a, b) in waits {
+                let (Some(&ai), Some(&bi)) = (g.index.get(&a), g.index.get(&b)) else { continue };
+                if safe.contains(&(a, b)) {
+                    continue;
+                }
+                let fast = trusted && in_order(&order, a, b);
+                if fast || !g.leads(bi, ai, &extra) {
+                    trusted &= fast;
+                    extra.entry(ai).or_default().push(bi);
+                    safe.push((a, b));
+                } else {
+                    refused.push((a, b));
+                }
+            }
+            (chain, feeding, safe, refused)
         };
         let Some(&end) = chain.last() else {
             return Err(PlanError::Invalid("the plan has no scheduled tasks to build a critical chain from".into()));
         };
 
-        // 3. Links where a chain waits for a resource, so the chain holds together when its
-        //    feeding chains move as late as possible (taken away again when the mode goes off).
+        // 3. Links where a chain waits for a resource, so it holds together when feeding chains
+        //    move (taken away again when the mode goes off).
         let mut added_links: Vec<(TaskId, TaskId)> = Vec::new();
-        for c in std::iter::once(&chain).chain(feeding.iter().map(|(_, f)| f)) {
-            for w in c.windows(2) {
-                let [a, b] = w else { continue };
-                if self.reaches(*a, *b) {
-                    continue;
-                }
-                if self.link(TaskRef::Local(*a), *b, LinkType::FS, Lag::None).is_ok() {
-                    added_links.push((*a, *b));
-                }
+        let mut index: HashMap<TaskId, usize> = self.tasks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+        for (a, b) in waits {
+            let linked = index
+                .get(&b)
+                .and_then(|i| self.tasks.get(*i))
+                .is_some_and(|t| t.predecessors.iter().any(|d| d.predecessor == TaskRef::Local(a)));
+            if linked {
+                continue;
+            }
+            if self.push_link(&index, a, b) {
+                added_links.push((a, b));
+            } else {
+                refused.push((a, b));
             }
         }
-
+        // The chain's first task, which nothing drives closely, stays where it starts while its
+        // feeding chains move (they would position it otherwise).
+        let first_start = chain.first().and_then(|id| index.get(id)).and_then(|i| self.tasks.get(*i)).and_then(|t| t.sched.start);
         // Held by links now, the critical chain needs no leveling delays (measured from each
         // task's earliest start, they would carry it later whenever a feeding chain moved).
         for id in &chain {
-            if let Some(t) = self.task_mut(*id) {
+            if let Some(t) = index.get(id).and_then(|i| self.tasks.get_mut(*i)) {
                 t.leveling_delay = 0;
             }
         }
-        recalculate(self);
-        // The chain's first task, which nothing drives closely, stays where it is while its
-        // feeding chains move (they position it otherwise).
-        if let Some(t) = chain.first().and_then(|id| self.task_mut(*id))
+        if let Some(t) = chain.first().and_then(|id| index.get(id)).and_then(|i| self.tasks.get_mut(*i))
             && t.constraint.kind == ConstraintKind::Asap
             && t.mode == ScheduleMode::Auto
             && t.actual_start.is_none()
             && !t.predecessors.is_empty()
-            && let Some(start) = t.sched.start
+            && let Some(start) = first_start
         {
             t.constraint = Constraint { kind: ConstraintKind::Snet, date: Some(start) };
         }
-        // 4. Buffers.
-        let sized = |p: &Project, ids: &[TaskId]| {
+        recalculate(self);
+
+        // 4. Buffers on the critical chain: one before each milestone on it (when asked for),
+        //    each holding the safety since the one before, and the project buffer.
+        let sized = |p: &Project, index: &HashMap<TaskId, usize>, ids: &[TaskId]| {
             let (focused, safety): (Vec<Minutes>, Vec<Minutes>) =
-                ids.iter().filter_map(|id| p.task(*id)).map(|t| estimates(t, &by_task)).unzip();
+                ids.iter().filter_map(|id| index.get(id).and_then(|i| p.tasks.get(*i))).map(|t| estimates(t, &by_task)).unzip();
             buffer_size(&focused, &safety, &settings, mpd)
         };
-        // Milestone buffers: before each milestone on the critical chain but its last task, each
-        // sized from the chain since the milestone before.
+        let is_milestone = |p: &Project, index: &HashMap<TaskId, usize>, id: TaskId| {
+            index.get(&id).and_then(|i| p.tasks.get(*i)).is_some_and(Task::is_milestone)
+        };
+        let mut planned: Vec<Planned> = Vec::new();
         let mut segment_start = 0usize;
         if settings.milestone_buffers {
             for (k, id) in chain.iter().enumerate() {
-                if k == 0 || *id == end || !self.task(*id).is_some_and(Task::is_milestone) {
+                if k == 0 || *id == end || !is_milestone(self, &index, *id) {
                     continue;
                 }
                 let segment: Vec<TaskId> = chain.get(segment_start..k).unwrap_or_default().to_vec();
-                let size = sized(self, &segment);
+                let size = sized(self, &index, &segment);
                 if let (Some(last), true) = (segment.last().copied(), size > 0) {
-                    self.insert_buffer(BufferKind::Milestone, settings.method, size, segment, last, Some(*id))?;
+                    planned.push(Planned {
+                        kind: BufferKind::Milestone,
+                        size,
+                        chain: segment,
+                        after: last,
+                        protects: Some(*id),
+                        before: Some(*id),
+                        shortened_by: 0,
+                        due: None,
+                    });
                 }
                 segment_start = k.saturating_add(1);
             }
         }
-        // The project buffer: after the critical chain, before its finish milestone.
         let rest: Vec<TaskId> = chain.get(segment_start..).unwrap_or_default().to_vec();
         let (protected, finish) = match rest.split_last() {
-            Some((last, before)) if !before.is_empty() && self.task(*last).is_some_and(Task::is_milestone) => {
-                (before.to_vec(), Some(*last))
-            }
+            Some((last, before)) if !before.is_empty() && is_milestone(self, &index, *last) => (before.to_vec(), Some(*last)),
             _ => (rest, None),
         };
-        let size = sized(self, &protected);
+        let size = sized(self, &index, &protected);
         if let (Some(last), true) = (protected.last().copied(), size > 0) {
-            self.insert_buffer(BufferKind::Project, settings.method, size, protected, last, finish)?;
+            planned.push(Planned {
+                kind: BufferKind::Project,
+                size,
+                chain: protected,
+                after: last,
+                protects: finish,
+                before: finish,
+                shortened_by: 0,
+                due: None,
+            });
         }
-        // Feeding buffers, each feeding chain as late as possible just in front of its buffer
-        // (from the plan as it is now, project and milestone buffers in).
+        // A buffer goes between two chain tasks; where the second waits for the first only for a
+        // resource and no link could hold that, it would close a loop.
+        planned.retain(|b| b.before.is_none_or(|x| !refused.contains(&(b.after, x))));
+        let on_chain_buffers = self.add_buffers(planned, settings.method)?;
         recalculate(self);
-        let settled: Vec<Option<DateTime>> = chain.iter().map(|id| self.task(*id).and_then(|t| t.sched.start)).collect();
-        let successors = successor_map(self);
-        for (into, fc) in feeding {
-            let Some(last) = fc.last().copied() else { continue };
-            // A feeding buffer never pushes the critical chain: it gets the room there is between
-            // the feeding chain's earliest finish and the task it joins (a chain with none is
-            // left as it is).
-            let wanted = sized(self, &fc);
-            let joins = self.task(into).and_then(|t| t.sched.start);
-            let room = match (self.task(last).and_then(|t| t.sched.finish), joins) {
-                (Some(f), Some(s)) => project_calendar(self).between(f, s).max(0),
-                _ => 0,
-            };
-            let size = wanted.min(room);
-            if size == 0 {
-                continue;
-            }
-            let b = self.insert_buffer(BufferKind::Feeding, settings.method, size, fc.clone(), last, Some(into))?;
-            if let Some(t) = self.task_mut(b) {
-                // As late as possible, but due where the critical chain task starts (a deadline
-                // bounds the late dates without moving anything).
-                t.constraint = Constraint { kind: ConstraintKind::Alap, date: None };
-                t.deadline = joins;
-                if let Some(x) = t.buffer.as_mut() {
-                    x.shortened_by = wanted.saturating_sub(size);
+        index = self.tasks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+        let settled: Vec<Option<DateTime>> =
+            chain.iter().map(|id| index.get(id).and_then(|i| self.tasks.get(*i)).and_then(|t| t.sched.start)).collect();
+
+        // 5. Feeding buffers, from the plan as it is now. Each only gets the room in front of
+        //    the task (or the buffer before the milestone) its chain joins, and is due when that
+        //    starts, so it never pushes the critical chain; a chain with no room is left alone.
+        let mut planned: Vec<Planned> = Vec::new();
+        let mut late: HashSet<TaskId> = HashSet::new();
+        {
+            let g = Graph::new(self);
+            let cal = project_calendar(self);
+            for (into, fc) in &feeding {
+                let Some(last) = fc.last().copied() else { continue };
+                let joins = on_chain_buffers.get(into).copied().unwrap_or(*into);
+                let due = g.task(joins).and_then(|t| t.sched.start);
+                let room = match (g.task(last).and_then(|t| t.sched.finish), due) {
+                    (Some(f), Some(s)) => cal.between(f, s).max(0),
+                    _ => 0,
+                };
+                let wanted = sized(self, &index, fc);
+                let size = wanted.min(room);
+                if size == 0 {
+                    continue;
                 }
-            }
-            // Only the end of the chain after its last task with a successor elsewhere moves: that
-            // successor would otherwise go later with it (and could push the critical chain).
-            let mut late: Vec<TaskId> = Vec::new();
-            for (k, id) in fc.iter().enumerate().rev() {
-                let next = fc.get(k.saturating_add(1)).copied().unwrap_or(into);
-                let elsewhere = successors.get(id).into_iter().flatten().any(|s| *s != next && *s != into);
-                if elsewhere {
-                    break;
+                planned.push(Planned {
+                    kind: BufferKind::Feeding,
+                    size,
+                    chain: fc.clone(),
+                    after: last,
+                    protects: Some(*into),
+                    before: Some(joins),
+                    shortened_by: wanted.saturating_sub(size),
+                    due,
+                });
+                // The end of the chain moves as late as possible, back to a task with a
+                // successor elsewhere (it would move too) or one that would run into another
+                // task on a shared resource.
+                let Some(until) = due else { continue };
+                let mut tail: HashSet<TaskId> = HashSet::new();
+                for (k, id) in fc.iter().enumerate().rev() {
+                    let next = fc.get(k.saturating_add(1)).copied().unwrap_or(*into);
+                    let Some(row) = g.index.get(id).copied() else { break };
+                    if g.has_successor_besides(row, &[next, *into]) || g.would_meet(row, until, &tail) {
+                        break;
+                    }
+                    tail.insert(*id);
                 }
-                late.push(*id);
-            }
-            for id in &late {
-                if let Some(t) = self.task_mut(*id)
-                    && t.constraint.kind == ConstraintKind::Asap
-                    && t.mode == ScheduleMode::Auto
-                    && t.actual_start.is_none()
-                {
-                    // As late as possible already puts it past where leveling moved it; a delay on
-                    // top would push the critical chain.
-                    t.constraint = Constraint { kind: ConstraintKind::Alap, date: None };
-                    t.leveling_delay = 0;
-                }
+                late.extend(tail);
             }
         }
+        self.add_buffers(planned, settings.method)?;
+        for t in self.tasks.iter_mut().filter(|t| late.contains(&t.id)) {
+            if t.constraint.kind == ConstraintKind::Asap && t.mode == ScheduleMode::Auto && t.actual_start.is_none() {
+                // As late as possible already puts it past where leveling moved it; a delay on
+                // top would push the critical chain.
+                t.constraint = Constraint { kind: ConstraintKind::Alap, date: None };
+                t.leveling_delay = 0;
+            }
+        }
+
+        // A feeding buffer that still runs past its due date (it cannot start before the plan
+        // does, say) gives up what it overruns, or goes.
+        for _ in 0..3 {
+            recalculate(self);
+            let overruns: Vec<(usize, Minutes)> = {
+                let cal = project_calendar(self);
+                self.tasks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| t.buffer.as_ref().is_some_and(|b| b.kind == BufferKind::Feeding))
+                    .filter_map(|(i, t)| match (t.deadline, t.sched.finish) {
+                        (Some(due), Some(finish)) if finish > due => Some((i, cal.between(due, finish).max(1))),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let changed = !overruns.is_empty();
+            let mut gone: HashSet<TaskId> = HashSet::new();
+            for (i, over) in overruns {
+                let Some(t) = self.tasks.get_mut(i) else { continue };
+                if over >= t.duration {
+                    gone.insert(t.id);
+                } else {
+                    t.duration = t.duration.saturating_sub(over);
+                    if let Some(b) = t.buffer.as_mut() {
+                        b.shortened_by = b.shortened_by.saturating_add(over);
+                    }
+                }
+            }
+            if !gone.is_empty() {
+                self.tasks.retain(|t| !gone.contains(&t.id));
+                for t in &mut self.tasks {
+                    t.predecessors.retain(|d| d.predecessor.local().is_none_or(|id| !gone.contains(&id)));
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // 6. What turning it off puts back, and where the plan stands.
+        let mut saved = saved;
+        index = self.tasks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
         for s in &mut saved {
-            if let Some(t) = self.task(s.task) {
+            if let Some(t) = index.get(&s.task).and_then(|i| self.tasks.get(*i)) {
                 s.set_constraint = t.constraint;
             }
         }
-        recalculate(self);
         let dangling = Graph::new(self).dangling(end);
+        self.ccpm = Some(Ccpm { settings, saved, added_links, critical_chain: chain.clone(), dangling, pushed: Vec::new() });
+        recalculate(self);
         let pushed: Vec<TaskId> = chain
             .iter()
             .zip(&settled)
-            .filter(|(id, before)| matches!((self.task(**id).and_then(|t| t.sched.start), before), (Some(now), Some(b)) if now > *b))
+            .filter(|(id, before)| {
+                let now = index.get(*id).and_then(|i| self.tasks.get(*i)).and_then(|t| t.sched.start);
+                matches!((now, before), (Some(now), Some(b)) if now > *b)
+            })
             .map(|(id, _)| *id)
             .collect();
-        self.ccpm = Some(Ccpm { settings, saved, added_links, critical_chain: chain, dangling, pushed });
-        recalculate(self);
+        if let Some(c) = self.ccpm.as_mut() {
+            c.pushed = pushed;
+        }
         report(self).ok_or_else(|| PlanError::Internal("Critical Chain mode did not turn on".into()))
     }
 
-    /// Adds a buffer row of `kind` and `size` after `after` (the last task of `chain`), linked
-    /// in front of `protects`. Its row is just before the milestone it protects on the critical
-    /// chain, else just after `after`.
-    fn insert_buffer(
-        &mut self,
-        kind: BufferKind,
-        method: BufferMethod,
-        size: Minutes,
-        chain: Vec<TaskId>,
-        after: TaskId,
-        protects: Option<TaskId>,
-    ) -> PlanResult<TaskId> {
-        let mpd = self.settings.time.minutes_per_day;
-        let name = match protects.and_then(|p| self.task(p)) {
-            Some(p) if kind != BufferKind::Project => format!("{} ({})", kind.label(), p.name),
-            _ => kind.label().to_string(),
-        };
-        let mut t = Task::new(self.ids.next_task(), name, mpd);
-        t.duration = size;
-        t.estimated = false;
-        t.mode = ScheduleMode::Auto;
-        t.buffer = Some(Buffer { kind, method, chain, protects, shortened_by: 0 });
-        let before_protected = kind != BufferKind::Feeding && protects.is_some();
-        let anchor = if before_protected { protects } else { Some(after) };
-        let (row, level) = match anchor.and_then(|a| self.task_index(a)) {
-            Some(i) if before_protected => (i, self.tasks.get(i).map_or(1, |x| x.outline_level)),
-            Some(i) => (i.saturating_add(1), self.tasks.get(i).map_or(1, |x| x.outline_level)),
-            None => (self.tasks.len(), 1),
-        };
-        t.outline_level = level;
-        let id = self.insert_task(row, t);
-        if let Some(t) = self.task_mut(id) {
-            t.mode = ScheduleMode::Auto;
+    /// Puts each task that takes it on its focused estimate, its work assignments following as
+    /// when a duration is typed; returns what every task had.
+    fn focus(&mut self) -> Vec<Saved> {
+        let work: HashSet<ResourceId> = self.resources.iter().filter(|r| r.kind == ResourceType::Work).map(|r| r.id).collect();
+        let mut by_task: HashMap<TaskId, Vec<usize>> = HashMap::new();
+        for (k, a) in self.assignments.iter().enumerate().filter(|(_, a)| work.contains(&a.resource)) {
+            by_task.entry(a.task).or_default().push(k);
         }
-        self.link(TaskRef::Local(after), id, LinkType::FS, Lag::None)?;
-        if let Some(p) = protects {
-            self.link(TaskRef::Local(id), p, LinkType::FS, Lag::None)?;
+        let mut saved = Vec::with_capacity(self.tasks.len());
+        for i in 0..self.tasks.len() {
+            let Some(t) = self.tasks.get(i).filter(|t| t.buffer.is_none()) else { continue };
+            let mut s = Saved {
+                task: t.id,
+                duration: t.duration,
+                set_duration: t.duration,
+                constraint: t.constraint,
+                set_constraint: t.constraint,
+                leveling_delay: t.leveling_delay,
+                assignments: Vec::new(),
+            };
+            let rows = by_task.get(&t.id).map(Vec::as_slice).unwrap_or_default();
+            let focused = t.focused_duration.filter(|f| takes_focus(t) && *f > 0 && *f != t.duration);
+            // Fixed work spreads over the shorter time with more units, within bounds.
+            let fits = |f: Minutes| {
+                t.task_type != TaskType::FixedWork
+                    || rows.iter().filter_map(|k| self.assignments.get(*k)).all(|a| a.work as f64 / f as f64 <= crate::limits::MAX_UNITS)
+            };
+            if let Some(f) = focused.filter(|f| fits(*f)) {
+                let task_type = t.task_type;
+                s.assignments = rows
+                    .iter()
+                    .filter_map(|k| self.assignments.get(*k))
+                    .map(|a| SavedAssignment { id: a.id, work: a.work, units: a.units })
+                    .collect();
+                s.set_duration = f;
+                if let Some(t) = self.tasks.get_mut(i) {
+                    t.duration = f;
+                }
+                for k in rows {
+                    if let Some(a) = self.assignments.get_mut(*k) {
+                        match task_type {
+                            TaskType::FixedUnits | TaskType::FixedDuration => {
+                                a.work = crate::limits::clamp_minutes((f as f64 * a.units).round() as Minutes)
+                            }
+                            TaskType::FixedWork => a.units = a.work as f64 / f as f64,
+                        }
+                    }
+                }
+            }
+            saved.push(s);
         }
-        Ok(id)
+        saved
     }
 
-    /// Turns Critical Chain mode off: the buffers and the links it added go, and each task gets
-    /// back the duration, constraint and leveling delay it had (a duration or constraint
-    /// changed since is kept).
+    /// Links `a` in front of `b`, Finish-to-Start (rows from `index`; the caller has checked it
+    /// closes no loop). Returns whether a link was added (none when one exists or `b` has as many
+    /// predecessors as it may).
+    fn push_link(&mut self, index: &HashMap<TaskId, usize>, a: TaskId, b: TaskId) -> bool {
+        let Some(t) = index.get(&b).and_then(|i| self.tasks.get_mut(*i)) else { return false };
+        let from = TaskRef::Local(a);
+        if a == b || t.predecessors.iter().any(|d| d.predecessor == from) || t.predecessors.len() >= crate::limits::MAX_LINKS_PER_TASK {
+            return false;
+        }
+        t.predecessors.push(Dependency { predecessor: from, kind: LinkType::FS, lag: Lag::None });
+        true
+    }
+
+    /// Adds the buffer rows and their links, and returns, per task a buffer protects, that
+    /// buffer. A buffer whose links cannot be made (its successor has as many predecessors as it
+    /// may) is left out.
+    fn add_buffers(&mut self, planned: Vec<Planned>, method: BufferMethod) -> PlanResult<HashMap<TaskId, TaskId>> {
+        let mpd = self.settings.time.minutes_per_day;
+        let g = Graph::new(self);
+        let linked: HashSet<usize> = (0..self.tasks.len())
+            .filter(|i| {
+                self.tasks.get(*i).is_some_and(|t| !t.predecessors.is_empty() || !t.members.is_empty())
+                    || g.successors.get(*i).is_some_and(|s| !s.is_empty())
+            })
+            .collect();
+        // Rows go next to their anchor when no summary above it has links (it would inherit
+        // them), else after the top-level block holding it.
+        let mut rows: Vec<(usize, usize, Task, Option<TaskId>)> = Vec::new();
+        let mut room: HashMap<TaskId, usize> =
+            self.tasks.iter().map(|t| (t.id, crate::limits::MAX_LINKS_PER_TASK.saturating_sub(t.predecessors.len()))).collect();
+        for (seq, b) in planned.into_iter().enumerate() {
+            if let Some(x) = b.before {
+                match room.get_mut(&x) {
+                    Some(r) if *r > 0 => *r = r.saturating_sub(1),
+                    _ => continue,
+                }
+            }
+            let name = match b.protects.and_then(|p| g.task(p)) {
+                Some(p) if b.kind != BufferKind::Project => format!("{} ({})", b.kind.label(), p.name),
+                _ => b.kind.label().to_string(),
+            };
+            let before_protected = b.kind != BufferKind::Feeding && b.protects.is_some();
+            let anchor = if before_protected { b.protects } else { Some(b.after) };
+            let (row, level) = match anchor.and_then(|a| g.index.get(&a).copied()) {
+                Some(i) => {
+                    let level = self.tasks.get(i).map_or(1, |t| t.outline_level);
+                    match g.ancestors(i).last() {
+                        Some(top) if g.ancestors(i).any(|a| linked.contains(&a)) => (self.descendants_range(top).end, 1),
+                        _ if before_protected => (i, level),
+                        _ => (i.saturating_add(1), level),
+                    }
+                }
+                None => (self.tasks.len(), 1),
+            };
+            let mut t = Task::new(TaskId(0), name, mpd);
+            t.duration = b.size;
+            t.estimated = false;
+            t.outline_level = level;
+            t.predecessors.push(Dependency { predecessor: TaskRef::Local(b.after), kind: LinkType::FS, lag: Lag::None });
+            if b.kind == BufferKind::Feeding {
+                // As late as possible, but due where the task it joins starts (a deadline
+                // bounds the late dates without moving anything).
+                t.constraint = Constraint { kind: ConstraintKind::Alap, date: None };
+                t.deadline = b.due;
+            }
+            t.buffer = Some(Buffer { kind: b.kind, method, chain: b.chain, protects: b.protects, shortened_by: b.shortened_by });
+            rows.push((row, seq, t, b.before));
+        }
+        drop(g);
+        for (_, _, t, _) in &mut rows {
+            t.id = self.ids.next_task();
+        }
+        // From the bottom up, so the rows still to place keep their positions.
+        rows.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        let mut links: Vec<(TaskId, TaskId)> = Vec::new();
+        let mut protecting: HashMap<TaskId, TaskId> = HashMap::new();
+        for (row, _, t, before) in rows {
+            let id = t.id;
+            if let Some(b) = t.buffer.as_ref().filter(|b| b.kind != BufferKind::Feeding)
+                && let Some(p) = b.protects
+            {
+                protecting.insert(p, id);
+            }
+            if let Some(x) = before {
+                links.push((id, x));
+            }
+            self.insert_task(row, t);
+        }
+        let index: HashMap<TaskId, usize> = self.tasks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+        for t in self.tasks.iter_mut().filter(|t| t.buffer.is_some()) {
+            t.mode = ScheduleMode::Auto;
+        }
+        // Each buffer in front of the task it is due before (for a feeding buffer joining a
+        // buffered milestone, that milestone's buffer).
+        for (id, before) in links {
+            self.push_link(&index, id, before);
+        }
+        Ok(protecting)
+    }
+
+    /// Turns Critical Chain mode off: the buffers (rows indented under one are kept) and the
+    /// links it added go, each task gets back its leveling delay, and its duration (with its
+    /// work) and constraint unless they were changed since.
     pub fn disable_critical_chain(&mut self) -> PlanResult<()> {
         let Some(c) = self.ccpm.take() else { return Ok(()) };
-        let buffers: Vec<TaskId> = self.tasks.iter().filter(|t| t.buffer.is_some()).map(|t| t.id).collect();
-        if !buffers.is_empty() {
-            self.delete_tasks(&buffers)?;
-        }
-        for (a, b) in &c.added_links {
-            let plain = self.task(*b).is_some_and(|t| {
-                t.predecessors.iter().any(|d| d.predecessor == TaskRef::Local(*a) && d.kind == LinkType::FS && d.lag.is_zero())
-            });
-            if plain {
-                self.unlink(TaskRef::Local(*a), *b)?;
+        // Rows someone indented under a buffer move up a level first, so they stay.
+        for i in (0..self.tasks.len()).rev() {
+            if self.tasks.get(i).is_some_and(|t| t.buffer.is_some()) {
+                for k in self.descendants_range(i) {
+                    if let Some(t) = self.tasks.get_mut(k) {
+                        t.outline_level = t.outline_level.saturating_sub(1).max(1);
+                    }
+                }
             }
         }
+        let before = self.tasks.len();
+        self.tasks.retain(|t| t.buffer.is_none());
+        if self.tasks.len() != before {
+            let left: HashSet<TaskId> = self.tasks.iter().map(|t| t.id).collect();
+            for t in &mut self.tasks {
+                t.predecessors.retain(|d| d.predecessor.local().is_none_or(|id| left.contains(&id)));
+                t.members.retain(|m| m.local().is_none_or(|id| left.contains(&id)));
+            }
+            self.assignments.retain(|a| left.contains(&a.task));
+            self.time_entries.retain(|e| left.contains(&e.task));
+        }
+        let index: HashMap<TaskId, usize> = self.tasks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+        for (a, b) in &c.added_links {
+            if let Some(t) = index.get(b).and_then(|i| self.tasks.get_mut(*i)) {
+                t.predecessors.retain(|d| !(d.predecessor == TaskRef::Local(*a) && d.kind == LinkType::FS && d.lag.is_zero()));
+            }
+        }
+        let mut assignment_rows: HashMap<AssignmentId, usize> = HashMap::new();
+        for (k, a) in self.assignments.iter().enumerate() {
+            assignment_rows.insert(a.id, k);
+        }
         for s in &c.saved {
-            let Some(t) = self.task_mut(s.task) else { continue };
+            let Some(t) = index.get(&s.task).and_then(|i| self.tasks.get_mut(*i)) else { continue };
             if t.constraint == s.set_constraint {
                 t.constraint = s.constraint;
             }
@@ -795,7 +1218,7 @@ impl Project {
             if t.duration == s.set_duration && s.duration != s.set_duration {
                 t.duration = s.duration;
                 for a in &s.assignments {
-                    if let Some(x) = self.assignments.iter_mut().find(|x| x.id == a.id && x.task == s.task) {
+                    if let Some(x) = assignment_rows.get(&a.id).and_then(|k| self.assignments.get_mut(*k)).filter(|x| x.task == s.task) {
                         (x.work, x.units) = (a.work, a.units);
                     }
                 }
@@ -809,6 +1232,7 @@ impl Project {
 /// Where a plan in Critical Chain mode stands (`None` when the mode is off).
 pub fn report(p: &Project) -> Option<CcpmReport> {
     let c = p.ccpm.as_ref()?;
+    let index: HashMap<TaskId, usize> = p.tasks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
     let buffers: Vec<BufferInfo> = p
         .tasks
         .iter()
@@ -826,7 +1250,8 @@ pub fn report(p: &Project) -> Option<CcpmReport> {
         })
         .collect();
     let project = p.tasks.iter().find(|t| t.buffer.as_ref().is_some_and(|b| b.kind == BufferKind::Project));
-    let chain_end = |ids: &[TaskId]| ids.iter().filter_map(|id| p.task(*id)).filter_map(|t| t.sched.finish).max();
+    let chain_end =
+        |ids: &[TaskId]| ids.iter().filter_map(|id| index.get(id).and_then(|i| p.tasks.get(*i))).filter_map(|t| t.sched.finish).max();
     let (focused_finish, committed_finish) = match project {
         Some(b) => {
             let chain = b.buffer.as_ref().map(|x| x.chain.clone()).unwrap_or_default();

@@ -193,6 +193,40 @@ fn critical_chain_on_1000_tasks_is_fast() {
     assert!(on + off < limit, "Critical Chain on 1,000 tasks took {on:?} + {off:?}; the limit is {limit:?}");
 }
 
+/// Regression: turning Critical Chain on checked every step of a long chain for loops by walking
+/// the whole plan (5.7 s for 10,000 linked tasks).
+#[test]
+#[cfg_attr(debug_assertions, ignore = "a timing test: `cargo xtask ci` runs it in release")]
+fn critical_chain_on_10000_linked_tasks_is_fast() {
+    let _serial = timed();
+    let mut p = Project::new("Chain", plancraft_core::dates::ymd(2026, 10, 19).unwrap());
+    let ids = flat_tasks(&mut p, 10_000);
+    let people: Vec<ResourceId> = (0..3).map(|i| p.add_resource(format!("Person {i}"))).collect();
+    // One long chain, and every tenth task also waiting for one seven back.
+    for (k, w) in ids.windows(2).enumerate() {
+        p.link(w[0].into(), w[1], LinkType::FS, Lag::None).unwrap();
+        if k >= 7 && k % 10 == 0 {
+            p.link(ids[k - 7].into(), w[1], LinkType::FS, Lag::None).unwrap();
+        }
+    }
+    for (i, id) in ids.iter().enumerate() {
+        let d = p.task(*id).unwrap().duration;
+        p.set_chain_estimates(*id, Some(d / 2), Some(d)).unwrap();
+        if i % 4 == 0 {
+            p.assign(*id, people[i % people.len()], None, None).unwrap();
+        }
+    }
+    recalculate(&mut p);
+    let t = Instant::now();
+    let r = p.enable_critical_chain(plancraft_core::ccpm::CcpmSettings { level: false, ..Default::default() }).unwrap();
+    p.disable_critical_chain().unwrap();
+    let took = t.elapsed();
+    let limit = if cfg!(debug_assertions) { Duration::from_secs(60) } else { Duration::from_secs(2) };
+    eprintln!("Critical Chain on and off, 10,000 linked tasks: {took:?}, chain of {} (limit {limit:?})", r.critical_chain.len());
+    assert!(r.critical_chain.len() > 9_000);
+    assert!(took < limit, "Critical Chain on 10,000 linked tasks took {took:?}; the limit is {limit:?}");
+}
+
 /// Regression: printing looked tasks up by scanning the plan, and every page walked every link,
 /// so a 10,000-task plan took tens of seconds to lay out (and froze the Print preview).
 #[test]

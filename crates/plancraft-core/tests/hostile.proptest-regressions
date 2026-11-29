@@ -11,3 +11,4 @@ cc 65ef03b1229e4a22677eb9dd5d40385eb36d3565b53477bfb2315e4a2b30428d # shrinks to
 cc ffd0da870fe9fc42fac00959660ac225b3dc50258d36a120af78396986bbd0ff # shrinks to ops = [DeleteField(0)]
 cc 74c1695c8ff82f2d93c47c5f3d13af2ec23f6afad68b5a5a7efe06caaeaa7fee # shrinks to ops = [Move(1, 11), Level, Indent(9)], method = 0, milestone_buffers = false, level = true, whole_days = false
 cc ca6b901f7f4c6472053f5bf1e5002ed848189d739128626f334da929e3278564 # shrinks to ops = [MoveBefore([15, 2, 23], None), Duration(15, -9223372036854775808), Outdent(28), Level], method = 0, milestone_buffers = true, level = false, whole_days = false
+cc 00edcf16abf6a53c00f5c05de06489520250df7bfce5a749c12e33ade2020e63 # shrinks to ops = [ChainOn(29, 1, 0, false, false, true), Log(5, 0, 1, -12), RemainingDuration(26, 2635200)], method = 2, milestone_buffers = false, level = false, whole_days = false

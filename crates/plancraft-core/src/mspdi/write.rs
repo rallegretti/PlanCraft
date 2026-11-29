@@ -320,6 +320,12 @@ pub fn export_with(p: &Project, numbering: &Numbering) -> (String, Vec<String>) 
     if p.tasks.iter().any(|t| t.recurrence.is_some()) {
         note("recurring tasks were written as summary tasks with their occurrences; the repeat pattern was left out");
     }
+    if p.tasks.iter().any(|t| t.focused_duration.is_some() || t.safe_duration.is_some()) {
+        note("Critical Chain estimates (focused and safe) were left out; durations are kept");
+    }
+    if p.ccpm.is_some() || p.tasks.iter().any(|t| t.buffer.is_some()) {
+        note("Critical Chain mode was left out: buffers were written as ordinary tasks, and tasks with the durations it gave them");
+    }
     if p.tasks.iter().any(|t| t.board_status.is_some() || !t.show_on_board) {
         note("Task Board columns were left out");
     }
