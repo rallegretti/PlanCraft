@@ -1331,6 +1331,10 @@ fn mspdi_sample() -> String {
     recalculate(&mut p);
     p.save_plan(PlanSlot::Scheduled, PlanSlot::Baseline(0), &Scope::default()).unwrap();
     p.save_plan(PlanSlot::Scheduled, PlanSlot::Interim(1), &Scope::default()).unwrap();
+    // Critical Chain data too: estimates, buffers of every kind, where they were planned.
+    p.fill_chain_estimates(50);
+    p.enable_critical_chain(plancraft_core::ccpm::CcpmSettings { milestone_buffers: true, ..Default::default() }).unwrap();
+    p.track_buffers(plancraft_core::dates::add_days(start(), 10).unwrap()).unwrap();
     plancraft_core::mspdi::to_xml(&p).0
 }
 
@@ -1411,6 +1415,9 @@ proptest! {
         Just("PT".to_string()),
         Just("25:61:61".to_string()),
         Just(String::new()),
+        Just("Feeding buffer".to_string()),
+        Just("{\"percent\": 65535, \"min_buffer\": -9223372036854775808}".to_string()),
+        Just("{\"method\": \"bogus\"}".to_string()),
         "\\PC{0,12}",
     ]) {
         let xml = mspdi_sample();

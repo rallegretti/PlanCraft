@@ -559,6 +559,29 @@ pub(super) fn remap(p: &mut Project, m: &Maps) {
         }
         t.calendar = t.calendar.map(cal);
         t.custom = std::mem::take(&mut t.custom).into_iter().map(|(k, v)| (field(k), v)).collect();
+        if let Some(b) = t.buffer.as_mut() {
+            for id in &mut b.chain {
+                *id = task(*id);
+            }
+            b.protects = b.protects.map(task);
+        }
+    }
+    if let Some(c) = p.ccpm.as_mut() {
+        for id in c.critical_chain.iter_mut().chain(c.dangling.iter_mut()).chain(c.pushed.iter_mut()) {
+            *id = task(*id);
+        }
+        for s in &mut c.saved {
+            s.task = task(s.task);
+            for a in &mut s.assignments {
+                a.id = AssignmentId(m.get(Kind::Assignment, a.id.0));
+            }
+        }
+        for (a, b) in &mut c.added_links {
+            (*a, *b) = (task(*a), task(*b));
+        }
+        for h in &mut c.history {
+            h.buffer = task(h.buffer);
+        }
     }
     for a in &mut p.assignments {
         a.id = AssignmentId(m.get(Kind::Assignment, a.id.0));
@@ -878,8 +901,10 @@ fn match_items(here: &Project, file: &Project, base: Option<&Base>, pairs: &[(u3
 /// Lists split into one value per entry (a custom field's value, one baseline).
 const SPLIT: [&str; 3] = ["custom", "baselines", "interim"];
 /// Top-level values of a plan an update never compares: fixed for its lifetime, worked out,
-/// lists compared item by item, or what Project XML does not carry.
-const PLAN_SKIP: [&str; 16] = [
+/// lists compared item by item, or what Project XML does not carry (of Critical Chain mode, the
+/// file has only what reading it rebuilds: the plan keeps its own records).
+const PLAN_SKIP: [&str; 17] = [
+    "ccpm",
     "format",
     "version",
     "id",
@@ -918,7 +943,8 @@ fn item_fields(kind: Kind, item: &Map<String, Value>) -> BTreeMap<String, Value>
     let mut out = BTreeMap::new();
     for (k, v) in item {
         match (kind, k.as_str()) {
-            (_, "id" | "sched") | (Kind::Task, "outline_level") | (Kind::Assignment, "task" | "resource") => {}
+            // A buffer's details are rebuilt from the file's links when it is read: the plan's own stay.
+            (_, "id" | "sched") | (Kind::Task, "outline_level" | "buffer") | (Kind::Assignment, "task" | "resource") => {}
             (Kind::Task, "baseline") => {
                 out.insert(k.clone(), without_saved(v));
             }
@@ -1285,6 +1311,18 @@ pub(super) fn prepare_in(
             (theirs, ours)
         })
         .collect();
+    // Critical Chain records are the plan's (not compared above): say when the file's differ.
+    let mut notes = notes;
+    let common: HashSet<u32> = proj.tasks.iter().map(|t| t.id.0).filter(|id| st.tasks.iter().any(|t| t.id.0 == *id)).collect();
+    let chain_of = |p: &Project| {
+        let chain: Vec<u32> = p.ccpm.iter().flat_map(|c| c.critical_chain.iter().map(|t| t.0)).filter(|id| common.contains(id)).collect();
+        let buffers: Vec<(u32, crate::ccpm::BufferKind)> =
+            p.tasks.iter().filter(|t| common.contains(&t.id.0)).filter_map(|t| t.buffer.as_ref().map(|b| (t.id.0, b.kind))).collect();
+        (p.ccpm.is_some(), chain, buffers)
+    };
+    if chain_of(proj) != chain_of(&st) {
+        notes.push("the file's Critical Chain data (buffers, the critical chain) differs from the plan's: an update keeps the plan's, and Save Back writes it into the file".into());
+    }
     Ok(Update {
         file: path.to_string(),
         linked: base.is_some(),
@@ -1397,6 +1435,16 @@ pub(super) fn verify_saved(here: &Project, proj: &Project, file: &Project, uids:
     };
     if seq(proj, &plan_tasks) != seq(&st, &plan_tasks) {
         out.push("the task order or outline".into());
+    }
+    // Critical Chain records are not compared as values above (an update keeps the plan's own):
+    // the mode, the critical chain and the buffers' kinds must read back as written.
+    let chain_of = |p: &Project| {
+        let buffers: Vec<(u32, crate::ccpm::BufferKind)> =
+            p.tasks.iter().filter(|t| plan_tasks.contains(&t.id.0)).filter_map(|t| t.buffer.as_ref().map(|b| (t.id.0, b.kind))).collect();
+        (p.ccpm.as_ref().map(|c| c.critical_chain.clone()), buffers)
+    };
+    if chain_of(proj) != chain_of(&st) {
+        out.push("the Critical Chain data".into());
     }
     Ok(out)
 }

@@ -9,9 +9,11 @@
 //! recurring ones expanded into dates), the task outline, durations, task types, constraints,
 //! deadlines, progress, manual scheduling, inactive tasks, notes, links with lag, baselines 0–10
 //! and interim plans, task custom fields (Text, Number, Cost, Date, Duration, Flag), resources
-//! (work, material, cost; rates, availability, personal calendars) and assignments.
+//! (work, material, cost; rates, availability, personal calendars) and assignments, and Critical
+//! Chain mode in custom fields of its own ([`chain`]).
 //! What does not is listed in the notes each direction returns.
 
+pub mod chain;
 pub mod codes;
 mod read;
 pub mod save_back;

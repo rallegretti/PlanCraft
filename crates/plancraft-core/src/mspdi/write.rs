@@ -1,10 +1,11 @@
 //! PlanCraft → MSPDI. Elements are written in the schema's order. What MSPDI cannot carry is
 //! described in the returned notes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::dates::prelude::*;
 
+use super::chain::{self, ChainField};
 use super::codes::{self, Slot};
 use super::xml::Writer;
 use crate::calendar::{CalendarException, TimeRange, WorkWeek};
@@ -30,6 +31,33 @@ pub struct Numbering {
     pub fields_used: std::collections::HashSet<u32>,
     /// The largest calendar unique id the file uses.
     pub calendar_floor: i64,
+    /// The custom field id (slot) each Critical Chain field keeps.
+    pub chain: HashMap<ChainField, u32>,
+}
+
+/// What a task row writes of Critical Chain data: each field's slot, the critical chain, and
+/// the row holding the settings.
+struct ChainOut {
+    slots: HashMap<ChainField, u32>,
+    on_chain: HashSet<TaskId>,
+    settings: Option<(TaskId, String)>,
+}
+
+/// The first slot of `kind` not taken, counting on from `used`.
+fn free_slot(kind: CustomFieldKind, used: &mut HashMap<CustomFieldKind, usize>, taken: &mut HashSet<u32>) -> Option<(u32, Slot)> {
+    loop {
+        let n = used.entry(kind).or_insert(0);
+        *n += 1;
+        let slot = Slot { kind, number: *n };
+        match codes::field_id(slot) {
+            Some(fid) if taken.contains(&fid) => continue,
+            Some(fid) => {
+                taken.insert(fid);
+                break Some((fid, slot));
+            }
+            None => break None,
+        }
+    }
 }
 
 /// Writes a plan as an MSPDI document. Returns the XML and notes on what it leaves out.
@@ -111,47 +139,40 @@ pub fn export_with(p: &Project, numbering: &Numbering) -> (String, Vec<String>) 
     // Custom fields: the first fields of each kind take Text1, Text2, … (and Number1, …).
     let mut slots: HashMap<CustomFieldId, (u32, CustomFieldKind)> = HashMap::new();
     let mut used: HashMap<CustomFieldKind, usize> = HashMap::new();
-    let mut taken: std::collections::HashSet<u32> = numbering.fields_used.iter().chain(numbering.fields.values()).copied().collect();
-    let mut defs = Vec::new();
+    let mut taken: HashSet<u32> =
+        numbering.fields_used.iter().chain(numbering.fields.values()).chain(numbering.chain.values()).copied().collect();
+    let mut defs: Vec<(u32, Slot, String, &[String])> = Vec::new();
     for f in &p.custom_fields {
         let kept = numbering.fields.get(&f.id).and_then(|fid| codes::slot_of(*fid).filter(|s| s.kind == f.kind).map(|s| (*fid, s)));
-        let slot = kept.or_else(|| {
-            loop {
-                let n = used.entry(f.kind).or_insert(0);
-                *n += 1;
-                let slot = Slot { kind: f.kind, number: *n };
-                match codes::field_id(slot) {
-                    Some(fid) if taken.contains(&fid) => continue,
-                    Some(fid) => {
-                        taken.insert(fid);
-                        break Some((fid, slot));
-                    }
-                    None => break None,
-                }
-            }
-        });
-        match slot {
+        match kept.or_else(|| free_slot(f.kind, &mut used, &mut taken)) {
             Some((fid, slot)) => {
                 slots.insert(f.id, (fid, f.kind));
-                defs.push((fid, slot, f));
+                let alias = chain::alias_of_plan_field(&f.name, f.kind);
+                if alias != f.name {
+                    note(
+                        "custom fields named like Critical Chain fields were written with \"(field)\" after their names (PlanCraft reads them back as they were)",
+                    );
+                }
+                defs.push((fid, slot, alias, &f.choices));
             }
             None => note("custom fields beyond the number Microsoft Project has of their kind were left out"),
         }
     }
+    let chain_out = chain_fields(p, numbering, &mut used, &mut taken, &mut defs, &mut note);
     if !defs.is_empty() {
         w.open("ExtendedAttributes");
-        for (fid, slot, f) in &defs {
+        for (fid, slot, name, choices) in &defs {
             w.open("ExtendedAttribute");
             w.leaf("FieldID", fid);
             w.leaf("FieldName", slot.field_name());
-            w.leaf("CFType", codes::cf_type_code(f.kind));
+            w.leaf("CFType", codes::cf_type_code(slot.kind));
             w.leaf("ElemType", 20);
             w.leaf("UserDef", 1);
-            w.leaf("Alias", &f.name);
-            if !f.choices.is_empty() {
+            w.leaf("Alias", name);
+            if !choices.is_empty() {
                 w.leaf("RestrictValues", 1);
                 w.open("ValueList");
-                for (i, c) in f.choices.iter().enumerate() {
+                for (i, c) in choices.iter().enumerate() {
                     w.open("Value");
                     w.leaf("ID", i + 1);
                     w.leaf("Value", c);
@@ -202,7 +223,7 @@ pub fn export_with(p: &Project, numbering: &Numbering) -> (String, Vec<String>) 
     w.leaf("Summary", 1);
     w.close("Task");
     for (i, t) in p.tasks.iter().enumerate() {
-        task(&mut w, p, i, t, &slots, &mut note);
+        task(&mut w, p, i, t, &slots, &chain_out, &mut note);
     }
     w.close("Tasks");
 
@@ -320,11 +341,11 @@ pub fn export_with(p: &Project, numbering: &Numbering) -> (String, Vec<String>) 
     if p.tasks.iter().any(|t| t.recurrence.is_some()) {
         note("recurring tasks were written as summary tasks with their occurrences; the repeat pattern was left out");
     }
-    if p.tasks.iter().any(|t| t.focused_duration.is_some() || t.safe_duration.is_some()) {
-        note("Critical Chain estimates (focused and safe) were left out; durations are kept");
+    if p.ccpm.as_ref().is_some_and(|c| !c.history.is_empty()) {
+        note("the buffer history (the fever chart's trail) was left out");
     }
-    if p.ccpm.is_some() || p.tasks.iter().any(|t| t.buffer.is_some()) {
-        note("Critical Chain mode was left out: buffers were written as ordinary tasks, and tasks with the durations it gave them");
+    if p.ccpm.as_ref().is_some_and(|c| !c.added_links.is_empty()) {
+        note("links Critical Chain mode added where a chain waits for a resource were written as ordinary links");
     }
     if p.tasks.iter().any(|t| t.board_status.is_some() || !t.show_on_board) {
         note("Task Board columns were left out");
@@ -459,6 +480,7 @@ fn task(
     row: usize,
     t: &Task,
     slots: &HashMap<CustomFieldId, (u32, CustomFieldKind)>,
+    chain_out: &ChainOut,
     note: &mut impl FnMut(&'static str),
 ) {
     let s = &p.settings;
@@ -586,6 +608,16 @@ fn task(
         }
         w.close("ExtendedAttribute");
     }
+    for (field, value) in chain_values(p, t, chain_out) {
+        let Some(fid) = chain_out.slots.get(&field) else { continue };
+        w.open("ExtendedAttribute");
+        w.leaf("FieldID", fid);
+        w.leaf("Value", value);
+        if field.kind() == CustomFieldKind::Duration {
+            w.leaf("DurationFormat", codes::format_code(s.duration_unit, false, false));
+        }
+        w.close("ExtendedAttribute");
+    }
     for (n, i) in &t.interim {
         let Some((start_id, finish_id)) = codes::interim_ids(*n) else { continue };
         for (fid, v) in [(start_id, i.start), (finish_id, i.finish)] {
@@ -609,4 +641,80 @@ fn task(
         w.close("Baseline");
     }
     w.close("Task");
+}
+
+/// Which Critical Chain fields the plan needs, each given a slot (the one the file had, when
+/// writing back into it) and a definition in `defs`.
+fn chain_fields<'a>(
+    p: &'a Project,
+    numbering: &Numbering,
+    used: &mut HashMap<CustomFieldKind, usize>,
+    taken: &mut HashSet<u32>,
+    defs: &mut Vec<(u32, Slot, String, &'a [String])>,
+    note: &mut impl FnMut(&'static str),
+) -> ChainOut {
+    let mode = p.ccpm.as_ref();
+    let on_chain: HashSet<TaskId> = mode.map(|c| c.critical_chain.iter().copied().collect()).unwrap_or_default();
+    // The settings go on the first buffer row, or the critical chain's first task in the plan.
+    let settings_task = mode.and_then(|_| {
+        p.tasks.iter().find(|t| t.buffer.is_some()).or_else(|| p.tasks.iter().find(|t| on_chain.contains(&t.id))).map(|t| t.id)
+    });
+    let settings = mode.zip(settings_task).map(|(c, id)| (id, chain::settings_text(&c.settings)));
+    let needed = |f: ChainField| match f {
+        ChainField::Focused => p.tasks.iter().any(|t| t.buffer.is_none() && t.focused_duration.is_some()),
+        ChainField::Safe => p.tasks.iter().any(|t| t.buffer.is_none() && t.safe_duration.is_some()),
+        ChainField::Buffer => mode.is_some() && p.tasks.iter().any(|t| t.buffer.is_some()),
+        ChainField::OnChain => !on_chain.is_empty(),
+        ChainField::PlannedStart | ChainField::PlannedSize => {
+            mode.is_some() && p.tasks.iter().any(|t| t.buffer.as_ref().is_some_and(|b| b.planned_start.is_some()))
+        }
+        ChainField::Settings => settings.is_some(),
+        ChainField::Before => mode.is_some_and(|c| c.saved.iter().any(|s| s.duration != s.set_duration)),
+    };
+    let mut slots = HashMap::new();
+    for f in ChainField::ALL.into_iter().filter(|f| needed(*f)) {
+        let kept = numbering.chain.get(&f).and_then(|fid| codes::slot_of(*fid).filter(|s| s.kind == f.kind()).map(|s| (*fid, s)));
+        match kept.or_else(|| free_slot(f.kind(), used, taken)) {
+            Some((fid, slot)) => {
+                slots.insert(f, fid);
+                defs.push((fid, slot, f.name().to_string(), &[]));
+            }
+            None => note("a Critical Chain field was left out: Microsoft Project has no more custom fields of its kind"),
+        }
+    }
+    ChainOut { slots, on_chain, settings }
+}
+
+/// A task's Critical Chain values, as the file holds them.
+fn chain_values(p: &Project, t: &Task, out: &ChainOut) -> Vec<(ChainField, String)> {
+    let mut v = Vec::new();
+    if t.buffer.is_none() {
+        if let Some(m) = t.focused_duration {
+            v.push((ChainField::Focused, codes::duration_text(m)));
+        }
+        if let Some(m) = t.safe_duration {
+            v.push((ChainField::Safe, codes::duration_text(m)));
+        }
+    }
+    if let Some(b) = t.buffer.as_ref().filter(|_| p.ccpm.is_some()) {
+        v.push((ChainField::Buffer, b.kind.label().to_string()));
+        if let Some(start) = b.planned_start {
+            v.push((ChainField::PlannedStart, codes::datetime_text(start)));
+            v.push((ChainField::PlannedSize, codes::duration_text(b.planned_size)));
+        }
+    }
+    if out.on_chain.contains(&t.id) {
+        v.push((ChainField::OnChain, "1".to_string()));
+    }
+    if let Some((_, text)) = out.settings.as_ref().filter(|(id, _)| *id == t.id) {
+        v.push((ChainField::Settings, text.clone()));
+    }
+    // What turning the mode off would put back (a duration changed since stays).
+    if let Some(s) = p.ccpm.as_ref().and_then(|c| c.saved.iter().find(|s| s.task == t.id))
+        && s.duration != s.set_duration
+        && t.duration == s.set_duration
+    {
+        v.push((ChainField::Before, codes::duration_text(s.duration)));
+    }
+    v
 }

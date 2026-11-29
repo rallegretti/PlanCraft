@@ -657,14 +657,328 @@ fn a_task_under_an_unlinked_summary_can_dangle() {
     assert_eq!(r.dangling, vec![z]);
 }
 
+/// A plan as Microsoft Project would hand it back: written as Project XML and read again.
+fn through_xml(p: &Project) -> (Project, Vec<String>) {
+    let (xml, _) = plancraft_core::mspdi::to_xml(p);
+    let (mut back, notes) = plancraft_core::mspdi::from_xml(&xml, "Chain").unwrap();
+    recalculate(&mut back);
+    (back, notes)
+}
+
+/// Each task's name, dates, duration and Critical Chain data.
+fn chain_shape(p: &Project) -> Vec<String> {
+    p.tasks
+        .iter()
+        .map(|t| {
+            let b = t.buffer.as_ref().map(|b| (b.kind, b.method, b.chain.clone(), b.protects, b.planned_start, b.planned_size));
+            format!(
+                "{} {:?}-{:?} {} {:?}/{:?} {:?} {:?}",
+                t.name, t.sched.start, t.sched.finish, t.duration, t.focused_duration, t.safe_duration, t.constraint.kind, b
+            )
+        })
+        .collect()
+}
+
 #[test]
-fn project_xml_says_what_it_leaves_out() {
-    let Worked { mut p, .. } = worked();
-    let (_, notes) = plancraft_core::mspdi::to_xml(&p);
-    assert!(notes.iter().any(|n| n.contains("Critical Chain estimates")), "{notes:?}");
+fn project_xml_carries_estimates_and_buffers_back() {
+    let Worked { mut p, a, b, c, dd, m } = worked();
+    let (back, notes) = through_xml(&p);
+    assert!(back.ccpm.is_none(), "estimates alone leave the mode off");
+    assert_eq!(chain_shape(&back), chain_shape(&p));
+    assert!(back.custom_fields.is_empty(), "the estimates are no custom fields of the plan");
+    assert!(!notes.iter().any(|n| n.contains("Critical Chain")), "{notes:?}");
+
+    let settings = CcpmSettings { min_buffer: 2 * DAY, ..CcpmSettings::default() };
+    p.enable_critical_chain(settings.clone()).unwrap();
+    let (xml, notes) = plancraft_core::mspdi::to_xml(&p);
+    assert!(!notes.iter().any(|n| n.contains("Critical Chain")), "{notes:?}");
+    for alias in ["Focused Duration", "Safe Duration", "Buffer Type", "Critical Chain", "Critical Chain Settings"] {
+        assert!(xml.contains(&format!("<Alias>{alias}</Alias>")), "{alias}");
+    }
+    assert!(xml.contains("<Value>Project buffer</Value>") && xml.contains("<Value>Feeding buffer</Value>"));
+    let (back, notes) = through_xml(&p);
+    assert!(!notes.iter().any(|n| n.contains("at other times")), "it schedules as it did: {notes:?}");
+    let mode = back.ccpm.as_ref().expect("the mode is back on");
+    assert_eq!(mode.settings, settings);
+    assert_eq!(mode.critical_chain, vec![a, b, dd, m]);
+    assert!(mode.dangling.is_empty());
+    assert_eq!(chain_shape(&back), chain_shape(&p));
+    assert_eq!(ccpm::report(&back), ccpm::report(&p));
+    assert_eq!(ccpm::buffer_status(&back), ccpm::buffer_status(&p));
+    let feeding = back.tasks.iter().find_map(|t| t.buffer.as_ref().filter(|x| x.kind == BufferKind::Feeding)).unwrap();
+    assert_eq!((feeding.chain.clone(), feeding.protects), (vec![c], Some(dd)));
+
+    // Turning it off puts each task back on its safe estimate, the durations it had.
+    let mut back = back;
+    back.disable_critical_chain().unwrap();
+    let Worked { p: before, .. } = worked();
+    assert_eq!(chain_shape(&back), chain_shape(&before));
+}
+
+#[test]
+fn project_xml_keeps_what_tracking_measures_from() {
+    let Worked { mut p, a, .. } = worked();
     p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    p.set_actual_duration(a, 6 * DAY).unwrap();
+    p.track_buffers(d(2026, 10, 27)).unwrap();
+    p.set_actual_duration(a, 7 * DAY).unwrap();
+    recalculate(&mut p);
     let (_, notes) = plancraft_core::mspdi::to_xml(&p);
-    assert!(notes.iter().any(|n| n.contains("Critical Chain mode")), "{notes:?}");
+    assert!(notes.iter().any(|n| n.contains("buffer history")), "{notes:?}");
+    let (mut back, _) = through_xml(&p);
+    assert_eq!(chain_shape(&back), chain_shape(&p));
+    assert_eq!(ccpm::buffer_status(&back), ccpm::buffer_status(&p), "use is measured from where the buffers were planned");
+    assert!(back.ccpm.as_ref().unwrap().history.is_empty());
+    let day = d(2026, 10, 28);
+    assert_eq!(back.track_buffers(day).unwrap(), p.track_buffers(day).unwrap());
+    assert_eq!(chain_shape(&back), chain_shape(&p));
+}
+
+#[test]
+fn project_xml_carries_milestone_buffers_and_their_chains() {
+    let mut p = project();
+    let a = task(&mut p, "A", 2, 4);
+    let gate = milestone(&mut p, "Gate");
+    let b = task(&mut p, "B", 2, 6);
+    let c = task(&mut p, "C", 1, 3);
+    fs(&mut p, a, gate);
+    fs(&mut p, gate, b);
+    fs(&mut p, c, gate);
+    recalculate(&mut p);
+    let settings = CcpmSettings { milestone_buffers: true, method: BufferMethod::RootSquareError, ..CcpmSettings::default() };
+    p.enable_critical_chain(settings).unwrap();
+    assert_eq!(p.tasks.iter().filter(|t| t.buffer.is_some()).count(), 3, "milestone, project and feeding buffers");
+    let (back, _) = through_xml(&p);
+    assert_eq!(chain_shape(&back), chain_shape(&p));
+    assert_eq!(ccpm::report(&back), ccpm::report(&p));
+    let _ = (b, c);
+}
+
+#[test]
+fn project_xml_from_project_with_its_own_numbering_turns_the_mode_on() {
+    let Worked { mut p, .. } = worked();
+    p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    // As Project could write it: other slots, no settings, the kinds in other words, the
+    // critical chain not marked (worked out again).
+    let (xml, _) = plancraft_core::mspdi::to_xml(&p);
+    let at = xml.find("<Value>{").unwrap();
+    let end = at + xml[at..].find("</Value>").unwrap();
+    let xml = format!("{}<Value>{}", &xml[..at], &xml[end..]).replace("<Value>Feeding buffer</Value>", "<Value> FEEDING </Value>");
+    assert!(!xml.contains("cut_and_paste"));
+    let flag =
+        |n| plancraft_core::mspdi::codes::field_id(plancraft_core::mspdi::codes::Slot { kind: CustomFieldKind::Flag, number: n }).unwrap();
+    let xml = xml.replace(&format!("<FieldID>{}</FieldID><Value>1</Value>", flag(1)), "");
+    let (mut back, notes) = plancraft_core::mspdi::from_xml(&xml, "Chain").unwrap();
+    assert!(notes.is_empty(), "{notes:?}");
+    recalculate(&mut back);
+    assert_eq!(chain_shape(&back), chain_shape(&p));
+    assert_eq!(ccpm::report(&back), ccpm::report(&p));
+}
+
+#[test]
+fn project_xml_rows_that_cannot_be_buffers_stay_tasks() {
+    let Worked { mut p, a, c, .. } = worked();
+    let r = p.add_resource("Ana");
+    p.assign(c, r, Some(1.0), None).unwrap();
+    p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    // Marked as buffers in the file: a task with work, and a summary; the settings garbled.
+    let (xml, _) = plancraft_core::mspdi::to_xml(&p);
+    let text =
+        |n| plancraft_core::mspdi::codes::field_id(plancraft_core::mspdi::codes::Slot { kind: CustomFieldKind::Text, number: n }).unwrap();
+    let mark = format!("<ExtendedAttribute><FieldID>{}</FieldID><Value>Feeding buffer</Value></ExtendedAttribute>", text(1));
+    let mut xml = xml;
+    for name in ["C", "A"] {
+        let at = xml.find(&format!("<Name>{name}</Name>")).unwrap();
+        let end = at + xml[at..].find("</Task>").unwrap();
+        xml.insert_str(end, &mark);
+    }
+    assert_eq!(xml.matches("<Value>{").count(), 1, "the settings");
+    let xml = xml.replace("<Value>{", "<Value>oops{");
+    let (back, notes) = plancraft_core::mspdi::from_xml(&xml, "Chain").unwrap();
+    assert!(notes.iter().any(|n| n.contains("kept as ordinary tasks")), "{notes:?}");
+    assert!(notes.iter().any(|n| n.contains("could not be read")), "{notes:?}");
+    assert!(back.task(c).unwrap().buffer.is_none());
+    assert!(back.task(a).unwrap().buffer.is_some(), "a task with no work can be marked a buffer");
+    assert_eq!(back.ccpm.as_ref().unwrap().settings, CcpmSettings::default());
+}
+
+#[test]
+fn project_xml_keeps_a_plan_field_named_like_a_chain_field_apart() {
+    let Worked { mut p, a, b, .. } = worked();
+    let f = p.add_custom_field("safe duration", CustomFieldKind::Duration, &[]).unwrap();
+    p.set_custom_value(a, f, Some(CustomValue::Duration(DAY))).unwrap();
+    let kind = p.add_custom_field("Buffer Type", CustomFieldKind::Text, &[]).unwrap();
+    p.set_custom_value(b, kind, Some(CustomValue::Text("Project".into()))).unwrap();
+    let on = p.add_custom_field("Critical Chain", CustomFieldKind::Flag, &[]).unwrap();
+    p.set_custom_value(b, on, Some(CustomValue::Flag(true))).unwrap();
+    let (_, notes) = plancraft_core::mspdi::to_xml(&p);
+    assert!(notes.iter().any(|n| n.contains("(field)")), "{notes:?}");
+    // Read back: the plan's fields as they were, the estimates as they were, the mode off.
+    let (back, _) = through_xml(&p);
+    let names: Vec<&str> = back.custom_fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["safe duration", "Buffer Type", "Critical Chain"]);
+    assert_eq!(back.task(a).unwrap().safe_duration, Some(8 * DAY));
+    assert_eq!(back.task(a).unwrap().custom.values().next(), Some(&CustomValue::Duration(DAY)));
+    assert!(back.ccpm.is_none() && back.tasks.iter().all(|t| t.buffer.is_none()));
+    // With the mode on, both kinds of field travel side by side.
+    p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    let (back, _) = through_xml(&p);
+    assert_eq!(back.custom_fields.len(), 3);
+    assert_eq!(chain_shape(&back), chain_shape(&p));
+}
+
+#[test]
+fn project_xml_rows_marked_as_buffers_alone_do_not_turn_the_mode_on() {
+    let Worked { p, b, .. } = worked();
+    // Another program's "Buffer Type" field on a row that has subtasks: not PlanCraft's mode.
+    let (xml, _) = plancraft_core::mspdi::to_xml(&p);
+    let text1 =
+        plancraft_core::mspdi::codes::field_id(plancraft_core::mspdi::codes::Slot { kind: CustomFieldKind::Text, number: 1 }).unwrap();
+    let def = format!(
+        "<ExtendedAttributes><ExtendedAttribute><FieldID>{text1}</FieldID><FieldName>Text1</FieldName><CFType>0</CFType><Alias>Buffer Type</Alias></ExtendedAttribute></ExtendedAttributes><Calendars>"
+    );
+    let mut xml = xml.replacen("<Calendars>", &def, 1);
+    let at = xml.find("<Name>B</Name>").unwrap();
+    let end = at + xml[at..].find("</Task>").unwrap();
+    xml.insert_str(end, &format!("<ExtendedAttribute><FieldID>{text1}</FieldID><Value>Feeding</Value></ExtendedAttribute>"));
+    let mut q = p.clone();
+    let res = q.add_resource("Ana");
+    q.assign(b, res, Some(1.0), None).unwrap();
+    let (back, _) = plancraft_core::mspdi::from_xml(&xml, "Chain").unwrap();
+    assert!(back.ccpm.is_some(), "a row that can be a buffer turns it on");
+    let (xml_q, _) = plancraft_core::mspdi::to_xml(&q);
+    let mut xml_q = xml_q.replacen("<Calendars>", &def, 1);
+    let at = xml_q.find("<Name>B</Name>").unwrap();
+    let end = at + xml_q[at..].find("</Task>").unwrap();
+    xml_q.insert_str(end, &format!("<ExtendedAttribute><FieldID>{text1}</FieldID><Value>Feeding</Value></ExtendedAttribute>"));
+    let (back, notes) = plancraft_core::mspdi::from_xml(&xml_q, "Chain").unwrap();
+    assert!(back.ccpm.is_none(), "B has work: no buffer, no settings, no mode");
+    assert!(notes.iter().any(|n| n.contains("kept as ordinary tasks")), "{notes:?}");
+}
+
+#[test]
+fn project_xml_carries_a_buffer_that_is_used_up() {
+    let mut p = project();
+    let a = task(&mut p, "A", 2, 4);
+    let b = task(&mut p, "B", 2, 4);
+    let m = milestone(&mut p, "Finish");
+    fs(&mut p, a, b);
+    fs(&mut p, b, m);
+    recalculate(&mut p);
+    p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    p.set_actual_duration(a, 30 * DAY).unwrap();
+    p.track_buffers(d(2026, 12, 1)).unwrap();
+    let pb = p.tasks.iter().find(|t| t.buffer.is_some()).unwrap();
+    assert_eq!(pb.duration, 0, "the buffer is used up");
+    let (mut back, notes) = through_xml(&p);
+    assert!(!notes.iter().any(|n| n.contains("ordinary tasks")), "{notes:?}");
+    assert_eq!(chain_shape(&back), chain_shape(&p));
+    assert_eq!(ccpm::buffer_status(&back), ccpm::buffer_status(&p));
+    back.disable_critical_chain().unwrap();
+    assert!(back.tasks.iter().all(|t| t.name != "Project buffer"), "turning it off takes the used-up buffer away");
+}
+
+#[test]
+fn project_xml_feeding_chains_come_back_whole_through_late_tasks() {
+    // A → B → Finish on the critical chain; C0 → C1 → B and C0 → X → Finish feed it. Turning
+    // the mode on moves only the end of each feeding chain late, leaving a gap behind it.
+    let mut p = project();
+    let a = task(&mut p, "A", 6, 10);
+    let b = task(&mut p, "B", 4, 8);
+    let c0 = task(&mut p, "C0", 1, 2);
+    let c1 = task(&mut p, "C1", 1, 2);
+    let x = task(&mut p, "X", 1, 2);
+    let m = milestone(&mut p, "Finish");
+    fs(&mut p, a, b);
+    fs(&mut p, b, m);
+    fs(&mut p, c0, c1);
+    fs(&mut p, c1, b);
+    fs(&mut p, c0, x);
+    fs(&mut p, x, m);
+    recalculate(&mut p);
+    let r = p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    let chains: Vec<Vec<TaskId>> = r.buffers.iter().filter(|b| b.kind == BufferKind::Feeding).map(|b| b.chain.clone()).collect();
+    assert!(chains.contains(&vec![c0, c1]) && chains.contains(&vec![c0, x]), "{chains:?}");
+    let (back, _) = through_xml(&p);
+    assert_eq!(chain_shape(&back), chain_shape(&p));
+    assert_eq!(ccpm::report(&back), ccpm::report(&p));
+}
+
+#[test]
+fn project_xml_stretches_start_after_every_milestone_with_milestone_buffers() {
+    // A milestone with nothing to protect in front of it gets no buffer, but the project
+    // buffer's chain still starts after it.
+    let mut p = project();
+    let a = p.add_task("A", None);
+    p.set_duration(a, 2 * DAY, false).unwrap();
+    let gate = milestone(&mut p, "Gate");
+    let b = task(&mut p, "B", 2, 6);
+    let end = milestone(&mut p, "End");
+    fs(&mut p, a, gate);
+    fs(&mut p, gate, b);
+    fs(&mut p, b, end);
+    recalculate(&mut p);
+    let r = p.enable_critical_chain(CcpmSettings { milestone_buffers: true, ..CcpmSettings::default() }).unwrap();
+    assert_eq!(r.buffers.len(), 1, "{r:?}");
+    assert_eq!(r.buffers[0].chain, vec![b]);
+    let (back, _) = through_xml(&p);
+    assert_eq!(ccpm::report(&back), ccpm::report(&p));
+}
+
+#[test]
+fn project_xml_puts_back_the_durations_tasks_had() {
+    let mut p = project();
+    // On its focused estimate already (the mode leaves it), and planned longer than its safe one.
+    let a = p.add_task("A", None);
+    p.set_duration(a, 4 * DAY, false).unwrap();
+    p.set_chain_estimates(a, Some(4 * DAY), Some(8 * DAY)).unwrap();
+    let b = p.add_task("B", None);
+    p.set_duration(b, 10 * DAY, false).unwrap();
+    p.set_chain_estimates(b, Some(6 * DAY), Some(8 * DAY)).unwrap();
+    fs(&mut p, a, b);
+    recalculate(&mut p);
+    let mut off = p.clone();
+    p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    let (mut back, _) = through_xml(&p);
+    back.disable_critical_chain().unwrap();
+    off.enable_critical_chain(CcpmSettings::default()).unwrap();
+    off.disable_critical_chain().unwrap();
+    assert_eq!(back.task(a).unwrap().duration, 4 * DAY);
+    assert_eq!(back.task(b).unwrap().duration, 10 * DAY);
+    assert_eq!(chain_shape(&back), chain_shape(&off));
+}
+
+#[test]
+fn project_xml_with_thousands_of_buffers_behind_one_chain_stays_bounded() {
+    // A hostile file: a long chain, and as many rows marked as feeding buffers, all behind its
+    // last task. The chains rebuilt are bounded in all.
+    let mut p = project();
+    let n = 1_500;
+    let mut prev: Option<TaskId> = None;
+    for k in 0..n {
+        let t = p.add_task(format!("T{k}"), None);
+        p.set_duration(t, 60, false).unwrap();
+        if let Some(x) = prev {
+            fs(&mut p, x, t);
+        }
+        prev = Some(t);
+    }
+    let last = prev.unwrap();
+    let lone = p.add_task("Lone", None);
+    let mut found = Vec::new();
+    for k in 0..n {
+        let t = p.add_task(format!("Buffer {k}"), None);
+        p.set_duration(t, 60, false).unwrap();
+        fs(&mut p, last, t);
+        found.push(ccpm::FoundBuffer { task: t, kind: BufferKind::Feeding, planned_start: None, planned_size: None });
+    }
+    recalculate(&mut p);
+    let started = std::time::Instant::now();
+    p.adopt_critical_chain(CcpmSettings::default(), &found, &[lone], None).unwrap();
+    let ids: usize = p.tasks.iter().filter_map(|t| t.buffer.as_ref()).map(|b| b.chain.len()).sum();
+    assert!(ids <= plancraft_core::limits::MAX_TASKS * 4 + n, "{ids}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+    assert!(plancraft_core::limits::check_edit(&mut p).is_ok());
 }
 
 #[test]
