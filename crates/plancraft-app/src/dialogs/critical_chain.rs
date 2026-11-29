@@ -3,6 +3,7 @@
 
 use egui::{Context, RichText};
 use plancraft_core::ccpm::{self, BufferKind, BufferMethod, BufferPoint, BufferStatus, CcpmReport, CcpmSettings, Zone};
+use plancraft_core::montecarlo::{self, SimSettings, Simulation, Spread};
 use plancraft_core::prelude::*;
 use plancraft_core::workspace::Document;
 
@@ -20,6 +21,10 @@ pub struct CriticalChain {
     synced: CcpmSettings,
     /// Fill in estimates: the focused share of a task's duration, in percent.
     fill_percent: String,
+    /// Finish date odds: the last simulation, and the plan's revision it was run on.
+    odds: Option<(u64, Simulation)>,
+    /// Just simulated: bring the results into view.
+    show_odds: bool,
     error: Option<String>,
 }
 
@@ -37,6 +42,8 @@ impl CriticalChain {
             synced: settings.clone(),
             settings,
             fill_percent: "50".into(),
+            odds: None,
+            show_odds: false,
             error: None,
         };
         w.load(p);
@@ -149,6 +156,99 @@ impl CriticalChain {
         Ok(())
     }
 
+    /// Runs the plan's finish date simulation.
+    pub(crate) fn simulate(&mut self, doc: &Document) -> Result<(), String> {
+        let sim = montecarlo::simulate(&doc.project, &SimSettings::default()).map_err(|e| e.to_string())?;
+        self.odds = Some((doc.revision, sim));
+        self.show_odds = true;
+        Ok(())
+    }
+
+    /// Finish date odds: when the plan is likely to finish, from its tasks' ranges.
+    fn odds_section(&mut self, ui: &mut egui::Ui, doc: &Document) {
+        let weak = theme::pal().TEXT_WEAK;
+        ui.label(RichText::new("Finish date odds").strong());
+        let Some((revision, sim)) = &self.odds else {
+            ui.label(
+                RichText::new(format!(
+                    "Runs the plan {} times, each task taking a duration drawn from its range: between its focused and safe \
+                     estimates (even odds and nine in ten), or its three-point estimate.",
+                    montecarlo::DEFAULT_RUNS
+                ))
+                .small()
+                .color(weak),
+            );
+            if ui.button("Simulate").clicked() {
+                self.error = self.simulate(doc).err();
+            }
+            return;
+        };
+        let p = &doc.project;
+        let report = ccpm::report(p);
+        // The dates to give odds for: the committed and focused finish in Critical Chain mode,
+        // else the planned finish.
+        let mut marks: Vec<(&str, Date)> = Vec::new();
+        match &report {
+            Some(r) => {
+                if let Some(c) = r.committed_finish {
+                    marks.push(("Committed finish", c.date()));
+                }
+                if let Some(f) = r.focused_finish {
+                    marks.push(("Focused finish", f.date()));
+                }
+            }
+            None => {
+                if let Some(f) = sim.planned_finish {
+                    marks.push(("Planned finish", f.date()));
+                }
+            }
+        }
+        egui::Grid::new("ccpm_odds").num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
+            for (label, day) in &marks {
+                ui.label(format!("{label} {}:", format::day(*day)));
+                ui.label(RichText::new(format!("{:.0}% likely", sim.chance_by(*day) * 100.0)).strong());
+                ui.end_row();
+            }
+            let at = |pc: f64| sim.percentile(pc).map_or_else(|| "?".to_string(), format::day);
+            ui.label("Finishes by, in half the runs:");
+            ui.label(at(50.0));
+            ui.end_row();
+            ui.label("in 8 runs of 10, and 9 of 10:");
+            ui.label(format!("{}, {}", at(80.0), at(90.0)));
+            ui.end_row();
+        });
+        odds_chart(ui, sim, &marks);
+        // Tasks with a range on the path that sets the finish: where a shorter task helps most.
+        let top: Vec<String> = sim
+            .critical
+            .iter()
+            .filter_map(|(id, share)| p.task(*id).filter(|t| montecarlo::spread(t) != Spread::Fixed).map(|t| (t, share)))
+            .take(3)
+            .map(|(t, share)| format!("{} ({:.0}%)", short_name(&t.name), share * 100.0))
+            .collect();
+        if !top.is_empty() {
+            ui.label(RichText::new(format!("Most often setting the finish: {}", top.join(", "))).small().color(weak));
+        }
+        let stale = *revision != doc.revision;
+        let again = ui
+            .horizontal(|ui| {
+                let clicked = ui.button("Simulate Again").clicked();
+                let note = if stale {
+                    "The plan has changed since: simulate again for its odds now.".to_string()
+                } else {
+                    let tasks = if sim.uncertain == 1 { "1 task".to_string() } else { format!("{} tasks", sim.uncertain) };
+                    format!("{} runs, {tasks} with a range", sim.runs)
+                };
+                let color = if stale { theme::pal().WARN } else { weak };
+                ui.label(RichText::new(note).small().color(color));
+                clicked
+            })
+            .inner;
+        if again {
+            self.error = self.simulate(doc).err();
+        }
+    }
+
     fn fill(&mut self, doc: &mut Document, st: &mut UiState) -> Result<(), String> {
         let share = self.fill_share()?;
         let n = doc.edit_msg("Fill In Estimates", |p| Ok(p.fill_chain_estimates(share)))?;
@@ -214,6 +314,14 @@ impl CriticalChain {
                             }
                             ui.label(RichText::new(format!("as of {date}")).small().color(weak));
                         });
+                        ui.add_space(4.0);
+                        ui.separator();
+                    }
+                    if has_ranges(&doc.project) {
+                        let shown = ui.scope(|ui| self.odds_section(ui, doc)).response.rect;
+                        if std::mem::take(&mut self.show_odds) {
+                            ui.scroll_to_rect(shown, Some(egui::Align::Max));
+                        }
                         ui.add_space(4.0);
                         ui.separator();
                     }
@@ -380,6 +488,77 @@ fn has_progress(p: &Project) -> bool {
 }
 
 /// A short name for a buffer: its kind, and what it protects.
+/// Whether some task has a range for the finish date simulation.
+fn has_ranges(p: &Project) -> bool {
+    p.tasks.iter().any(|t| montecarlo::spread(t) != Spread::Fixed)
+}
+
+fn short_name(n: &str) -> String {
+    if n.chars().count() > 24 { format!("{}…", n.chars().take(23).collect::<String>()) } else { n.to_string() }
+}
+
+/// The finish days of the runs (bars), the share finished by each day (a line), and the dates
+/// given odds for.
+fn odds_chart(ui: &mut egui::Ui, sim: &Simulation, marks: &[(&str, Date)]) {
+    use egui::{Align2, FontId, Shape, Stroke, pos2, vec2};
+    let pal = theme::pal();
+    let (Some(first), Some(last)) = (sim.days.first().map(|(d, _)| *d), sim.days.last().map(|(d, _)| *d)) else { return };
+    // From the earliest finish (or date marked) to the latest, a day or more either side.
+    let from = marks.iter().map(|(_, d)| *d).fold(first, Date::min);
+    let to = marks.iter().map(|(_, d)| *d).fold(last, Date::max);
+    let from = plancraft_core::dates::prev_day(from).unwrap_or(from);
+    let to = plancraft_core::dates::next_day(to).unwrap_or(to);
+    let span = plancraft_core::dates::days_between(from, to).max(1) as f32;
+    let width = ui.available_width().clamp(240.0, 460.0);
+    let (resp, painter) = ui.allocate_painter(vec2(width, 130.0), egui::Sense::hover());
+    let frame = resp.rect;
+    let plot = egui::Rect::from_min_max(frame.min + vec2(36.0, 6.0), frame.max - vec2(18.0, 20.0));
+    let x_of = |d: Date| plot.left() + plot.width() * (plancraft_core::dates::days_between(from, d) as f32 / span);
+    let most = sim.days.iter().map(|(_, n)| *n).max().unwrap_or(1).max(1) as f32;
+    let bar = (plot.width() / span * 0.8).clamp(1.0, 14.0);
+    painter.rect_stroke(plot, 0.0, Stroke::new(1.0, pal.GRID_LINE_STRONG), egui::StrokeKind::Inside);
+    for (d, n) in &sim.days {
+        let x = x_of(*d);
+        let h = plot.height() * 0.9 * (*n as f32 / most);
+        let r = egui::Rect::from_min_max(pos2(x - bar / 2.0, plot.bottom() - h), pos2(x + bar / 2.0, plot.bottom()));
+        painter.rect_filled(r, 0.0, pal.ACCENT_MID.gamma_multiply(0.7));
+    }
+    // The share finished by each day, 0 to 100% up the plot.
+    let mut done = 0u64;
+    let mut line = vec![pos2(plot.left(), plot.bottom())];
+    for (d, n) in &sim.days {
+        done = done.saturating_add(u64::from(*n));
+        let y = plot.bottom() - plot.height() * (done as f32 / sim.runs.max(1) as f32);
+        line.push(pos2(x_of(*d), y));
+    }
+    line.push(pos2(plot.right(), plot.top()));
+    painter.add(Shape::line(line, Stroke::new(1.5, pal.TEXT)));
+    let small = FontId::proportional(10.0);
+    for (v, label) in [(0.0, "0%"), (0.5, "50%"), (1.0, "100%")] {
+        painter.text(pos2(plot.left() - 4.0, plot.bottom() - plot.height() * v), Align2::RIGHT_CENTER, label, small.clone(), pal.TEXT_WEAK);
+    }
+    for (i, (label, d)) in marks.iter().enumerate() {
+        let x = x_of(*d);
+        let color = if i == 0 { pal.OK } else { pal.WARN };
+        painter.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], Stroke::new(1.5, color));
+        let short = label.split(' ').next().unwrap_or(label);
+        painter.text(pos2(x + 3.0, plot.top() + 2.0 + 12.0 * i as f32), Align2::LEFT_TOP, short, small.clone(), color);
+    }
+    painter.text(pos2(plot.left(), plot.bottom() + 3.0), Align2::LEFT_TOP, format::day(from), small.clone(), pal.TEXT_WEAK);
+    painter.text(pos2(plot.right(), plot.bottom() + 3.0), Align2::RIGHT_TOP, format::day(to), small.clone(), pal.TEXT_WEAK);
+    if let Some(pos) = resp.hover_pos() {
+        let days = ((pos.x - plot.left()) / plot.width() * span).round() as i64;
+        if let Some(day) = plancraft_core::dates::add_days(from, days) {
+            let on = sim.days.iter().find(|(d, _)| *d == day).map_or(0, |(_, n)| *n);
+            resp.on_hover_text(format!(
+                "{}: {:.0}% finished by then ({on} runs finish that day)",
+                format::day(day),
+                sim.chance_by(day) * 100.0
+            ));
+        }
+    }
+}
+
 /// The day buffer status is updated as of: the status date, or today when none is set.
 pub(crate) fn as_of(p: &Project) -> Date {
     p.status_date.unwrap_or_else(plancraft_core::dates::today)
@@ -619,6 +798,29 @@ mod tests {
         let last = st.toasts.last().unwrap();
         assert!(last.text.contains(&format::day(day)), "{}", last.text);
         assert_eq!(last.kind == ToastKind::Warning, project.zone != Zone::Green, "{}", last.text);
+    }
+
+    #[test]
+    fn finish_odds_are_offered_with_ranges_and_go_stale_when_the_plan_changes() {
+        let mut empty = Document::new(1, Project::new("Empty", plancraft_core::dates::ymd(2026, 10, 19).unwrap()), None);
+        empty.edit("Task", |p| p.add_task("A", None)).unwrap();
+        assert!(!has_ranges(&empty.project), "no estimates: nothing to simulate, the section stays hidden");
+        let (mut doc, mut st) = (demo(), UiState::default());
+        assert!(has_ranges(&doc.project), "the demo has a three-point estimate");
+        let mut w = CriticalChain::new(&doc.project);
+        w.simulate(&doc).unwrap();
+        let (revision, sim) = w.odds.clone().unwrap();
+        assert_eq!(revision, doc.revision);
+        assert_eq!(sim.runs, montecarlo::DEFAULT_RUNS);
+        assert!(w.show_odds, "the results scroll into view");
+        // Simulating changes nothing in the plan.
+        assert!(!doc.can_undo());
+        w.turn_on(&mut doc, &mut st, true).unwrap();
+        assert_ne!(w.odds.as_ref().unwrap().0, doc.revision, "the plan changed since");
+        w.simulate(&doc).unwrap();
+        let r = ccpm::report(&doc.project).unwrap();
+        let sim = &w.odds.as_ref().unwrap().1;
+        assert!(sim.chance_by(r.committed_finish.unwrap().date()) > sim.chance_by(r.focused_finish.unwrap().date()));
     }
 
     #[test]

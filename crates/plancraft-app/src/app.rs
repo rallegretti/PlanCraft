@@ -2308,6 +2308,15 @@ impl PlanCraftApp {
                     "Print" => Command::Print,
                     "UpdateProject" => Command::UpdateProject,
                     "CriticalChain" => Command::CriticalChain,
+                    // Finish date odds in the Critical Chain window (after CriticalChain opens it).
+                    "ChainOdds" => {
+                        if let (Some(w), Some(doc)) = (self.dialogs.critical_chain.as_mut(), lock(&self.ws).active_doc())
+                            && let Err(e) = w.dialog.simulate(doc)
+                        {
+                            eprintln!("ChainOdds: {e}");
+                        }
+                        continue;
+                    }
                     // Buffer status as of the status date (after ChainOn and Track: a fever chart).
                     "ChainStatus" => {
                         if let Some(doc) = lock(&self.ws).active_doc_mut() {
