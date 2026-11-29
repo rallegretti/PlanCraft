@@ -438,6 +438,15 @@ pub struct Task {
     /// Values of the project's custom fields (see [`crate::custom`]).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub custom: std::collections::BTreeMap<CustomFieldId, crate::custom::CustomValue>,
+    /// Critical Chain: the focused estimate (aggressive, about even odds), in working minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_duration: Option<Minutes>,
+    /// Critical Chain: the safe estimate (with the usual safety, about 90% odds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safe_duration: Option<Minutes>,
+    /// Critical Chain: a buffer row PlanCraft placed (see [`crate::ccpm`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer: Option<crate::ccpm::Buffer>,
     #[serde(default)]
     pub sched: TaskSchedule,
 }
@@ -498,6 +507,9 @@ impl Task {
             show_on_timeline: false,
             bar_color: None,
             custom: std::collections::BTreeMap::new(),
+            focused_duration: None,
+            safe_duration: None,
+            buffer: None,
             sched: TaskSchedule::default(),
         }
     }
@@ -932,6 +944,10 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Shared, not copied, between undo steps (it can be large).
     pub project_xml: Option<std::sync::Arc<crate::mspdi::XmlLink>>,
+    /// Critical Chain mode, when it is on (see [`crate::ccpm`]): its settings and what turning it
+    /// off puts back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ccpm: Option<crate::ccpm::Ccpm>,
     #[serde(default)]
     pub sched: ProjectSchedule,
 }
@@ -971,6 +987,7 @@ impl Project {
             page_setup: crate::print::PageSetup::default(),
             ids,
             project_xml: None,
+            ccpm: None,
             sched: ProjectSchedule::default(),
         }
     }

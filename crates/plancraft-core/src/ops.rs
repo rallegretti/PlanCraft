@@ -505,7 +505,7 @@ impl Project {
     ///
     /// The successor lists and the outline (parents, subtree ends) are built once per call, so the
     /// search is linear in tasks plus links.
-    fn reaches(&self, from: TaskId, to: TaskId) -> bool {
+    pub(crate) fn reaches(&self, from: TaskId, to: TaskId) -> bool {
         let n = self.tasks.len();
         let index: HashMap<TaskId, usize> = self.tasks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
         let (Some(&from_i), Some(&to_i)) = (index.get(&from), index.get(&to)) else {

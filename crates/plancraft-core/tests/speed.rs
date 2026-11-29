@@ -163,6 +163,36 @@ fn leveling_1000_tasks_is_fast() {
     assert!(took < limit, "leveling 1,000 tasks took {took:?}; the limit is {limit:?}");
 }
 
+#[test]
+#[cfg_attr(debug_assertions, ignore = "a timing test: `cargo xtask ci` runs it in release")]
+fn critical_chain_on_1000_tasks_is_fast() {
+    let _serial = timed();
+    let mut p = project(1000);
+    let ids: Vec<TaskId> = p.tasks.iter().filter(|t| t.outline_level == 2).map(|t| t.id).collect();
+    for id in &ids {
+        let d = p.task(*id).unwrap().duration;
+        p.set_chain_estimates(*id, Some(d / 2), Some(d)).unwrap();
+    }
+    recalculate(&mut p);
+    let t = Instant::now();
+    let r = p.enable_critical_chain(plancraft_core::ccpm::CcpmSettings::default()).unwrap();
+    let on = t.elapsed();
+    let t = Instant::now();
+    p.disable_critical_chain().unwrap();
+    let off = t.elapsed();
+    assert!(r.pushed.is_empty(), "buffers pushed the critical chain: {:?}", r.pushed);
+    assert!(
+        r.critical_chain.len() > 10 && !r.buffers.is_empty(),
+        "chain {} buffers {} dangling {}",
+        r.critical_chain.len(),
+        r.buffers.len(),
+        r.dangling.len()
+    );
+    let limit = if cfg!(debug_assertions) { Duration::from_secs(60) } else { Duration::from_secs(3) };
+    eprintln!("Critical Chain on 1,000 tasks: {on:?}, off {off:?}, {} buffers (limit {limit:?})", r.buffers.len());
+    assert!(on + off < limit, "Critical Chain on 1,000 tasks took {on:?} + {off:?}; the limit is {limit:?}");
+}
+
 /// Regression: printing looked tasks up by scanning the plan, and every page walked every link,
 /// so a 10,000-task plan took tens of seconds to lay out (and froze the Print preview).
 #[test]

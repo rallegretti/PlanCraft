@@ -357,6 +357,61 @@ proptest! {
         prop_assert!(left.is_empty(), "listed again: {left:?}");
     }
 
+    /// Critical Chain mode, turned on and off again over any plan, puts it back as it was, and
+    /// what it leaves while on is in range.
+    #[test]
+    fn critical_chain_on_then_off_puts_the_plan_back(
+        ops in prop::collection::vec(edit_op(), 0..30),
+        method in 0u8..3,
+        milestone_buffers in any::<bool>(),
+        level in any::<bool>(),
+        whole_days in any::<bool>(),
+    ) {
+        use plancraft_core::ccpm::{BufferMethod, CcpmSettings};
+        let mut doc = Document::new(1, demo_project(start()), None);
+        for op in ops {
+            let _ = doc.try_edit("junk", ChangeSource::Agent, |p| apply(p, &op));
+        }
+        let off = doc.try_edit("off", ChangeSource::Agent, |p| p.disable_critical_chain());
+        prop_assert!(off.is_ok(), "{off:?}");
+        // Estimates on every task (half its duration focused), so there is safety to pool.
+        let estimated = doc.try_edit("estimates", ChangeSource::Agent, |p| {
+            let leaves: Vec<(TaskId, Minutes)> = p.tasks.iter().filter(|t| !t.sched.is_summary).map(|t| (t.id, t.duration)).collect();
+            for (id, d) in leaves {
+                p.set_chain_estimates(id, Some(d / 2), Some(d))?;
+            }
+            Ok::<(), PlanError>(())
+        });
+        prop_assert!(estimated.is_ok(), "{estimated:?}");
+        let shape = |p: &Project| -> Vec<String> {
+            p.tasks
+                .iter()
+                .map(|t| format!("{:?} {} {} {:?} {:?} {:?} {:?} {:?} {:?}", t.id, t.name, t.duration, t.constraint, t.predecessors, t.leveling_delay, t.sched.start, t.sched.finish, t.buffer))
+                .chain(p.assignments.iter().map(|a| format!("{:?} {} {}", a.id, a.work, a.units)))
+                .collect()
+        };
+        let before = shape(&doc.project);
+        let method = [BufferMethod::CutAndPaste, BufferMethod::RootSquareError, BufferMethod::Percent][usize::from(method)];
+        let settings = CcpmSettings { method, milestone_buffers, level, whole_days, ..CcpmSettings::default() };
+        let on = doc.try_edit("on", ChangeSource::Agent, |p| p.enable_critical_chain(settings));
+        prop_assert!(!matches!(on, Err(PlanError::Internal(_))), "{on:?}");
+        if let Ok(r) = &on {
+            prop_assert!(r.pushed.is_empty(), "buffers pushed the critical chain: {:?}", r.pushed);
+            for b in r.buffers.iter().filter(|b| b.kind == plancraft_core::ccpm::BufferKind::Feeding) {
+                let finish = doc.project.task(b.id).and_then(|t| t.sched.finish);
+                let joins = b.protects.and_then(|id| doc.project.task(id)).and_then(|t| t.sched.start);
+                prop_assert!(finish <= joins, "a feeding buffer runs into the critical chain");
+            }
+            let mut copy = doc.project.clone();
+            prop_assert!(limits::sanitize(&mut copy).is_empty(), "Critical Chain left values out of range");
+            let off = doc.try_edit("off", ChangeSource::Agent, |p| p.disable_critical_chain());
+            prop_assert!(off.is_ok(), "{off:?}");
+            let after = shape(&doc.project);
+            let diff: Vec<(&String, &String)> = before.iter().zip(&after).filter(|(a, b)| a != b).collect();
+            prop_assert!(before.len() == after.len() && diff.is_empty(), "{diff:#?}");
+        }
+    }
+
     /// A plan imported from Project XML, after random edits, matches its own export: nothing is
     /// listed when it is updated from a file holding exactly what it holds (what Project XML
     /// cannot carry aside).
@@ -515,6 +570,10 @@ enum Op {
     Mode(usize, bool),
     ManualDate(usize, i64, bool),
     ElapsedDuration(usize, i64, bool),
+    ChainEstimates(usize, Option<i64>, Option<i64>),
+    /// Critical Chain on: method, percent, minimum buffer, whole days, milestone buffers, level.
+    ChainOn(u8, u16, i64, bool, bool, bool),
+    ChainOff,
 }
 
 fn edit_op() -> impl Strategy<Value = Op> {
@@ -598,6 +657,10 @@ fn edit_op() -> impl Strategy<Value = Op> {
         (i(), any::<bool>()).prop_map(|(a, m)| Op::Mode(a, m)),
         (i(), big(), any::<bool>()).prop_map(|(a, m, f)| Op::ManualDate(a, m, f)),
         (i(), big(), any::<bool>()).prop_map(|(a, m, e)| Op::ElapsedDuration(a, m, e)),
+        (i(), prop::option::of(big()), prop::option::of(big())).prop_map(|(a, f, s)| Op::ChainEstimates(a, f, s)),
+        (any::<u8>(), any::<u16>(), big(), any::<bool>(), any::<bool>(), any::<bool>())
+            .prop_map(|(m, pc, min, w, ms, l)| Op::ChainOn(m, pc, min, w, ms, l)),
+        Just(Op::ChainOff),
     ]
 }
 
@@ -786,6 +849,13 @@ fn apply(p: &mut Project, op: &Op) -> PlanResult<()> {
         Op::ElapsedDuration(i, minutes, elapsed) => {
             p.set_typed_duration(task_at(p, i), TypedDuration { minutes, estimated: false, elapsed })?;
         }
+        Op::ChainEstimates(i, f, s) => p.set_chain_estimates(task_at(p, i), f, s)?,
+        Op::ChainOn(m, percent, min_buffer, whole_days, milestone_buffers, level) => {
+            use plancraft_core::ccpm::{BufferMethod, CcpmSettings};
+            let method = [BufferMethod::CutAndPaste, BufferMethod::RootSquareError, BufferMethod::Percent][usize::from(m % 3)];
+            p.enable_critical_chain(CcpmSettings { method, percent, min_buffer, whole_days, milestone_buffers, level })?;
+        }
+        Op::ChainOff => p.disable_critical_chain()?,
     }
     Ok(())
 }
