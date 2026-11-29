@@ -195,6 +195,7 @@ proptest! {
             let report = recalculate(&mut q);
             prop_assert!(!report.warnings.iter().any(|w| w.contains("internal error")), "{:?}", report.warnings);
             check_csv_tables(&q)?;
+            check_simulation(&q)?;
             // Whatever was opened, buffer status updates, and Critical Chain mode turns off, and
             // on again, as edits.
             let mut doc = Document::new(1, q, None);
@@ -235,6 +236,8 @@ proptest! {
             let mut copy = doc.project.clone();
             prop_assert!(limits::sanitize(&mut copy).is_empty(), "{op:?} left values out of range");
         }
+        // Whatever the edits left simulates.
+        check_simulation(&doc.project)?;
         // Whatever the edits left exports to Microsoft Project XML and imports again.
         let (xml, _) = plancraft_core::mspdi::to_xml(&doc.project);
         check_mspdi(&xml)?;
@@ -1934,6 +1937,62 @@ mod shared_editing {
             // The ids handed out never clashed: every task id is unique.
             let ids: std::collections::HashSet<_> = host.tasks.iter().map(|t| t.id).collect();
             prop_assert_eq!(ids.len(), host.tasks.len());
+        }
+    }
+}
+
+/// Minutes: any at all, or within the limits, or at their edges.
+fn minutes() -> impl Strategy<Value = i64> {
+    prop_oneof![any::<i64>(), 0..=MAX_MINUTES, Just(0), Just(1), Just(-1), Just(MAX_MINUTES), Just(i64::MAX), Just(i64::MIN)]
+}
+
+/// A simulation of whatever plan this is never panics, makes the runs it says, and its odds
+/// are in order.
+fn check_simulation(p: &Project) -> Result<(), TestCaseError> {
+    let settings = plancraft_core::montecarlo::SimSettings { runs: 40, seed: 3 };
+    let r = plancraft_core::guard::catch("simulate", || plancraft_core::montecarlo::simulate(p, &settings));
+    match r {
+        Err(e) => prop_assert!(false, "simulating panicked: {e:?}"),
+        Ok(Err(e)) => prop_assert!(matches!(e, PlanError::Invalid(_)), "{e:?}"),
+        Ok(Ok(s)) => {
+            prop_assert_eq!(s.days.iter().map(|(_, n)| u64::from(*n)).sum::<u64>(), u64::from(s.runs));
+            prop_assert!(s.days.windows(2).all(|w| w[0].0 < w[1].0));
+            prop_assert!(s.percentile(10.0) <= s.percentile(90.0));
+            prop_assert!(s.critical.iter().all(|(_, share)| (0.0..=1.0).contains(share)));
+        }
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: cases(96), ..ProptestConfig::default() })]
+
+    /// Estimates of any size (straight into the plan, past what opening a file allows) never
+    /// make a simulation panic or run away.
+    #[test]
+    fn simulating_hostile_estimates_never_panics(
+        values in prop::collection::vec((minutes(), minutes(), minutes(), minutes(), minutes(), 0u8..=120), 1..12),
+        seed in any::<u64>(),
+        runs in 0u32..200,
+    ) {
+        let mut p = demo_project(start());
+        let leaves: Vec<usize> = (0..p.tasks.len()).filter(|i| !p.tasks[*i].sched.is_summary).collect();
+        for (k, (f, s, o, m, x, done)) in values.into_iter().enumerate() {
+            let t = &mut p.tasks[leaves[k % leaves.len()]];
+            // Started (or not) part of the way, so what is left is what varies.
+            t.percent_complete = done;
+            if done > 0 && t.actual_start.is_none() {
+                t.actual_start = t.sched.start;
+            }
+            t.focused_duration = Some(f);
+            t.safe_duration = Some(s);
+            t.estimate = Some(Estimate::ThreePoint { optimistic: o, most_likely: m, pessimistic: x });
+        }
+        recalculate(&mut p);
+        let s = plancraft_core::guard::catch("simulate", || plancraft_core::montecarlo::simulate(&p, &plancraft_core::montecarlo::SimSettings { runs, seed }));
+        prop_assert!(matches!(s, Ok(Ok(_))), "{s:?}");
+        if let Ok(Ok(s)) = s {
+            prop_assert_eq!(s.days.iter().map(|(_, n)| *n).sum::<u32>(), s.runs);
         }
     }
 }
