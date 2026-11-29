@@ -11,8 +11,11 @@
 //!   chain started as late as possible) still starts no earlier than planned, but a late
 //!   predecessor pushes it; one its links drive starts as soon as they let it (an early finish is
 //!   passed on);
-//! - done tasks keep their dates, started tasks their start and the work done; only what is left
-//!   varies; manually scheduled tasks keep their dates;
+//! - done tasks keep their dates, started tasks their start and the work done; only the working
+//!   part of what is left varies (a pause in a task stays); manually scheduled tasks keep their
+//!   dates, and inactive ones take no part;
+//! - a link from a summary runs from its first task's start or its last task's finish; tasks
+//!   caught in a loop of links (only a damaged file has one) keep their dates;
 //! - Critical Chain buffers take no time: they are the room the runs are measured against.
 //!
 //! The runs are drawn from a seeded generator, so the same plan and settings give the same odds.
@@ -115,7 +118,7 @@ impl Simulation {
     /// The day by which `percent` of the runs finish (the P50, P80, … date).
     pub fn percentile(&self, percent: f64) -> Option<Date> {
         let percent = if percent.is_finite() { percent.clamp(0.0, 100.0) } else { 50.0 };
-        let need = ((percent / 100.0 * f64::from(self.runs)).ceil() as u64).max(1);
+        let need = ((percent * f64::from(self.runs) / 100.0).ceil() as u64).max(1);
         let mut seen = 0u64;
         for (d, n) in &self.days {
             seen = seen.saturating_add(u64::from(*n));
@@ -131,7 +134,7 @@ impl Simulation {
 #[derive(Clone, Copy, Debug)]
 enum Gap {
     Minutes(f64),
-    /// Percent of the predecessor's duration in the run.
+    /// Percent of the predecessor's span in the run.
     Percent(f64),
 }
 
@@ -142,16 +145,16 @@ struct Edge {
     gap: Gap,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Kind {
-    /// Keeps its dates (done, manual, inactive, or not scheduled).
+    /// Keeps its dates (done, manual, Must Start/Finish On, or caught in a loop of links).
     Fixed,
-    /// Started: its start stays, and `done` minutes of it.
-    Started { done: f64 },
-    /// Not started: starts when its links (and hold) let it.
-    Open,
+    /// A task: `left` minutes of its work vary; a started one keeps its start.
+    Task { started: bool, left: f64 },
     /// A Critical Chain buffer: takes no time.
     Buffer,
+    /// A summary others link from: from its first leaf's start to its last leaf's finish.
+    Summary { members: Vec<usize> },
 }
 
 #[derive(Clone, Debug)]
@@ -166,10 +169,27 @@ struct Node {
     length: f64,
     /// It starts no earlier than this (held), else as its links say plus `adjust`.
     floor: Option<f64>,
-    /// The earliest start its constraint allows (start or finish no earlier than).
-    earliest: Option<f64>,
     adjust: f64,
+    /// Start No Earlier Than, and Finish No Earlier Than, on the axis.
+    start_after: Option<f64>,
+    finish_after: Option<f64>,
     edges: Vec<Edge>,
+}
+
+impl Node {
+    /// Its length in a run where its work takes `factor` times as long (a pause in it, or a
+    /// gap, stays as it is).
+    fn length_with(&self, factor: f64) -> f64 {
+        match self.kind {
+            Kind::Task { left, .. } => (self.length + left * (factor - 1.0)).max(self.length - left).max(0.0),
+            Kind::Buffer => 0.0,
+            _ => self.length,
+        }
+    }
+
+    fn is_leaf(&self) -> bool {
+        !matches!(self.kind, Kind::Summary { .. })
+    }
 }
 
 /// Small, fast and good enough for sampling: xoshiro256** seeded by SplitMix64.
@@ -222,7 +242,7 @@ impl Rng {
                 continue;
             }
             let u = self.unit();
-            if u.ln() < 0.5 * x * x + d - d * v - d * v.ln() {
+            if u.ln() < 0.5 * x * x + d - d * v + d * v.ln() {
                 return d * v;
             }
         }
@@ -265,8 +285,9 @@ fn driven(e: &Edge, start: f64, finish: f64, length: f64) -> f64 {
     }
 }
 
-/// The plan as a network of leaf tasks on a working-time axis (working minutes on the project
-/// calendar from `origin`), in an order where each task comes after its predecessors.
+/// The plan as a network on a working-time axis (working minutes on the project calendar from
+/// `origin`), in an order where each node comes after its predecessors: a node per active leaf
+/// task, and one per summary that others link from.
 struct Network {
     nodes: Vec<Node>,
     order: Vec<usize>,
@@ -277,7 +298,6 @@ fn network(p: &Project, origin: DateTime) -> Network {
     let cal = project_calendar(p);
     let off = |dt: DateTime| cal.between(origin, dt) as f64;
     let index: HashMap<TaskId, usize> = p.tasks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
-    // Each row's parent, and the leaves under each row.
     let n = p.tasks.len();
     let mut parent: Vec<Option<usize>> = vec![None; n];
     let mut stack: Vec<usize> = Vec::new();
@@ -290,12 +310,12 @@ fn network(p: &Project, origin: DateTime) -> Network {
         }
         stack.push(i);
     }
-    let leaf = |t: &Task| !t.sched.is_summary && t.sched.start.is_some() && t.sched.finish.is_some();
+    // A node per active, scheduled leaf (inactive tasks take no part, as in the scheduler).
     let mut node_of: Vec<Option<usize>> = vec![None; n];
     let mut nodes: Vec<Node> = Vec::new();
     for (i, t) in p.tasks.iter().enumerate() {
         let (Some(s), Some(f)) = (t.sched.start, t.sched.finish) else { continue };
-        if !leaf(t) {
+        if t.sched.is_summary || !t.active {
             continue;
         }
         let (start, finish) = (off(s), off(f));
@@ -303,12 +323,13 @@ fn network(p: &Project, origin: DateTime) -> Network {
         let must = matches!(t.constraint.kind, ConstraintKind::Mso | ConstraintKind::Mfo);
         let kind = if t.buffer.is_some() {
             Kind::Buffer
-        } else if !t.active || t.is_complete() || t.mode == ScheduleMode::Manual || must {
+        } else if t.is_complete() || t.mode == ScheduleMode::Manual || must {
             Kind::Fixed
-        } else if t.actual_start.is_some() || t.percent_complete > 0 {
-            Kind::Started { done: length * f64::from(t.percent_complete.min(100)) / 100.0 }
         } else {
-            Kind::Open
+            // The working part of its span (an elapsed task: all of it), less what is done.
+            let work = if t.elapsed { length } else { length.min(t.duration.max(0) as f64) };
+            let left = work * (1.0 - f64::from(t.percent_complete.min(100)) / 100.0);
+            Kind::Task { started: t.actual_start.is_some(), left }
         };
         if let Some(slot) = node_of.get_mut(i) {
             *slot = Some(nodes.len());
@@ -321,16 +342,19 @@ fn network(p: &Project, origin: DateTime) -> Network {
             start,
             length,
             floor: None,
-            earliest: match (t.constraint.kind, t.constraint.date) {
-                (ConstraintKind::Snet, Some(at)) => Some(off(at)),
-                (ConstraintKind::Fnet, Some(at)) => Some(off(at) - length),
+            adjust: 0.0,
+            start_after: match (t.constraint.kind, t.constraint.date) {
+                (ConstraintKind::Snet, Some(at)) => Some(off(at).min(start)),
                 _ => None,
             },
-            adjust: 0.0,
+            finish_after: match (t.constraint.kind, t.constraint.date) {
+                (ConstraintKind::Fnet, Some(at)) => Some(off(at).min(finish)),
+                _ => None,
+            },
             edges: Vec::new(),
         });
     }
-    // The leaves under each row (a leaf: itself).
+    // The leaf nodes under each row.
     let mut leaves: Vec<Vec<usize>> = vec![Vec::new(); n];
     for i in (0..n).rev() {
         if let Some(Some(node)) = node_of.get(i)
@@ -338,22 +362,77 @@ fn network(p: &Project, origin: DateTime) -> Network {
         {
             l.push(*node);
         }
-        let mine = leaves.get(i).cloned().unwrap_or_default();
-        if let Some(Some(up)) = parent.get(i)
-            && let Some(l) = leaves.get_mut(*up)
+        let mine = leaves.get(i).map(Vec::len).unwrap_or(0);
+        if mine > 0
+            && let Some(Some(up)) = parent.get(i)
         {
-            l.extend(mine);
+            let moved = leaves.get(i).cloned().unwrap_or_default();
+            if let Some(l) = leaves.get_mut(*up) {
+                l.extend(moved);
+            }
         }
     }
-    // Links: a task's own and those of the summaries above it; a link from a summary comes from
-    // every leaf under it. Milestone members count as finish-to-start links.
+    // A node per summary others link from (one node however many leaves it has: a link from it
+    // costs one edge per successor, not one per leaf). A manually scheduled one keeps its dates.
+    let linked_from: std::collections::HashSet<usize> = p
+        .tasks
+        .iter()
+        .flat_map(|t| t.predecessors.iter().map(|d| d.predecessor).chain(t.members.iter().copied()))
+        .filter_map(|r| match r {
+            TaskRef::Local(id) => index.get(&id).copied(),
+            TaskRef::External { .. } => None,
+        })
+        .filter(|row| p.tasks.get(*row).is_some_and(|t| t.sched.is_summary && t.active))
+        .collect();
+    let mut rows: Vec<usize> = linked_from.into_iter().collect();
+    rows.sort_unstable();
+    for row in rows {
+        let Some(t) = p.tasks.get(row) else { continue };
+        let members = leaves.get(row).cloned().unwrap_or_default();
+        let span = members.iter().filter_map(|m| nodes.get(*m)).fold(None, |acc: Option<(f64, f64)>, m| {
+            Some(acc.map_or((m.start, m.start + m.length), |(a, b)| (a.min(m.start), b.max(m.start + m.length))))
+        });
+        let own = t.sched.start.zip(t.sched.finish).map(|(s, f)| (off(s), off(f)));
+        let manual = t.mode == ScheduleMode::Manual;
+        let (kind, (start, finish)) = match (manual, span, own) {
+            (false, Some(span), _) => (Kind::Summary { members }, span),
+            (_, _, Some(own)) => (Kind::Fixed, own),
+            _ => continue,
+        };
+        if let Some(slot) = node_of.get_mut(row) {
+            *slot = Some(nodes.len());
+        }
+        nodes.push(Node {
+            id: t.id,
+            kind,
+            spread: Spread::Fixed,
+            planned: 0.0,
+            start,
+            length: (finish - start).max(0.0),
+            floor: None,
+            adjust: 0.0,
+            start_after: None,
+            finish_after: None,
+            edges: Vec::new(),
+        });
+    }
+    // Links into each leaf: its own and those of the summaries above it (a link from a summary
+    // above it is skipped, as the scheduler refuses one). Milestone members count as
+    // finish-to-start links.
     let mut links = 0usize;
     for (i, t) in p.tasks.iter().enumerate() {
         let Some(Some(me)) = node_of.get(i).copied() else { continue };
+        if !nodes.get(me).is_some_and(Node::is_leaf) {
+            continue;
+        }
         let mut deps: Vec<Dependency> = t.predecessors.clone();
         deps.extend(t.members.iter().map(|m| Dependency { predecessor: *m, kind: LinkType::FS, lag: Lag::None }));
+        let mut above = std::collections::HashSet::new();
         let mut up = parent.get(i).copied().flatten();
         while let Some(u) = up {
+            if !above.insert(u) {
+                break;
+            }
             if let Some(s) = p.tasks.get(u) {
                 deps.extend(s.predecessors.iter().cloned());
             }
@@ -363,52 +442,56 @@ fn network(p: &Project, origin: DateTime) -> Network {
         for dep in deps {
             let TaskRef::Local(pid) = dep.predecessor else { continue };
             let Some(&prow) = index.get(&pid) else { continue };
-            if p.tasks.get(prow).is_some_and(|pt| !pt.active) {
+            if above.contains(&prow) {
                 continue;
             }
-            for &pred in leaves.get(prow).map(Vec::as_slice).unwrap_or_default() {
-                if pred == me {
-                    continue;
-                }
-                let gap = match dep.lag {
-                    Lag::None => Gap::Minutes(0.0),
-                    Lag::Working(m) => Gap::Minutes(m as f64),
-                    Lag::Percent(pc) => Gap::Percent(f64::from(pc)),
-                    Lag::Elapsed(m) => {
-                        // As many working minutes as the elapsed lag spans in the plan.
-                        let anchor = p.tasks.get(prow).and_then(|pt| match dep.kind {
-                            LinkType::FS | LinkType::FF => pt.sched.finish,
-                            LinkType::SS | LinkType::SF => pt.sched.start,
-                        });
-                        Gap::Minutes(anchor.map_or(0.0, |a| cal.between(a, shift(a, m)) as f64))
-                    }
-                };
-                edges.push(Edge { pred, kind: dep.kind, gap });
+            let Some(Some(pred)) = node_of.get(prow).copied() else { continue };
+            if pred == me {
+                continue;
             }
+            let gap = match dep.lag {
+                Lag::None => Gap::Minutes(0.0),
+                Lag::Working(m) => Gap::Minutes(m as f64),
+                Lag::Percent(pc) => Gap::Percent(f64::from(pc)),
+                Lag::Elapsed(m) => {
+                    // As many working minutes as the elapsed lag spans in the plan.
+                    let anchor = p.tasks.get(prow).and_then(|pt| match dep.kind {
+                        LinkType::FS | LinkType::FF => pt.sched.finish,
+                        LinkType::SS | LinkType::SF => pt.sched.start,
+                    });
+                    Gap::Minutes(anchor.map_or(0.0, |a| cal.between(a, shift(a, m)) as f64))
+                }
+            };
+            edges.push(Edge { pred, kind: dep.kind, gap });
         }
         links = links.saturating_add(edges.len());
         if let Some(node) = nodes.get_mut(me) {
             node.edges = edges;
         }
     }
-    // An order with predecessors first (Kahn); anything left in a loop goes last, in row order.
+    // An order with predecessors first (Kahn). Anything caught in a loop of links (only a
+    // damaged file has one) keeps its dates, as does everything after it.
     let m = nodes.len();
     let mut incoming = vec![0usize; m];
     let mut successors: Vec<Vec<usize>> = vec![Vec::new(); m];
     for (i, node) in nodes.iter().enumerate() {
-        for e in &node.edges {
+        let members: &[usize] = match &node.kind {
+            Kind::Summary { members } => members,
+            _ => &[],
+        };
+        for pred in node.edges.iter().map(|e| e.pred).chain(members.iter().copied()) {
             if let Some(c) = incoming.get_mut(i) {
-                *c += 1;
+                *c = c.saturating_add(1);
             }
-            if let Some(s) = successors.get_mut(e.pred) {
+            if let Some(s) = successors.get_mut(pred) {
                 s.push(i);
             }
         }
     }
     let mut order: Vec<usize> = (0..m).filter(|i| incoming.get(*i) == Some(&0)).collect();
-    let mut next = 0;
+    let mut next = 0usize;
     while let Some(&i) = order.get(next) {
-        next += 1;
+        next = next.saturating_add(1);
         for &s in successors.get(i).map(Vec::as_slice).unwrap_or_default() {
             if let Some(c) = incoming.get_mut(s) {
                 *c = c.saturating_sub(1);
@@ -420,12 +503,19 @@ fn network(p: &Project, origin: DateTime) -> Network {
     }
     if order.len() < m {
         let placed: std::collections::HashSet<usize> = order.iter().copied().collect();
-        order.extend((0..m).filter(|i| !placed.contains(i)));
+        for i in 0..m {
+            if !placed.contains(&i) {
+                if let Some(node) = nodes.get_mut(i) {
+                    (node.kind, node.edges) = (Kind::Fixed, Vec::new());
+                }
+                order.push(i);
+            }
+        }
     }
     // Held or driven: as scheduled, where would its links have it start?
     for &i in &order {
         let Some(node) = nodes.get(i) else { continue };
-        if !matches!(node.kind, Kind::Open | Kind::Buffer) {
+        if !matches!(node.kind, Kind::Task { started: false, .. } | Kind::Buffer) {
             continue;
         }
         let linked = node
@@ -436,9 +526,8 @@ fn network(p: &Project, origin: DateTime) -> Network {
         let (floor, adjust) = match linked {
             None => (Some(node.start), 0.0),
             Some(at) if at < node.start - 0.5 => (Some(node.start), 0.0),
-            // Driven by its links (where this axis puts it a little off the schedule, made good),
-            // never before its constraint allows.
-            Some(at) => (node.earliest.map(|e| e.min(node.start)), node.start - at),
+            // Driven by its links (where this axis puts it a little off the schedule, made good).
+            Some(at) => (None, node.start - at),
         };
         if let Some(node) = nodes.get_mut(i) {
             (node.floor, node.adjust) = (floor, adjust);
@@ -452,76 +541,112 @@ fn network(p: &Project, origin: DateTime) -> Network {
 pub fn simulate(p: &Project, settings: &SimSettings) -> PlanResult<Simulation> {
     let origin = p.tasks.iter().filter_map(|t| t.sched.start).min().map(|s| s.min(p.start));
     let Some(origin) = origin else {
-        return Err(PlanError::Invalid("the plan has no scheduled tasks to simulate".into()));
+        return Err(PlanError::Invalid("The plan has no scheduled tasks to simulate.".into()));
     };
     let cal = project_calendar(p);
     let origin = cal.snap_forward(origin);
     let net = network(p, origin);
-    if net.nodes.is_empty() {
-        return Err(PlanError::Invalid("the plan has no scheduled tasks to simulate".into()));
+    if !net.nodes.iter().any(Node::is_leaf) {
+        return Err(PlanError::Invalid("The plan has no scheduled tasks to simulate.".into()));
     }
     let size = (net.nodes.len() as u64).saturating_add(net.links as u64).max(1);
     let runs = settings.runs.clamp(1, MAX_RUNS).min(u32::try_from(MAX_STEPS / size).unwrap_or(u32::MAX).max(1));
-    let planned_end = net.nodes.iter().map(|n| n.start + n.length).fold(0.0f64, f64::max);
+    let planned_end = net.nodes.iter().filter(|n| n.is_leaf()).map(|n| n.start + n.length).fold(0.0f64, f64::max);
     let mut rng = Rng::new(settings.seed);
     let m = net.nodes.len();
     let (mut start, mut finish) = (vec![0.0f64; m], vec![0.0f64; m]);
-    let mut driver: Vec<Option<usize>> = vec![None; m];
+    // What set each node's start in this run: the predecessor and the kind of link (a summary:
+    // its first-starting and last-finishing members).
+    let mut driver: Vec<Option<(usize, LinkType)>> = vec![None; m];
+    let mut ends_of: Vec<(usize, usize)> = vec![(0, 0); m];
     let mut on_path = vec![0u32; m];
     let mut ends: Vec<f64> = Vec::with_capacity(runs as usize);
     for _ in 0..runs {
         for &i in &net.order {
             let Some(node) = net.nodes.get(i) else { continue };
-            let (s, len, from) = match node.kind {
-                Kind::Fixed => (node.start, node.length, None),
-                Kind::Started { done } => {
-                    let left = (node.length - done).max(0.0) * rng.factor(node.spread, node.planned);
-                    (node.start, done + left, None)
+            let mut from = None;
+            let (s, f) = match &node.kind {
+                Kind::Fixed => (node.start, node.start + node.length),
+                Kind::Summary { members } => {
+                    let first =
+                        members.iter().copied().min_by(|a, b| start.get(*a).unwrap_or(&0.0).total_cmp(start.get(*b).unwrap_or(&0.0)));
+                    let last =
+                        members.iter().copied().max_by(|a, b| finish.get(*a).unwrap_or(&0.0).total_cmp(finish.get(*b).unwrap_or(&0.0)));
+                    if let (Some(a), Some(b), Some(slot)) = (first, last, ends_of.get_mut(i)) {
+                        *slot = (a, b);
+                    }
+                    let s = first.and_then(|a| start.get(a).copied()).unwrap_or(node.start);
+                    let f = last.and_then(|b| finish.get(b).copied()).unwrap_or(node.start + node.length);
+                    (s, f)
                 }
-                Kind::Open | Kind::Buffer => {
-                    let len = if node.kind == Kind::Buffer { 0.0 } else { node.length * rng.factor(node.spread, node.planned) };
-                    let mut best: Option<(f64, usize)> = None;
+                Kind::Task { started: true, .. } => {
+                    let len = node.length_with(rng.factor(node.spread, node.planned));
+                    (node.start, node.start + len)
+                }
+                Kind::Task { started: false, .. } | Kind::Buffer => {
+                    let len = node.length_with(rng.factor(node.spread, node.planned));
+                    let mut best: Option<(f64, usize, LinkType)> = None;
                     for e in &node.edges {
                         let (ps, pf) = (start.get(e.pred).copied().unwrap_or(0.0), finish.get(e.pred).copied().unwrap_or(0.0));
                         let at = driven(e, ps, pf, len) + node.adjust;
-                        if best.is_none_or(|(b, _)| at > b) {
-                            best = Some((at, e.pred));
+                        if best.is_none_or(|(b, _, _)| at > b) {
+                            best = Some((at, e.pred, e.kind));
                         }
                     }
-                    match (best, node.floor) {
-                        (Some((at, pred)), Some(floor)) if at > floor => (at, len, Some(pred)),
-                        (_, Some(floor)) => (floor, len, None),
-                        (Some((at, pred)), None) => (at, len, Some(pred)),
-                        (None, None) => (node.start, len, None),
-                    }
+                    // Never before its hold or its constraint dates.
+                    let held = [node.floor, node.start_after, node.finish_after.map(|f| f - len)]
+                        .into_iter()
+                        .flatten()
+                        .fold(None, |acc: Option<f64>, v| Some(acc.map_or(v, |a| a.max(v))));
+                    let s = match (best, held) {
+                        (Some((at, pred, kind)), Some(h)) if at > h => {
+                            from = Some((pred, kind));
+                            at
+                        }
+                        (_, Some(h)) => h,
+                        (Some((at, pred, kind)), None) => {
+                            from = Some((pred, kind));
+                            at
+                        }
+                        (None, None) => node.start,
+                    };
+                    (s, s + len)
                 }
             };
             if let Some(slot) = start.get_mut(i) {
                 *slot = s;
             }
             if let Some(slot) = finish.get_mut(i) {
-                *slot = s + len;
+                *slot = f;
             }
             if let Some(slot) = driver.get_mut(i) {
                 *slot = from;
             }
         }
-        // The finish, and the path that set it.
-        // (On a tie the lower row: the milestone after a buffer rather than the task before it.)
-        let last = finish.iter().enumerate().fold(None, |acc: Option<(usize, f64)>, (i, f)| match acc {
-            Some((_, b)) if b > *f => acc,
-            _ => Some((i, *f)),
-        });
+        // The finish (a leaf; on a tie the later row: the milestone after a buffer), and the
+        // path that set it.
+        let last = net.nodes.iter().zip(&finish).enumerate().filter(|(_, (n, _))| n.is_leaf()).fold(
+            None,
+            |acc: Option<(usize, f64)>, (i, (_, f))| match acc {
+                Some((_, b)) if b > *f => acc,
+                _ => Some((i, *f)),
+            },
+        );
         let Some((mut at, end)) = last else { continue };
         ends.push(if end.is_finite() { end } else { planned_end });
         for _ in 0..m {
             if let Some(c) = on_path.get_mut(at) {
                 *c = c.saturating_add(1);
             }
-            match driver.get(at).copied().flatten() {
-                Some(prev) => at = prev,
-                None => break,
-            }
+            let Some((prev, kind)) = driver.get(at).copied().flatten() else { break };
+            // Through a summary to the member that set the date the link uses.
+            at = match (net.nodes.get(prev).map(|n| &n.kind), ends_of.get(prev)) {
+                (Some(Kind::Summary { .. }), Some((first, last))) => match kind {
+                    LinkType::FS | LinkType::FF => *last,
+                    LinkType::SS | LinkType::SF => *first,
+                },
+                _ => prev,
+            };
         }
     }
     // Finishes to days (each distinct minute once).
@@ -543,18 +668,18 @@ pub fn simulate(p: &Project, settings: &SimSettings) -> PlanResult<Simulation> {
             _ => days.push((day, 1)),
         }
     }
-    let planned_finish = p.tasks.iter().filter(|t| !t.sched.is_summary).filter_map(|t| t.sched.finish).max();
+    let planned_finish = p.tasks.iter().filter(|t| !t.sched.is_summary && t.active).filter_map(|t| t.sched.finish).max();
     let mut critical: Vec<(TaskId, f64)> = net
         .nodes
         .iter()
         .zip(&on_path)
-        .filter(|(n, c)| **c > 0 && n.kind != Kind::Buffer)
+        .filter(|(n, c)| **c > 0 && matches!(n.kind, Kind::Task { .. } | Kind::Fixed))
         .map(|(n, c)| (n.id, f64::from(*c) / f64::from(runs)))
         .collect();
     critical.sort_by(|a, b| b.1.total_cmp(&a.1));
     Ok(Simulation {
         runs,
-        uncertain: net.nodes.iter().filter(|n| n.spread != Spread::Fixed && matches!(n.kind, Kind::Open | Kind::Started { .. })).count(),
+        uncertain: net.nodes.iter().filter(|n| n.spread != Spread::Fixed && matches!(n.kind, Kind::Task { .. })).count(),
         planned_finish,
         days,
         critical,

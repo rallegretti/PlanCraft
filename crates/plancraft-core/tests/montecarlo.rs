@@ -214,7 +214,8 @@ fn critical_chain_buffers_are_the_room_the_runs_use() {
     assert_eq!((shares[&dd], shares[&m]), (1.0, 1.0), "{shares:?}");
     // C starts as late as its feeding buffer lets it: when A and B run early, or C runs past
     // its buffer, it sets the finish; mostly the chain does.
-    assert!(shares[&b] > shares[&c] && shares[&b] + shares[&c] == 1.0, "{shares:?}");
+    let runs = |id: TaskId| (shares.get(&id).copied().unwrap_or(0.0) * f64::from(s.runs)).round() as u32;
+    assert!(runs(b) > runs(c) && runs(b) + runs(c) == s.runs, "{shares:?}");
 }
 
 #[test]
@@ -285,4 +286,141 @@ fn links_of_every_kind_and_lag_follow_the_runs() {
     assert!(s.critical.iter().any(|(id, share)| *id == e && *share == 1.0), "{:?}", s.critical);
     assert!(s.critical.iter().any(|(id, share)| *id == a && *share == 1.0), "{:?}", s.critical);
     assert!(near(s.chance_by(finish_day(&p, e)), 0.5, 0.05), "{}", s.chance_by(finish_day(&p, e)));
+}
+
+#[test]
+fn three_point_runs_follow_the_pert_distribution() {
+    // Regression: a sign slip in the gamma sampler made every PERT draw short and narrow (P90
+    // about 33 days here instead of 37).
+    let mut p = project();
+    let a = task(&mut p, "A", 25);
+    p.task_mut(a).unwrap().estimate = Some(Estimate::ThreePoint { optimistic: 10 * DAY, most_likely: 20 * DAY, pessimistic: 60 * DAY });
+    recalculate(&mut p);
+    let s = run(&p, 40_000);
+    let start = p.task(a).unwrap().sched.start.unwrap();
+    let cal = plancraft_core::calendar::WorkCal::single(p.base_calendar());
+    let at = |days: i64| cal.add(start, days * DAY).date();
+    // Beta(1.8, 4.2) over 10 to 60 days: median 23.8, P90 37.3 (mean 25, the expected value).
+    assert!(s.chance_by(at(23)) < 0.5 && s.chance_by(at(25)) > 0.5, "{} {}", s.chance_by(at(23)), s.chance_by(at(25)));
+    assert!(s.chance_by(at(36)) < 0.9 && s.chance_by(at(39)) > 0.9, "{} {}", s.chance_by(at(36)), s.chance_by(at(39)));
+}
+
+#[test]
+fn a_loop_of_links_from_a_damaged_file_keeps_its_dates() {
+    // Regression: tasks in a loop read the run before's dates, so finishes crept later run after
+    // run and a task was counted on the path twice in one run.
+    let mut p = project();
+    let a = task(&mut p, "A", 5);
+    p.set_chain_estimates(a, Some(5 * DAY), Some(10 * DAY)).unwrap();
+    let b = task(&mut p, "B", 5);
+    p.set_chain_estimates(b, Some(5 * DAY), Some(10 * DAY)).unwrap();
+    fs(&mut p, a, b);
+    p.task_mut(a).unwrap().predecessors.push(Dependency::fs(b));
+    recalculate(&mut p);
+    let s = run(&p, 5_000);
+    let planned = s.planned_finish.unwrap().date();
+    assert_eq!(s.days, vec![(planned, 5_000)], "the loop keeps its dates");
+    assert!(s.critical.iter().all(|(_, share)| *share <= 1.0), "{:?}", s.critical);
+}
+
+#[test]
+fn a_start_link_from_a_summary_follows_its_first_task() {
+    // Phase: X (5 days) then Y (5 days). B starts with the phase, so with X's start: X running
+    // long never moves B (it used to follow Y's start).
+    let mut p = project();
+    let phase = p.add_task("Phase", None);
+    let x = task(&mut p, "X", 5);
+    let y = task(&mut p, "Y", 5);
+    p.indent(x).unwrap();
+    p.indent(y).unwrap();
+    fs(&mut p, x, y);
+    p.set_chain_estimates(x, Some(5 * DAY), Some(10 * DAY)).unwrap();
+    let b = task(&mut p, "B", 80);
+    p.outdent(b).unwrap();
+    p.link(phase.into(), b, LinkType::SS, Lag::None).unwrap();
+    recalculate(&mut p);
+    assert_eq!(p.task(b).unwrap().sched.start, p.task(x).unwrap().sched.start);
+    let s = run(&p, 2_000);
+    assert_eq!(s.days, vec![(finish_day(&p, b), 2_000)]);
+    assert!(s.critical.iter().all(|(id, _)| *id != y), "{:?}", s.critical);
+}
+
+#[test]
+fn a_link_between_two_large_phases_costs_one_link_per_task() {
+    // Regression: a link from a summary became a link from each task under it to each task
+    // under the other: 4 million here, and the step cap left a handful of runs.
+    let mut p = project();
+    let mut phases = Vec::new();
+    for ph in 0..2 {
+        let phase = p.add_task(format!("Phase {ph}"), None);
+        p.task_mut(phase).unwrap().outline_level = 1;
+        phases.push(phase);
+        for i in 0..2_000 {
+            let id = task(&mut p, &format!("T{ph}.{i}"), 1 + i % 3);
+            p.task_mut(id).unwrap().outline_level = 2;
+            p.set_chain_estimates(id, Some((1 + i % 3) * DAY), Some((2 + i % 3) * DAY)).unwrap();
+        }
+    }
+    p.link(phases[0].into(), phases[1], LinkType::FS, Lag::None).unwrap();
+    recalculate(&mut p);
+    let s = run(&p, montecarlo::DEFAULT_RUNS);
+    assert_eq!(s.runs, montecarlo::DEFAULT_RUNS);
+    assert!(s.days.first().unwrap().0 > p.task(phases[0]).unwrap().sched.start.unwrap().date());
+}
+
+#[test]
+fn inactive_tasks_take_no_part() {
+    let mut p = project();
+    let a = task(&mut p, "A", 5);
+    p.set_chain_estimates(a, Some(5 * DAY), Some(10 * DAY)).unwrap();
+    let later = task(&mut p, "Option", 5);
+    fs(&mut p, a, later);
+    p.task_mut(later).unwrap().active = false;
+    p.task_mut(later).unwrap().constraint = Constraint { kind: ConstraintKind::Snet, date: d(2027, 6, 1).and_hms_opt(8, 0, 0) };
+    recalculate(&mut p);
+    let s = run(&p, 2_000);
+    assert_eq!(s.planned_finish, p.task(a).unwrap().sched.finish);
+    assert!(s.days.len() > 1 && s.days.last().unwrap().0 < d(2027, 1, 1), "{:?}", s.days.last());
+}
+
+#[test]
+fn the_step_cap_takes_runs_away_from_a_big_plan() {
+    let mut p = project();
+    let ids: Vec<TaskId> = (0..1_000).map(|i| task(&mut p, &format!("T{i}"), 1)).collect();
+    for w in ids.windows(2) {
+        fs(&mut p, w[0], w[1]);
+    }
+    recalculate(&mut p);
+    let s = run(&p, montecarlo::MAX_RUNS);
+    assert!(s.runs < montecarlo::MAX_RUNS, "{}", s.runs);
+    assert_eq!(s.days.iter().map(|(_, n)| *n).sum::<u32>(), s.runs);
+    assert!(s.critical.iter().all(|(_, share)| *share == 1.0));
+}
+
+#[test]
+fn percentiles_and_chances_at_the_edges() {
+    let mut p = project();
+    let a = task(&mut p, "A", 10);
+    p.set_chain_estimates(a, Some(10 * DAY), Some(20 * DAY)).unwrap();
+    recalculate(&mut p);
+    let s = run(&p, 1_000);
+    let (first, last) = (s.days.first().unwrap().0, s.days.last().unwrap().0);
+    assert_eq!(s.percentile(0.0), Some(first));
+    assert_eq!(s.percentile(-5.0), Some(first));
+    assert_eq!(s.percentile(100.0), Some(last));
+    assert_eq!(s.percentile(250.0), Some(last));
+    assert!(s.percentile(f64::NAN).is_some());
+    assert_eq!(s.chance_by(first.yesterday().unwrap()), 0.0);
+    assert_eq!(s.chance_by(last), 1.0);
+    // 7% of 100 runs is the 7th, not the 8th (a rounding slip).
+    let hundred = run(&p, 100);
+    let mut seen = 0;
+    let seventh = hundred.days.iter().find(|(_, n)| {
+        seen += n;
+        seen >= 7
+    });
+    assert_eq!(hundred.percentile(7.0), seventh.map(|(d, _)| *d));
+    let none = Simulation { runs: 0, uncertain: 0, planned_finish: None, days: Vec::new(), critical: Vec::new() };
+    assert_eq!(none.chance_by(first), 0.0);
+    assert_eq!(none.percentile(50.0), None);
 }

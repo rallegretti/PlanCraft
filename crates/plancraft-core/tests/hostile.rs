@@ -1941,6 +1941,11 @@ mod shared_editing {
     }
 }
 
+/// Minutes: any at all, or within the limits, or at their edges.
+fn minutes() -> impl Strategy<Value = i64> {
+    prop_oneof![any::<i64>(), 0..=MAX_MINUTES, Just(0), Just(1), Just(-1), Just(MAX_MINUTES), Just(i64::MAX), Just(i64::MIN)]
+}
+
 /// A simulation of whatever plan this is never panics, makes the runs it says, and its odds
 /// are in order.
 fn check_simulation(p: &Project) -> Result<(), TestCaseError> {
@@ -1966,18 +1971,24 @@ proptest! {
     /// make a simulation panic or run away.
     #[test]
     fn simulating_hostile_estimates_never_panics(
-        values in prop::collection::vec((any::<i64>(), any::<i64>(), any::<i64>(), any::<i64>(), any::<i64>()), 1..12),
+        values in prop::collection::vec((minutes(), minutes(), minutes(), minutes(), minutes(), 0u8..=120), 1..12),
         seed in any::<u64>(),
         runs in 0u32..200,
     ) {
         let mut p = demo_project(start());
         let leaves: Vec<usize> = (0..p.tasks.len()).filter(|i| !p.tasks[*i].sched.is_summary).collect();
-        for (k, (f, s, o, m, x)) in values.into_iter().enumerate() {
+        for (k, (f, s, o, m, x, done)) in values.into_iter().enumerate() {
             let t = &mut p.tasks[leaves[k % leaves.len()]];
+            // Started (or not) part of the way, so what is left is what varies.
+            t.percent_complete = done;
+            if done > 0 && t.actual_start.is_none() {
+                t.actual_start = t.sched.start;
+            }
             t.focused_duration = Some(f);
             t.safe_duration = Some(s);
             t.estimate = Some(Estimate::ThreePoint { optimistic: o, most_likely: m, pessimistic: x });
         }
+        recalculate(&mut p);
         let s = plancraft_core::guard::catch("simulate", || plancraft_core::montecarlo::simulate(&p, &plancraft_core::montecarlo::SimSettings { runs, seed }));
         prop_assert!(matches!(s, Ok(Ok(_))), "{s:?}");
         if let Ok(Ok(s)) = s {

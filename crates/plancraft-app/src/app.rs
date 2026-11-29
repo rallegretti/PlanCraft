@@ -2310,7 +2310,9 @@ impl PlanCraftApp {
                     "CriticalChain" => Command::CriticalChain,
                     // Finish date odds in the Critical Chain window (after CriticalChain opens it).
                     "ChainOdds" => {
-                        if let (Some(w), Some(doc)) = (self.dialogs.critical_chain.as_mut(), lock(&self.ws).active_doc())
+                        let ws = lock(&self.ws);
+                        if let Some(w) = self.dialogs.critical_chain.as_mut()
+                            && let Some(doc) = ws.index_of(w.doc).and_then(|i| ws.docs.get(i))
                             && let Err(e) = w.dialog.simulate(doc)
                         {
                             eprintln!("ChainOdds: {e}");
