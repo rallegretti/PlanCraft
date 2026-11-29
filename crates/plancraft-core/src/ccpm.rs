@@ -731,6 +731,22 @@ impl Project {
         Ok(())
     }
 
+    /// Gives each task that would take a focused estimate (automatically scheduled, unstarted
+    /// leaves) and has none `percent` of its duration as focused (at least a minute) and its
+    /// duration as safe (unless it has a safe estimate). Returns how many it gave estimates.
+    pub fn fill_chain_estimates(&mut self, percent: u8) -> usize {
+        let percent = i64::from(percent.clamp(1, 100));
+        let mut n = 0usize;
+        for t in self.tasks.iter_mut().filter(|t| takes_focus(t) && t.focused_duration.is_none() && t.duration > 0) {
+            let safe = t.safe_duration.unwrap_or(t.duration).max(1);
+            let focused = (t.duration.saturating_mul(percent) / 100).clamp(1, safe);
+            t.focused_duration = Some(focused);
+            t.safe_duration = Some(safe);
+            n = n.saturating_add(1);
+        }
+        n
+    }
+
     /// Turns Critical Chain mode on (or works it out again, when it is on) with `settings`, and
     /// returns where the plan stands (see the module docs).
     pub fn enable_critical_chain(&mut self, settings: CcpmSettings) -> PlanResult<CcpmReport> {

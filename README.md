@@ -188,6 +188,14 @@ A milestone is a checkpoint with a **deliverable**, such as "Signed project char
 
 ![The Tracking Gantt compares progress with the baseline](docs/images/tracking.png)
 
+### Critical Chain (optional)
+
+For teams that plan with Critical Chain, **Project ▸ Critical Chain** turns it on for one plan; it stays off otherwise, and nothing about it shows until you use it.
+
+- Give tasks a **focused** estimate (aggressive, about even odds) and a **safe** one (with the usual safety), in the Critical Chain table, or let PlanCraft fill them in from the durations.
+- Turned on, each task is planned on its focused estimate, people are leveled, and the **critical chain** is found: the longest chain of tasks, counting who waits for whom. The safety taken out of the tasks is pooled into **buffers**: a project buffer before the finish, a feeding buffer where each other chain joins (it never pushes the critical chain), and, if you like, one before each milestone on the chain. Buffers show as striped bars.
+- The window shows the focused finish (the aggressive date) and the committed finish (the date to promise), and warns about chains no buffer protects. Turning it off puts the plan back.
+
 ### Print and share
 
 Print any view with a live print preview, or save it as a **PDF**: the Gantt charts, task and resource tables, the Network Diagram and the Task Board. Choose the paper, orientation and scale, how many pages wide it spreads, and your own headers and footers.

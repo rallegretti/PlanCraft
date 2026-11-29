@@ -171,6 +171,12 @@ pub fn show(ui: &mut Ui, rect: Rect, g: &mut GanttState, scroll_y: &mut f32, inp
     let rh = input.row_height;
     let tracking = input.kind == ChartKind::Tracking;
     let multi = input.kind == ChartKind::Baselines;
+    // In Critical Chain mode the critical tasks shown are the critical chain's.
+    let chain: Option<std::collections::HashSet<TaskId>> = p.ccpm.as_ref().map(|c| c.critical_chain.iter().copied().collect());
+    let is_critical = |t: &Task| match &chain {
+        Some(c) => c.contains(&t.id),
+        None => t.sched.critical,
+    };
     let multi_slots: Vec<u8> = baseline_slots(g.multi_baselines).collect();
     let header = Rect::from_min_size(rect.min, vec2(rect.width() - 12.0, input.header_height));
     let body = Rect::from_min_max(pos2(rect.left(), header.bottom()), pos2(rect.right() - 12.0, rect.bottom() - 12.0));
@@ -295,7 +301,7 @@ pub fn show(ui: &mut Ui, rect: Rect, g: &mut GanttState, scroll_y: &mut f32, inp
                 if (pg.y < top_vis && sg.y < top_vis) || (pg.y > bot_vis && sg.y > bot_vis) {
                     continue;
                 }
-                let critical = g.show_critical && t.sched.critical && p.task(pid).is_some_and(|pt| pt.sched.critical);
+                let critical = g.show_critical && is_critical(t) && p.task(pid).is_some_and(is_critical);
                 let stroke = if critical { Stroke::new(1.2, theme::pal().BAR_CRITICAL_EDGE) } else { link_stroke };
                 let color = stroke.color;
                 let down = sg.y > pg.y;
@@ -407,7 +413,7 @@ pub fn show(ui: &mut Ui, rect: Rect, g: &mut GanttState, scroll_y: &mut f32, inp
         };
         let y = bg.y;
         let (x0, x1) = (bg.x0, bg.x1.max(bg.x0));
-        let critical = (g.show_critical || tracking) && t.sched.critical;
+        let critical = (g.show_critical || tracking) && is_critical(t);
         let summary = t.sched.is_summary;
         let bar_rect = Rect::from_min_max(pos2(x0, y - BAR_H / 2.0), pos2(x1.max(x0 + 1.0), y + BAR_H / 2.0));
 
@@ -492,6 +498,8 @@ pub fn show(ui: &mut Ui, rect: Rect, g: &mut GanttState, scroll_y: &mut f32, inp
             let manual = t.mode == ScheduleMode::Manual;
             let (fill, edge) = if !t.active {
                 (theme::pal().BAR_INACTIVE, theme::pal().BAR_BASELINE)
+            } else if t.buffer.is_some() {
+                (theme::pal().BAR_BUFFER, theme::pal().BAR_BUFFER_EDGE)
             } else if critical {
                 (theme::pal().BAR_CRITICAL, theme::pal().BAR_CRITICAL_EDGE)
             } else if manual {
@@ -524,6 +532,16 @@ pub fn show(ui: &mut Ui, rect: Rect, g: &mut GanttState, scroll_y: &mut f32, inp
                 }
             } else {
                 bp.rect_filled(bar_rect, 2.0, fill);
+                if t.buffer.is_some() {
+                    // A buffer: stripes across its visible part.
+                    let clip = bp.clip_rect().intersect(bar_rect);
+                    let striped = bp.with_clip_rect(clip);
+                    let (h, mut x) = (bar_rect.height(), clip.left() - bar_rect.height() - (clip.left() - bar_rect.left()).rem_euclid(6.0));
+                    while x < clip.right() {
+                        striped.line_segment([pos2(x, bar_rect.bottom()), pos2(x + h, bar_rect.top())], Stroke::new(1.0, edge));
+                        x += 6.0;
+                    }
+                }
                 bp.rect_stroke(bar_rect, 2.0, Stroke::new(1.0, edge), StrokeKind::Inside);
             }
             if manual {
@@ -881,7 +899,13 @@ pub fn show(ui: &mut Ui, rect: Rect, g: &mut GanttState, scroll_y: &mut f32, inp
             if !res.is_empty() {
                 text += &format!("\nResources: {res}");
             }
-            if t.sched.critical {
+            if let Some(b) = &t.buffer {
+                text += &format!("\n{}", crate::columns::buffer_text(p, t, b));
+            } else if p.ccpm.is_some() {
+                if is_critical(t) {
+                    text += "\nOn the critical chain";
+                }
+            } else if t.sched.critical {
                 text += "\nOn the critical path";
             }
             if t.is_milestone() && !t.deliverable.is_empty() {

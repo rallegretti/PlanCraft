@@ -1,6 +1,7 @@
 //! Modal-style windows.
 
 pub mod baseline;
+pub mod critical_chain;
 pub mod csv_export;
 pub mod custom_fields;
 pub mod find;
@@ -67,6 +68,7 @@ pub struct Dialogs {
     pub custom_fields: Option<Bound<custom_fields::CustomFields>>,
     pub print: Option<Bound<print::PrintDialog>>,
     pub update_project: Option<Bound<update_project::UpdateProject>>,
+    pub critical_chain: Option<Bound<critical_chain::CriticalChain>>,
     pub set_baseline: Option<Bound<baseline::SetBaseline>>,
     pub clear_baseline: Option<Bound<baseline::ClearBaseline>>,
     pub recurring: Option<Bound<recurring::RecurringTask>>,

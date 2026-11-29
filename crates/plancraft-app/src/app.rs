@@ -1452,6 +1452,9 @@ impl PlanCraftApp {
             Command::UpdateProject => {
                 self.dialogs.update_project = Some(Bound::new(doc, dialogs::update_project::UpdateProject::new(&doc.project, sel.clone())));
             }
+            Command::CriticalChain => {
+                self.dialogs.critical_chain = Some(Bound::new(doc, dialogs::critical_chain::CriticalChain::new(&doc.project)));
+            }
             Command::ToggleActive => {
                 if !sel.is_empty() {
                     let r = doc.edit("Inactivate Task", |p| {
@@ -1792,6 +1795,8 @@ impl PlanCraftApp {
             resource_selected: !self.st.sel.resources.is_empty(),
             mcp_running: self.mcp.running(),
             mcp_url: self.mcp.url(),
+            chain_on: doc.is_some_and(|d| d.project.ccpm.is_some()),
+            chain_used: doc.is_some_and(|d| crate::fields::uses_critical_chain(&d.project)),
             history_open: self.dialogs.history,
             fields,
             sort,
@@ -2297,6 +2302,19 @@ impl PlanCraftApp {
                     "ExportCsv" => Command::ExportCsv(plancraft_core::tabular::CsvTable::Tasks),
                     "Print" => Command::Print,
                     "UpdateProject" => Command::UpdateProject,
+                    "CriticalChain" => Command::CriticalChain,
+                    // Critical Chain on with estimates filled in (half of each duration focused),
+                    // in the Critical Chain table: buffers to look at.
+                    "ChainOn" => {
+                        if let Some(doc) = lock(&self.ws).active_doc_mut() {
+                            let _ = doc.try_edit("Critical Chain", ChangeSource::User, |p| {
+                                p.fill_chain_estimates(50);
+                                p.enable_critical_chain(Default::default())
+                            });
+                        }
+                        self.st.table = crate::columns::TaskTable::CriticalChain;
+                        continue;
+                    }
                     "SetBaseline" => Command::SetBaseline,
                     "RecurringTask" => Command::RecurringTask,
                     "ClearBaseline" => Command::ClearBaseline,
@@ -3054,6 +3072,7 @@ impl PlanCraftApp {
             let st = &mut self.st;
             dialogs::show_bound(&mut self.dialogs.external, &mut ws, |d, doc| d.show(&ctx, doc, st));
             dialogs::show_bound(&mut self.dialogs.update_project, &mut ws, |d, doc| d.show(&ctx, doc, st));
+            dialogs::show_bound(&mut self.dialogs.critical_chain, &mut ws, |d, doc| d.show(&ctx, doc, st));
             dialogs::show_bound(&mut self.dialogs.set_baseline, &mut ws, |d, doc| d.show(&ctx, doc, st));
             dialogs::show_bound(&mut self.dialogs.clear_baseline, &mut ws, |d, doc| d.show(&ctx, doc, st));
             dialogs::show_bound(&mut self.dialogs.recurring, &mut ws, |d, doc| d.show(&ctx, doc, st));
@@ -4389,6 +4408,40 @@ mod ui_tests {
         assert!(d.geometry.box_w < 60.0, "IDs only: small boxes");
         let critical_on_top = d.nodes.iter().filter(|n| n.row == 0).all(|n| p.tasks[n.task].sched.critical);
         assert!(critical_on_top, "Critical First: the top row is the critical path");
+    }
+
+    #[test]
+    fn critical_chain_window_fills_estimates_turns_on_and_off() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = harness();
+        let ctx = h.ctx.clone();
+        let before = {
+            let ws = h.state().ws.lock().unwrap();
+            ws.active_doc().unwrap().project.tasks.iter().map(|t| (t.id, t.duration)).collect::<Vec<_>>()
+        };
+        h.state_mut().exec(&ctx, Command::CriticalChain);
+        h.run_steps(2);
+        h.get_by_label("Fill In the Rest").click();
+        h.run_steps(2);
+        h.get_by_label("  Turn On  ").click();
+        h.run_steps(3);
+        {
+            let ws = h.state().ws.lock().unwrap();
+            let p = &ws.active_doc().unwrap().project;
+            let r = plancraft_core::ccpm::report(p).expect("the mode is on");
+            assert!(!r.critical_chain.is_empty() && !r.buffers.is_empty(), "{r:?}");
+            assert!(r.committed_finish >= r.focused_finish);
+        }
+        assert_eq!(h.state().st.table, crate::columns::TaskTable::CriticalChain, "the Critical Chain table is shown");
+        assert!(h.state().dialogs.critical_chain.is_some(), "the window stays open to show where the plan stands");
+        h.get_by_label("Turn Off").click();
+        h.run_steps(3);
+        let ws = h.state().ws.lock().unwrap();
+        let p = &ws.active_doc().unwrap().project;
+        assert!(p.ccpm.is_none() && p.tasks.iter().all(|t| t.buffer.is_none()));
+        assert_eq!(p.tasks.iter().map(|t| (t.id, t.duration)).collect::<Vec<_>>(), before, "durations are back");
+        drop(ws);
+        assert_eq!(h.state().st.table, crate::columns::TaskTable::Entry);
     }
 
     #[test]

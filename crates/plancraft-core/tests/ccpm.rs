@@ -666,3 +666,21 @@ fn project_xml_says_what_it_leaves_out() {
     let (_, notes) = plancraft_core::mspdi::to_xml(&p);
     assert!(notes.iter().any(|n| n.contains("Critical Chain mode")), "{notes:?}");
 }
+
+#[test]
+fn estimates_can_be_filled_in_from_durations() {
+    let mut p = project();
+    let a = p.add_task("A", None);
+    p.set_duration(a, 4 * DAY, false).unwrap();
+    let b = task(&mut p, "B", 1, 3);
+    let m = milestone(&mut p, "M");
+    let manual = p.add_task("Manual", None);
+    p.set_duration(manual, 2 * DAY, false).unwrap();
+    p.set_schedule_mode(&[manual], ScheduleMode::Manual).unwrap();
+    recalculate(&mut p);
+    assert_eq!(p.fill_chain_estimates(50), 1, "only A has none and takes one");
+    assert_eq!((p.task(a).unwrap().focused_duration, p.task(a).unwrap().safe_duration), (Some(2 * DAY), Some(4 * DAY)));
+    assert_eq!(p.task(b).unwrap().focused_duration, Some(DAY), "an estimate given is kept");
+    assert!(p.task(m).unwrap().focused_duration.is_none() && p.task(manual).unwrap().focused_duration.is_none());
+    assert_eq!(p.fill_chain_estimates(0), 0);
+}
