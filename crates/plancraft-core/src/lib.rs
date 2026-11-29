@@ -18,6 +18,7 @@ pub mod baseline;
 pub mod bidi;
 pub mod board;
 pub mod calendar;
+pub mod ccpm;
 pub mod custom;
 pub mod dates;
 pub mod duration;

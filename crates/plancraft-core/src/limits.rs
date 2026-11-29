@@ -245,6 +245,36 @@ pub fn sanitize(p: &mut Project) -> Vec<String> {
             s.note("an id counter is out of range");
         }
     }
+    // Critical Chain: its lists name tasks that exist (dropped quietly: deleting a task while
+    // the mode is on is an ordinary edit); buffer rows without the mode are plain tasks again
+    // (turning it off could not take them away).
+    if let Some(c) = p.ccpm.as_mut() {
+        for v in [&mut c.critical_chain, &mut c.dangling] {
+            v.truncate(MAX_TASKS);
+        }
+        c.saved.truncate(MAX_TASKS);
+        c.added_links.truncate(MAX_TASKS);
+        if c.sanitize(&tasks) {
+            s.note("Critical Chain settings were out of range");
+        }
+        for saved in &mut c.saved {
+            s.opt_datetime(&mut saved.constraint.date);
+            s.opt_datetime(&mut saved.set_constraint.date);
+        }
+    }
+    let mode_on = p.ccpm.is_some();
+    for t in &mut p.tasks {
+        if !mode_on && t.buffer.take().is_some() {
+            s.note("a Critical Chain buffer was left without the mode");
+        }
+        // A task deleted while the mode is on leaves the chains quietly (an ordinary edit).
+        if let Some(b) = t.buffer.as_mut() {
+            b.chain.retain(|id| tasks.contains(id));
+            if b.protects.is_some_and(|id| !tasks.contains(&id)) {
+                b.protects = None;
+            }
+        }
+    }
     // Checked first, so a link shared with undo steps is copied only when it must change.
     if let Some(link) = p.project_xml.as_mut()
         && !link.in_bounds()
@@ -527,6 +557,13 @@ impl Fixer {
         }
         self.minutes(&mut t.duration, "a duration is longer than the maximum of 5 years");
         self.minutes(&mut t.leveling_delay, "a leveling delay is out of range");
+        for m in [&mut t.focused_duration, &mut t.safe_duration].into_iter().flatten() {
+            self.minutes(m, "a Critical Chain estimate is out of range");
+        }
+        if let Some(b) = t.buffer.as_mut() {
+            self.list(&mut b.chain, MAX_TASKS, "a Critical Chain buffer lists too many tasks");
+            self.minutes(&mut b.shortened_by, "a Critical Chain buffer is out of range");
+        }
         self.opt_datetime(&mut t.constraint.date);
         self.opt_datetime(&mut t.deadline);
         self.opt_datetime(&mut t.actual_start);

@@ -19,7 +19,7 @@
 //! The engine never indexes out of bounds and clamps date arithmetic; as a last resort
 //! [`recalculate`] runs behind [`crate::guard`], so a bug produces a warning instead of a crash.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::dates::prelude::*;
 
@@ -1207,6 +1207,7 @@ fn calculate(p: &mut Project) -> ScheduleReport {
 
     let mut report = ScheduleReport { warnings: order_warn, ..Default::default() };
     let crit = p.settings.critical_slack;
+    let dangling: HashSet<TaskId> = p.ccpm.as_ref().map(|c| c.dangling.iter().copied().collect()).unwrap_or_default();
 
     for (i, t) in p.tasks.iter_mut().enumerate() {
         if t.sched.is_summary {
@@ -1234,6 +1235,9 @@ fn calculate(p: &mut Project) -> ScheduleReport {
             && f > dl
         {
             warnings.push(format!("Finishes after its deadline ({})", dl.format("%Y-%m-%d")));
+        }
+        if dangling.contains(&t.id) {
+            warnings.push(crate::ccpm::DANGLING.to_string());
         }
         t.sched.warnings = warnings;
     }
