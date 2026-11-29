@@ -878,8 +878,13 @@ impl Project {
         }
         let t = self.row_mut(idx)?;
         let task_type = t.task_type;
+        let before = t.duration;
         t.duration = minutes;
         t.estimated = estimated;
+        // A Critical Chain buffer resized by hand keeps its new size through buffer tracking.
+        if let Some(b) = t.buffer.as_mut().filter(|b| b.planned_start.is_some()) {
+            b.planned_size = b.planned_size.saturating_add(minutes.saturating_sub(before)).clamp(0, MAX_MINUTES);
+        }
         // A zero duration makes a milestone, whether the task is scheduled automatically or
         // manually (a summary, handled above, never becomes one).
         if minutes == 0 && t.kind == TaskKind::Task {

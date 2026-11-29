@@ -172,6 +172,9 @@ proptest! {
                 p.set_chain_estimates(id, Some(d / 2), Some(d)).unwrap();
             }
             p.enable_critical_chain(plancraft_core::ccpm::CcpmSettings { milestone_buffers: true, ..Default::default() }).unwrap();
+            // Buffer status tracked twice: the fever chart's history.
+            p.track_buffers(start()).unwrap();
+            p.track_buffers(plancraft_core::dates::add_days(start(), 7).unwrap()).unwrap();
         }
         let mut json: serde_json::Value = serde_json::from_str(&to_json(&p).unwrap()).unwrap();
         let mut leaves = Vec::new();
@@ -192,8 +195,13 @@ proptest! {
             let report = recalculate(&mut q);
             prop_assert!(!report.warnings.iter().any(|w| w.contains("internal error")), "{:?}", report.warnings);
             check_csv_tables(&q)?;
-            // Whatever was opened, Critical Chain mode turns off, and on again, as edits.
+            // Whatever was opened, buffer status updates, and Critical Chain mode turns off, and
+            // on again, as edits.
             let mut doc = Document::new(1, q, None);
+            if doc.project.ccpm.is_some() {
+                let track = doc.try_edit("track", ChangeSource::User, |p| p.track_buffers(plancraft_core::dates::add_days(start(), 14).unwrap_or(start())));
+                prop_assert!(!matches!(track, Err(PlanError::Internal(_))), "{track:?}");
+            }
             let off = doc.try_edit("off", ChangeSource::User, |p| p.disable_critical_chain());
             prop_assert!(off.is_ok(), "{off:?}");
             let on = doc.try_edit("on", ChangeSource::User, |p| p.enable_critical_chain(Default::default()));
@@ -595,6 +603,8 @@ enum Op {
     ChainOn(u8, u16, i64, bool, bool, bool),
     ChainOff,
     ChainFill(u8),
+    /// Update the buffers' status this many days after the plan's start.
+    TrackBuffers(i64),
 }
 
 fn edit_op() -> impl Strategy<Value = Op> {
@@ -683,6 +693,7 @@ fn edit_op() -> impl Strategy<Value = Op> {
             .prop_map(|(m, pc, min, w, ms, l)| Op::ChainOn(m, pc, min, w, ms, l)),
         Just(Op::ChainOff),
         any::<u8>().prop_map(Op::ChainFill),
+        big().prop_map(Op::TrackBuffers),
     ]
 }
 
@@ -880,6 +891,10 @@ fn apply(p: &mut Project, op: &Op) -> PlanResult<()> {
         Op::ChainOff => p.disable_critical_chain()?,
         Op::ChainFill(percent) => {
             p.fill_chain_estimates(percent);
+        }
+        Op::TrackBuffers(days) => {
+            let date = start().checked_add_signed(plancraft_core::dates::days(days.clamp(-100_000, 100_000))).unwrap_or(start());
+            p.track_buffers(date)?;
         }
     }
     Ok(())

@@ -195,6 +195,7 @@ For teams that plan with Critical Chain, **Project ▸ Critical Chain** turns it
 - Give tasks a **focused** estimate (the time with no padding, about even odds) and a **safe** one (with the usual padding). The window fills them in from the durations (focused = half, unless you choose another share), and turning it on with none does so first; after that the Critical Chain table shows them, as Focused and Safe columns you can edit.
 - Turned on, each task is planned on its focused estimate, people are leveled, and the **critical chain** is found: the longest chain of tasks, counting who waits for whom. The safety taken out of the tasks is pooled into **buffers**: a project buffer before the finish, a feeding buffer where each other chain joins (it never pushes the critical chain), and, if you like, one before each milestone on the chain. Buffers show as striped bars, and the critical chain in red.
 - The window shows the focused finish (the aggressive date) and the committed finish (the date to promise), and warns about chains no buffer protects. Turning it off puts the plan back.
+- **Track the buffers** as work goes on: enter progress as usual, then **Update Buffer Status**. Each buffer gives up what its chain has used, so the dates it protects hold until it runs out, and a **fever chart** plots how much of each buffer is used against how much of its chain is done, in green (on track), yellow (watch it) and red (act now) zones, with a trail of past updates.
 
 ### Print and share
 
