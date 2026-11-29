@@ -88,6 +88,8 @@ pub enum Command {
     ProjectInfo,
     ChangeWorkingTime,
     UpdateProject,
+    /// The Critical Chain window (turn the mode on or off, buffer settings).
+    CriticalChain,
     SetBaseline,
     ClearBaseline,
     UpdateProgressFromTime,

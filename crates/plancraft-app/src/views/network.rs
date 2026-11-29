@@ -223,6 +223,9 @@ pub fn show(ui: &mut Ui, rect: Rect, doc: &mut Document, st: &mut UiState, out: 
         let critical = t.sched.critical;
         let (fill, edge, edge_w) = if selected {
             (theme::pal().SELECTION, theme::pal().ACCENT, 2.0)
+        } else if t.buffer.is_some() {
+            // A Critical Chain buffer: no work, the safety pooled from its chain.
+            (theme::pal().BAR_BUFFER, theme::pal().BAR_BUFFER_EDGE, 1.2)
         } else if critical {
             (theme::pal().PANEL_BG, theme::pal().BAR_CRITICAL, 1.8)
         } else {

@@ -391,6 +391,10 @@ pub fn fill_down(doc: &mut Document, st: &mut UiState) -> Result<String, String>
     }
     let ctx = CellCtx { overallocated: &|_| false, others_on: None };
     let source = field.cell(p, *first, &ctx);
+    if source.read_only {
+        // Its empty cell would clear every row below (a summary's Focused estimate, say).
+        return Err(format!("The first selected row has no {title} of its own to fill down: start from a row that does."));
+    }
     let text = source.edit_text.unwrap_or(source.text);
     // Cells that are calculated for some tasks (a summary's duration) are left as they are.
     let targets: Vec<TaskId> =

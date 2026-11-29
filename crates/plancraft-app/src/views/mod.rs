@@ -80,7 +80,9 @@ fn matches_filter(p: &Project, t: &Task, f: TaskFilter) -> bool {
         TaskFilter::Milestones => t.is_milestone(),
         TaskFilter::Late => columns::is_late(p, t),
         TaskFilter::Summary => t.sched.is_summary,
-        TaskFilter::Unassigned => !t.sched.is_summary && !t.is_milestone() && p.assignments_for_task(t.id).next().is_none(),
+        TaskFilter::Unassigned => {
+            !t.sched.is_summary && !t.is_milestone() && t.buffer.is_none() && p.assignments_for_task(t.id).next().is_none()
+        }
         // Inactive tasks are left out, as Late leaves them out: nothing to act on.
         TaskFilter::InProgress => {
             t.active && !done(t) && (t.actual_start.is_some() || t.percent_complete > 0 || t.sched.percent_complete > 0.0)

@@ -103,7 +103,8 @@ impl Project {
 
     /// Whether the task at `idx` has a card: shown on the board and not a summary task.
     pub fn on_board(&self, idx: usize) -> bool {
-        self.tasks.get(idx).is_some_and(|t| t.show_on_board) && !self.has_children(idx)
+        // A Critical Chain buffer is no work to move along the board.
+        self.tasks.get(idx).is_some_and(|t| t.show_on_board && t.buffer.is_none()) && !self.has_children(idx)
     }
 
     /// The board: each column with the rows of its cards, in outline order.

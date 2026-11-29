@@ -666,3 +666,70 @@ fn project_xml_says_what_it_leaves_out() {
     let (_, notes) = plancraft_core::mspdi::to_xml(&p);
     assert!(notes.iter().any(|n| n.contains("Critical Chain mode")), "{notes:?}");
 }
+
+#[test]
+fn estimates_can_be_filled_in_from_durations() {
+    let mut p = project();
+    let a = p.add_task("A", None);
+    p.set_duration(a, 4 * DAY, false).unwrap();
+    let b = task(&mut p, "B", 1, 3);
+    let m = milestone(&mut p, "M");
+    let manual = p.add_task("Manual", None);
+    p.set_duration(manual, 2 * DAY, false).unwrap();
+    p.set_schedule_mode(&[manual], ScheduleMode::Manual).unwrap();
+    recalculate(&mut p);
+    assert_eq!(p.fill_chain_estimates(50), 1, "only A has none and takes one");
+    assert_eq!((p.task(a).unwrap().focused_duration, p.task(a).unwrap().safe_duration), (Some(2 * DAY), Some(4 * DAY)));
+    assert_eq!(p.task(b).unwrap().focused_duration, Some(DAY), "an estimate given is kept");
+    assert!(p.task(m).unwrap().focused_duration.is_none() && p.task(manual).unwrap().focused_duration.is_none());
+
+    // A safe estimate given is kept, and the focused one never exceeds it; 0 counts as 1% and
+    // more than 100 as 100%; started and elapsed tasks take none.
+    let mut p = project();
+    let kept = p.add_task("Kept", None);
+    p.set_duration(kept, 4 * DAY, false).unwrap();
+    p.set_chain_estimates(kept, None, Some(DAY)).unwrap();
+    let whole = p.add_task("Whole", None);
+    p.set_duration(whole, 2 * DAY, false).unwrap();
+    let elapsed = p.add_task("Elapsed", None);
+    p.set_typed_duration(elapsed, TypedDuration { minutes: 3 * 24 * 60, estimated: false, elapsed: true }).unwrap();
+    let started = p.add_task("Started", None);
+    p.set_duration(started, 2 * DAY, false).unwrap();
+    p.set_percent_complete(started, 50).unwrap();
+    recalculate(&mut p);
+    assert_eq!(p.fill_chain_estimates(200), 2);
+    assert_eq!((p.task(kept).unwrap().focused_duration, p.task(kept).unwrap().safe_duration), (Some(DAY), Some(DAY)));
+    assert_eq!(p.task(whole).unwrap().focused_duration, Some(2 * DAY));
+    assert!(p.task(elapsed).unwrap().focused_duration.is_none() && p.task(started).unwrap().focused_duration.is_none());
+    p.set_chain_estimates(whole, None, None).unwrap();
+    assert_eq!(p.fill_chain_estimates(0), 1);
+    assert_eq!(p.task(whole).unwrap().focused_duration, Some(2 * DAY / 100));
+}
+
+/// Regression: with the mode on, a task's duration is its focused one; filling in an estimate
+/// cleared meanwhile went by that instead of the duration it had.
+#[test]
+fn filling_in_while_it_is_on_goes_by_the_duration_a_task_had() {
+    let Worked { mut p, b, .. } = worked();
+    p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    assert_eq!(p.task(b).unwrap().duration, 6 * DAY);
+    p.set_chain_estimates(b, None, None).unwrap();
+    assert_eq!(p.fill_chain_estimates(50), 1);
+    assert_eq!((p.task(b).unwrap().focused_duration, p.task(b).unwrap().safe_duration), (Some(5 * DAY), Some(10 * DAY)));
+}
+
+#[test]
+fn in_the_mode_the_critical_tasks_are_the_chain_and_buffers_have_no_card() {
+    let Worked { mut p, a, b, c, dd, .. } = worked();
+    let r = p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    for id in [a, b, dd] {
+        assert!(p.task(id).unwrap().sched.critical);
+    }
+    assert!(!p.task(c).unwrap().sched.critical, "C has no slack left (as late as possible) but is not on the chain");
+    for b in &r.buffers {
+        let i = p.task_index(b.id).unwrap();
+        assert!(!p.on_board(i), "a buffer is no card on the Task Board");
+    }
+    p.disable_critical_chain().unwrap();
+    assert!(p.task(c).unwrap().sched.critical == (p.task(c).unwrap().sched.total_slack <= p.settings.critical_slack));
+}

@@ -37,6 +37,10 @@ pub struct MenuInfo {
     pub resource_selected: bool,
     pub mcp_running: bool,
     pub mcp_url: Option<String>,
+    /// Critical Chain mode is on for the active plan (its button shows as pressed).
+    pub chain_on: bool,
+    /// The active plan uses Critical Chain (on, or with estimates): its table is offered.
+    pub chain_used: bool,
     /// Whether the Undo History window is open (the History button shows as pressed).
     pub history_open: bool,
     /// Fields offered for sorting and grouping: (key, title), the table's columns first.
@@ -443,6 +447,19 @@ fn toolbar(ui: &mut Ui, st: &mut UiState, info: &MenuInfo, settings: &AppSetting
             );
             b(ui, "✖", None, "Clear a baseline or an interim plan", doc, Command::ClearBaseline);
             sep(ui);
+            if button(
+                ui,
+                "🛡",
+                Some("Critical Chain"),
+                "Critical Chain scheduling: focused estimates, with the safety pooled into buffers (off unless you turn it on)",
+                doc,
+                info.chain_on,
+            )
+            .clicked()
+            {
+                push(Command::CriticalChain);
+            }
+            sep(ui);
             if button(ui, "⚡", Some("AI Agents"), "Built-in MCP server for AI agents", true, info.mcp_running).clicked() {
                 push(Command::McpPanel);
             }
@@ -494,7 +511,8 @@ fn toolbar(ui: &mut Ui, st: &mut UiState, info: &MenuInfo, settings: &AppSetting
             });
             combo_label(ui, "Table");
             egui::ComboBox::from_id_salt("tb_table").width(100.0).selected_text(st.table.label()).show_ui(ui, |ui| {
-                for t in TaskTable::ALL {
+                // The Critical Chain table only while the plan uses Critical Chain.
+                for t in TaskTable::ALL.into_iter().filter(|t| *t != TaskTable::CriticalChain || info.chain_used || st.table == *t) {
                     if ui.selectable_label(st.table == t, t.label()).clicked() {
                         push(Command::Table(t));
                     }
@@ -627,7 +645,13 @@ fn toolbar(ui: &mut Ui, st: &mut UiState, info: &MenuInfo, settings: &AppSetting
                 toggle(ui, "☰", "Project Summary", "Show the project summary bar", &mut g.show_project_summary);
                 return;
             }
-            toggle(ui, "⚠", "Critical Path", "Highlight critical tasks", &mut g.show_critical);
+            // In Critical Chain mode the critical tasks are the critical chain's.
+            let (critical, tip) = if info.chain_on {
+                ("Critical Chain", "Highlight the critical chain")
+            } else {
+                ("Critical Path", "Highlight critical tasks")
+            };
+            toggle(ui, "⚠", critical, tip, &mut g.show_critical);
             toggle(ui, "⌛", "Slack", "Show total slack after each task", &mut g.show_slack);
             toggle(ui, "📏", "Baseline", "Show baseline bars (the Tracking Gantt always does)", &mut g.show_baseline);
             egui::ComboBox::from_id_salt("tb_baseline_slot")

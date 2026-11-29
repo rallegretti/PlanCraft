@@ -23,7 +23,7 @@ pub enum Field {
 }
 
 /// Built-in columns and their keys (as saved in table layouts). Keys never change.
-const BUILTIN: [(TaskCol, &str); 55] = [
+const BUILTIN: [(TaskCol, &str); 57] = [
     (TaskCol::Indicators, "indicators"),
     (TaskCol::Mode, "mode"),
     (TaskCol::Wbs, "wbs"),
@@ -79,6 +79,8 @@ const BUILTIN: [(TaskCol, &str); 55] = [
     (TaskCol::Recurring, "recurring"),
     (TaskCol::BoardStatus, "board_status"),
     (TaskCol::ShowOnBoard, "show_on_board"),
+    (TaskCol::FocusedDuration, "focused_duration"),
+    (TaskCol::SafeDuration, "safe_duration"),
 ];
 
 /// A value to sort or group by. Empty values sort after everything else.
@@ -265,6 +267,8 @@ impl Field {
                 .and_then(|c| p.board_columns.iter().position(|b| b.id == c))
                 .map_or(SortKey::Missing, |k| num(k as f64)),
             ExpectedWork => t.estimate.map_or(SortKey::Missing, |e| mins(e.expected_work(&p.settings))),
+            FocusedDuration => t.focused_duration.map_or(SortKey::Missing, mins),
+            SafeDuration => t.safe_duration.map_or(SortKey::Missing, mins),
             _ => {
                 let none = |_: TaskId| false;
                 let text = columns::cell(*col, p, idx, &CellCtx { overallocated: &none, others_on: None }).text;
@@ -340,12 +344,20 @@ pub fn sort_choices(p: &Project, table: TaskTable) -> Vec<(String, String)> {
     list.into_iter().filter(|f| *f != Field::Builtin(TaskCol::Indicators)).map(|f| (f.key(), f.title(p))).collect()
 }
 
-/// Every field a column can show: the built-in columns, the numbered baselines and interim plans,
-/// then the custom fields.
+/// Whether a plan uses Critical Chain (the mode is on, or a task has an estimate for it): its
+/// columns and table are offered only then.
+pub fn uses_critical_chain(p: &Project) -> bool {
+    p.ccpm.is_some() || p.tasks.iter().any(|t| t.focused_duration.is_some() || t.safe_duration.is_some())
+}
+
+/// Every field a column can show: the built-in columns (Critical Chain's while the plan uses it),
+/// the numbered baselines and interim plans, then the custom fields.
 pub fn all_fields(p: &Project) -> Vec<Field> {
+    let chain = uses_critical_chain(p);
     BUILTIN
         .iter()
         .map(|(c, _)| *c)
+        .filter(|c| chain || !matches!(c, TaskCol::FocusedDuration | TaskCol::SafeDuration))
         .chain(generated())
         .map(Field::Builtin)
         .chain(p.custom_fields.iter().map(|f| Field::Custom(f.id)))
@@ -387,6 +399,47 @@ mod tests {
         }
         assert_eq!(Field::from_key(&p, "finish10"), Some(Field::Builtin(TaskCol::Interim(10, true))));
         assert!(Field::from_key(&p, "nonsense").is_none());
+    }
+
+    #[test]
+    fn critical_chain_columns_are_offered_only_when_the_plan_uses_it() {
+        let mut p = plancraft_core::sample::demo_project(plancraft_core::dates::ymd(2026, 10, 19).unwrap());
+        let focused = Field::Builtin(TaskCol::FocusedDuration);
+        assert!(!uses_critical_chain(&p) && !all_fields(&p).contains(&focused));
+        let id = p.tasks.iter().find(|t| !t.sched.is_summary && !t.is_milestone()).unwrap().id;
+        focused.commit(&mut p, id, "2d").unwrap();
+        assert!(uses_critical_chain(&p) && all_fields(&p).contains(&focused));
+        assert_eq!(p.task(id).unwrap().focused_duration, Some(960));
+        // Safe shorter than focused is refused; empty clears.
+        let safe = Field::Builtin(TaskCol::SafeDuration);
+        assert!(safe.commit(&mut p, id, "1d").is_err());
+        safe.commit(&mut p, id, "4d").unwrap();
+        assert_eq!(p.task(id).unwrap().safe_duration, Some(1920));
+        assert!(focused.commit(&mut p, id, "soon").is_err());
+        focused.commit(&mut p, id, "").unwrap();
+        assert_eq!(p.task(id).unwrap().focused_duration, None);
+        assert_eq!(Field::from_key(&p, "focused_duration"), Some(focused));
+    }
+
+    /// Regression: clearing Focused over a selection that held a buffer failed for all rows, and
+    /// a summary took a value no one could see.
+    #[test]
+    fn estimates_on_rows_without_them_clear_quietly_and_refuse_values() {
+        let mut p = plancraft_core::sample::demo_project(plancraft_core::dates::ymd(2026, 10, 19).unwrap());
+        p.fill_chain_estimates(50);
+        p.enable_critical_chain(Default::default()).unwrap();
+        let focused = Field::Builtin(TaskCol::FocusedDuration);
+        let buffer = p.tasks.iter().find(|t| t.buffer.is_some()).unwrap().id;
+        let summary = p.tasks.iter().find(|t| t.sched.is_summary).unwrap().id;
+        let leaf = p.tasks.iter().find(|t| plancraft_core::ccpm::takes_estimate(t)).unwrap().id;
+        for id in [leaf, buffer, summary] {
+            focused.commit(&mut p, id, "").unwrap();
+        }
+        assert_eq!(p.task(leaf).unwrap().focused_duration, None, "the leaf is cleared");
+        for id in [buffer, summary] {
+            assert!(focused.commit(&mut p, id, "1d").is_err());
+            assert_eq!(p.task(id).unwrap().focused_duration, None);
+        }
     }
 
     #[test]

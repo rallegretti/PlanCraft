@@ -492,6 +492,8 @@ pub fn show(ui: &mut Ui, rect: Rect, g: &mut GanttState, scroll_y: &mut f32, inp
             let manual = t.mode == ScheduleMode::Manual;
             let (fill, edge) = if !t.active {
                 (theme::pal().BAR_INACTIVE, theme::pal().BAR_BASELINE)
+            } else if t.buffer.is_some() {
+                (theme::pal().BAR_BUFFER, theme::pal().BAR_BUFFER_EDGE)
             } else if critical {
                 (theme::pal().BAR_CRITICAL, theme::pal().BAR_CRITICAL_EDGE)
             } else if manual {
@@ -524,6 +526,16 @@ pub fn show(ui: &mut Ui, rect: Rect, g: &mut GanttState, scroll_y: &mut f32, inp
                 }
             } else {
                 bp.rect_filled(bar_rect, 2.0, fill);
+                if t.buffer.is_some() {
+                    // A buffer: stripes across its visible part.
+                    let clip = bp.clip_rect().intersect(bar_rect);
+                    let striped = bp.with_clip_rect(clip);
+                    let (h, mut x) = (bar_rect.height(), clip.left() - bar_rect.height() - (clip.left() - bar_rect.left()).rem_euclid(6.0));
+                    while x < clip.right() {
+                        striped.line_segment([pos2(x, bar_rect.bottom()), pos2(x + h, bar_rect.top())], Stroke::new(1.0, edge));
+                        x += 6.0;
+                    }
+                }
                 bp.rect_stroke(bar_rect, 2.0, Stroke::new(1.0, edge), StrokeKind::Inside);
             }
             if manual {
@@ -556,12 +568,12 @@ pub fn show(ui: &mut Ui, rect: Rect, g: &mut GanttState, scroll_y: &mut f32, inp
                 let sx = g.x_of(chart_left, lf);
                 bp.hline(x1..=sx, yc + BAR_H / 2.0 + 2.0, Stroke::new(1.5, theme::pal().BAR_SLACK));
             }
-            if t.deadline.is_some_and(|dl| t.sched.finish.is_some_and(|f| f > dl)) {
+            if t.buffer.is_none() && t.deadline.is_some_and(|dl| t.sched.finish.is_some_and(|f| f > dl)) {
                 bp.text(pos2(x1 + 3.0, yc - 8.0), Align2::LEFT_CENTER, "⚠", FontId::proportional(10.0), theme::pal().ERROR);
             }
         }
-        // Deadline marker.
-        if let Some(dl) = t.deadline {
+        // Deadline marker (a feeding buffer's deadline is only where it joins the chain).
+        if let Some(dl) = t.deadline.filter(|_| t.buffer.is_none()) {
             let xd = g.x_of(chart_left, dl);
             bp.add(Shape::convex_polygon(
                 vec![pos2(xd, yc - 6.0), pos2(xd + 5.0, yc - 6.0), pos2(xd, yc - 1.0)],
@@ -570,9 +582,12 @@ pub fn show(ui: &mut Ui, rect: Rect, g: &mut GanttState, scroll_y: &mut f32, inp
             ));
             bp.vline(xd, (yc - 6.0)..=(yc + 6.0), Stroke::new(1.0, theme::pal().DEADLINE));
         }
-        // Resource names to the right.
+        // Resource names to the right (a buffer's kind and size: it has no resources).
         if g.show_resource_names && !summary && !t.is_milestone() {
-            let names = p.format_resource_names(t.id);
+            let names = match &t.buffer {
+                Some(b) => format!("{} {}", b.kind.label(), p.format_duration(t.duration, false)),
+                None => p.format_resource_names(t.id),
+            };
             if !names.is_empty() {
                 bp.text(
                     pos2(x1 + 6.0, yc),
@@ -881,7 +896,11 @@ pub fn show(ui: &mut Ui, rect: Rect, g: &mut GanttState, scroll_y: &mut f32, inp
             if !res.is_empty() {
                 text += &format!("\nResources: {res}");
             }
-            if t.sched.critical {
+            if let Some(b) = &t.buffer {
+                text += &format!("\n{}", crate::columns::buffer_text(p, t, b));
+            } else if t.sched.critical && p.ccpm.is_some() {
+                text += "\nOn the critical chain";
+            } else if t.sched.critical {
                 text += "\nOn the critical path";
             }
             if t.is_milestone() && !t.deliverable.is_empty() {

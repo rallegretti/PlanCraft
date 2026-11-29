@@ -235,6 +235,11 @@ fn paste_tasks(p: &mut Project, clip: &[Task], source: Option<&ClipSource>, at: 
     for (k, (t, id)) in clip.iter().zip(&ids).enumerate() {
         let mut nt = t.clone();
         nt.id = *id;
+        // A pasted Critical Chain buffer is an ordinary task: buffers belong to the mode, which
+        // makes and takes away its own.
+        if nt.buffer.take().is_some() {
+            nt.show_on_board = true;
+        }
         let mut remap = |r: TaskRef| match r {
             TaskRef::Local(old) => new_id.get(&old).map(|n| TaskRef::Local(*n)),
             TaskRef::External { project, .. } if p.external(project).is_some() => Some(r),
@@ -1452,6 +1457,9 @@ impl PlanCraftApp {
             Command::UpdateProject => {
                 self.dialogs.update_project = Some(Bound::new(doc, dialogs::update_project::UpdateProject::new(&doc.project, sel.clone())));
             }
+            Command::CriticalChain => {
+                self.dialogs.critical_chain = Some(Bound::new(doc, dialogs::critical_chain::CriticalChain::new(&doc.project)));
+            }
             Command::ToggleActive => {
                 if !sel.is_empty() {
                     let r = doc.edit("Inactivate Task", |p| {
@@ -1792,6 +1800,8 @@ impl PlanCraftApp {
             resource_selected: !self.st.sel.resources.is_empty(),
             mcp_running: self.mcp.running(),
             mcp_url: self.mcp.url(),
+            chain_on: doc.is_some_and(|d| d.project.ccpm.is_some()),
+            chain_used: doc.is_some_and(|d| crate::fields::uses_critical_chain(&d.project)),
             history_open: self.dialogs.history,
             fields,
             sort,
@@ -2297,6 +2307,25 @@ impl PlanCraftApp {
                     "ExportCsv" => Command::ExportCsv(plancraft_core::tabular::CsvTable::Tasks),
                     "Print" => Command::Print,
                     "UpdateProject" => Command::UpdateProject,
+                    "CriticalChain" => Command::CriticalChain,
+                    // Critical Chain on with estimates filled in (half of each duration focused),
+                    // in the Critical Chain table: buffers to look at.
+                    "ChainOn" => {
+                        let on = lock(&self.ws).active_doc_mut().map(|doc| {
+                            doc.try_edit("Critical Chain", ChangeSource::User, |p| {
+                                p.fill_chain_estimates(50);
+                                p.enable_critical_chain(Default::default())
+                            })
+                        });
+                        match on {
+                            Some(Ok(_)) => {
+                                self.st.table = crate::columns::TaskTable::CriticalChain;
+                                self.st.gantt.show_critical = true;
+                            }
+                            other => eprintln!("ChainOn: {other:?}"),
+                        }
+                        continue;
+                    }
                     "SetBaseline" => Command::SetBaseline,
                     "RecurringTask" => Command::RecurringTask,
                     "ClearBaseline" => Command::ClearBaseline,
@@ -2877,6 +2906,13 @@ impl PlanCraftApp {
         {
             self.st.gantt.split_mode = false;
         }
+        // The Critical Chain table belongs to plans using Critical Chain: one that doesn't (another
+        // plan on screen, or the mode undone or turned off) goes back to Entry.
+        if self.st.table == crate::columns::TaskTable::CriticalChain
+            && !ws.active_doc().is_some_and(|d| crate::fields::uses_critical_chain(&d.project))
+        {
+            self.st.table = crate::columns::TaskTable::Entry;
+        }
         // A document opened or activated elsewhere (e.g. by an agent) becomes the view.
         let active = ws.active_doc().map(|d| d.handle);
         if active != self.last_active {
@@ -3054,6 +3090,11 @@ impl PlanCraftApp {
             let st = &mut self.st;
             dialogs::show_bound(&mut self.dialogs.external, &mut ws, |d, doc| d.show(&ctx, doc, st));
             dialogs::show_bound(&mut self.dialogs.update_project, &mut ws, |d, doc| d.show(&ctx, doc, st));
+            let active = ws.active_doc().map(|d| d.handle);
+            dialogs::show_bound(&mut self.dialogs.critical_chain, &mut ws, |d, doc| {
+                let on_screen = active == Some(doc.handle);
+                d.show(&ctx, doc, st, on_screen)
+            });
             dialogs::show_bound(&mut self.dialogs.set_baseline, &mut ws, |d, doc| d.show(&ctx, doc, st));
             dialogs::show_bound(&mut self.dialogs.clear_baseline, &mut ws, |d, doc| d.show(&ctx, doc, st));
             dialogs::show_bound(&mut self.dialogs.recurring, &mut ws, |d, doc| d.show(&ctx, doc, st));
@@ -4389,6 +4430,115 @@ mod ui_tests {
         assert!(d.geometry.box_w < 60.0, "IDs only: small boxes");
         let critical_on_top = d.nodes.iter().filter(|n| n.row == 0).all(|n| p.tasks[n.task].sched.critical);
         assert!(critical_on_top, "Critical First: the top row is the critical path");
+    }
+
+    #[test]
+    fn critical_chain_window_fills_estimates_turns_on_and_off() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = harness();
+        let ctx = h.ctx.clone();
+        let before = {
+            let ws = h.state().ws.lock().unwrap();
+            ws.active_doc().unwrap().project.tasks.iter().map(|t| (t.id, t.duration)).collect::<Vec<_>>()
+        };
+        h.state_mut().exec(&ctx, Command::CriticalChain);
+        h.run_steps(2);
+        h.get_by_label("Fill In").click();
+        h.run_steps(2);
+        h.get_by_label("  Turn On  ").click();
+        h.run_steps(3);
+        {
+            let ws = h.state().ws.lock().unwrap();
+            let p = &ws.active_doc().unwrap().project;
+            let r = plancraft_core::ccpm::report(p).expect("the mode is on");
+            assert!(!r.critical_chain.is_empty() && !r.buffers.is_empty(), "{r:?}");
+            assert!(r.committed_finish >= r.focused_finish);
+        }
+        assert_eq!(h.state().st.table, crate::columns::TaskTable::CriticalChain, "the Critical Chain table is shown");
+        assert!(h.state().st.gantt.show_critical, "the chain shows as critical");
+        assert!(h.state().dialogs.critical_chain.is_some(), "the window stays open to show where the plan stands");
+        h.get_by_label("Turn Off").click();
+        h.run_steps(3);
+        let ws = h.state().ws.lock().unwrap();
+        let p = &ws.active_doc().unwrap().project;
+        assert!(p.ccpm.is_none() && p.tasks.iter().all(|t| t.buffer.is_none()));
+        assert_eq!(p.tasks.iter().map(|t| (t.id, t.duration)).collect::<Vec<_>>(), before, "durations are back");
+        drop(ws);
+        assert_eq!(h.state().st.table, crate::columns::TaskTable::Entry);
+    }
+
+    /// Regression: copied buffer rows kept their buffer mark, so pasting them where the mode was
+    /// off was refused, and where it was on made a buffer the mode did not know.
+    #[test]
+    fn pasted_critical_chain_buffers_are_plain_tasks() {
+        let mut h = harness();
+        let ctx = h.ctx.clone();
+        let (buffer, task, n) = {
+            let mut ws = h.state().ws.lock().unwrap();
+            let doc = ws.active_doc_mut().unwrap();
+            doc.edit_msg("on", |p| {
+                p.fill_chain_estimates(50);
+                p.enable_critical_chain(Default::default()).map_err(|e| e.to_string())
+            })
+            .unwrap();
+            let p = &doc.project;
+            let buffer = p.tasks.iter().find(|t| t.buffer.is_some()).unwrap().id;
+            let task = p.tasks.iter().find(|t| !t.sched.is_summary && t.buffer.is_none()).unwrap().id;
+            (buffer, task, p.tasks.len())
+        };
+        h.state_mut().st.sel.tasks = [buffer, task].into_iter().collect();
+        h.state_mut().exec(&ctx, Command::Copy);
+        h.state_mut().st.sel = Default::default();
+        h.state_mut().exec(&ctx, Command::Paste);
+        h.run_steps(2);
+        let buffers = |h: &Harness<'static, PlanCraftApp>| {
+            let ws = h.state().ws.lock().unwrap();
+            let p = &ws.active_doc().unwrap().project;
+            (p.tasks.len(), p.tasks.iter().filter(|t| t.buffer.is_some()).count(), plancraft_core::ccpm::report(p).map(|r| r.buffers.len()))
+        };
+        let (len, marked, reported) = buffers(&h);
+        assert_eq!(len, n + 2, "both rows pasted");
+        assert_eq!(Some(marked), reported, "the mode knows every buffer row");
+        // With the mode off, the paste is not refused.
+        {
+            let mut ws = h.state().ws.lock().unwrap();
+            ws.active_doc_mut().unwrap().edit_msg("off", |p| p.disable_critical_chain().map_err(|e| e.to_string())).unwrap();
+        }
+        h.state_mut().exec(&ctx, Command::Paste);
+        h.run_steps(2);
+        let (len_after, marked, _) = buffers(&h);
+        assert_eq!(marked, 0);
+        assert!(len_after > n, "pasted with the mode off");
+    }
+
+    /// Regression: Fill Down from a summary's empty (read-only) Focused cell cleared every
+    /// estimate below it.
+    #[test]
+    fn fill_down_does_not_start_from_a_row_without_its_own_value() {
+        let mut h = harness();
+        let (ids, col) = {
+            let mut ws = h.state().ws.lock().unwrap();
+            let doc = ws.active_doc_mut().unwrap();
+            doc.edit_msg("estimates", |p| Ok(p.fill_chain_estimates(50))).unwrap();
+            let p = &doc.project;
+            let summary = p.tasks.iter().position(|t| t.sched.is_summary).unwrap();
+            let ids: Vec<TaskId> = p.tasks[summary..summary + 3].iter().map(|t| t.id).collect();
+            let shown = crate::fields::table_fields(p, crate::columns::TaskTable::CriticalChain);
+            (ids, shown.iter().position(|f| f.key() == "focused_duration").unwrap())
+        };
+        h.state_mut().st.table = crate::columns::TaskTable::CriticalChain;
+        h.state_mut().st.sel.tasks = ids.iter().copied().collect();
+        h.state_mut().st.task_grid.cursor = Some((0, col));
+        let before: Vec<Option<Minutes>> = {
+            let ws = h.state().ws.lock().unwrap();
+            ids.iter().map(|id| ws.active_doc().unwrap().project.task(*id).unwrap().focused_duration).collect()
+        };
+        let r = h.state_mut().with_doc(dialogs::find::fill_down).unwrap();
+        assert!(r.is_err_and(|e| e.contains("no Focused of its own")));
+        let ws = h.state().ws.lock().unwrap();
+        let after: Vec<Option<Minutes>> =
+            ids.iter().map(|id| ws.active_doc().unwrap().project.task(*id).unwrap().focused_duration).collect();
+        assert_eq!(before, after);
     }
 
     #[test]

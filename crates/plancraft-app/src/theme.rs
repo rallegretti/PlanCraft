@@ -54,6 +54,9 @@ pub struct Palette {
     /// Bars of Baseline, Baseline1 … Baseline10 in the Multiple Baselines Gantt.
     pub BASELINE_SERIES: [Color32; 11],
     pub BAR_SLACK: Color32,
+    /// Critical Chain buffer bars: fill and edge (stripes).
+    pub BAR_BUFFER: Color32,
+    pub BAR_BUFFER_EDGE: Color32,
     pub BAR_INACTIVE: Color32,
     pub BAR_COMPLETE: Color32,
     pub MILESTONE: Color32,
@@ -132,6 +135,8 @@ pub const LIGHT: Palette = Palette {
         rgb(0x4A, 0x55, 0x6A),
     ],
     BAR_SLACK: rgb(0x2C, 0x9C, 0x8F),
+    BAR_BUFFER: rgb(0xF7, 0xDD, 0xA6),
+    BAR_BUFFER_EDGE: rgb(0xB9, 0x7A, 0x12),
     BAR_INACTIVE: rgb(0xE6, 0xE8, 0xEC),
     BAR_COMPLETE: rgb(0x8F, 0xA3, 0xC8),
     MILESTONE: rgb(0x1B, 0x3A, 0x8C),
@@ -207,6 +212,8 @@ pub const DARK: Palette = Palette {
         rgb(0xA8, 0xB2, 0xC6),
     ],
     BAR_SLACK: rgb(0x3F, 0xB8, 0xA8),
+    BAR_BUFFER: rgb(0x6B, 0x52, 0x22),
+    BAR_BUFFER_EDGE: rgb(0xE8, 0xB0, 0x4A),
     BAR_INACTIVE: rgb(0x33, 0x37, 0x42),
     BAR_COMPLETE: rgb(0x5A, 0x6B, 0x8E),
     MILESTONE: rgb(0x86, 0xA8, 0xEC),

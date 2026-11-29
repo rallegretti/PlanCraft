@@ -594,6 +594,7 @@ enum Op {
     /// Critical Chain on: method, percent, minimum buffer, whole days, milestone buffers, level.
     ChainOn(u8, u16, i64, bool, bool, bool),
     ChainOff,
+    ChainFill(u8),
 }
 
 fn edit_op() -> impl Strategy<Value = Op> {
@@ -681,6 +682,7 @@ fn edit_op() -> impl Strategy<Value = Op> {
         (any::<u8>(), any::<u16>(), big(), any::<bool>(), any::<bool>(), any::<bool>())
             .prop_map(|(m, pc, min, w, ms, l)| Op::ChainOn(m, pc, min, w, ms, l)),
         Just(Op::ChainOff),
+        any::<u8>().prop_map(Op::ChainFill),
     ]
 }
 
@@ -876,6 +878,9 @@ fn apply(p: &mut Project, op: &Op) -> PlanResult<()> {
             p.enable_critical_chain(CcpmSettings { method, percent, min_buffer, whole_days, milestone_buffers, level })?;
         }
         Op::ChainOff => p.disable_critical_chain()?,
+        Op::ChainFill(percent) => {
+            p.fill_chain_estimates(percent);
+        }
     }
     Ok(())
 }

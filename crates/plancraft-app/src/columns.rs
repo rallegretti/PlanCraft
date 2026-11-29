@@ -67,6 +67,10 @@ pub enum TaskCol {
     BoardStatus,
     /// Whether the task has a card on the Task Board.
     ShowOnBoard,
+    /// Critical Chain: the focused (aggressive) estimate.
+    FocusedDuration,
+    /// Critical Chain: the safe estimate (with the usual safety).
+    SafeDuration,
 }
 
 /// The values a baseline holds.
@@ -115,10 +119,12 @@ pub enum TaskTable {
     Variance,
     Summary,
     Details,
+    /// Critical Chain estimates (offered while the plan uses Critical Chain).
+    CriticalChain,
 }
 
 impl TaskTable {
-    pub const ALL: [TaskTable; 9] = [
+    pub const ALL: [TaskTable; 10] = [
         TaskTable::Entry,
         TaskTable::Schedule,
         TaskTable::Tracking,
@@ -128,6 +134,7 @@ impl TaskTable {
         TaskTable::Variance,
         TaskTable::Summary,
         TaskTable::Details,
+        TaskTable::CriticalChain,
     ];
 
     pub fn label(self) -> &'static str {
@@ -141,6 +148,7 @@ impl TaskTable {
             TaskTable::Variance => "Variance",
             TaskTable::Summary => "Summary",
             TaskTable::Details => "Details",
+            TaskTable::CriticalChain => "Critical Chain",
         }
     }
 
@@ -195,6 +203,9 @@ impl TaskTable {
             TaskTable::Summary => vec![Indicators, Wbs, Name, Duration, Start, Finish, PercentComplete, Cost, Work, Milestones],
             TaskTable::Details => {
                 vec![Indicators, UniqueId, Name, TaskType, Priority, EarlyStart, EarlyFinish, Predecessors, Successors, Deliverable, Notes]
+            }
+            TaskTable::CriticalChain => {
+                vec![Indicators, Name, Duration, FocusedDuration, SafeDuration, Start, Finish, Predecessors, Resources]
             }
         }
     }
@@ -266,6 +277,8 @@ impl TaskCol {
                 ColumnDef::new("Board Status", 110.0).choice(&names)
             }
             ShowOnBoard => ColumnDef::new("Show on Board", 92.0).center().choice(&["Yes", "No"]),
+            FocusedDuration => ColumnDef::new("Focused", 76.0).right(),
+            SafeDuration => ColumnDef::new("Safe", 76.0).right(),
         }
     }
 }
@@ -292,7 +305,8 @@ pub fn indicators(
     }
     if !t.sched.warnings.is_empty() {
         v.push(("⚠".into(), theme::pal().ERROR, t.sched.warnings.join("\n")));
-    } else if t.deadline.is_some() {
+    } else if t.deadline.is_some() && t.buffer.is_none() {
+        // A feeding buffer's deadline is where it joins the chain: its own indicator says so.
         v.push(("⚑".into(), theme::pal().DEADLINE, format!("Deadline: {}", format::date(t.deadline))));
     }
     if t.constraint.kind.needs_date() {
@@ -316,6 +330,9 @@ pub fn indicators(
     if !t.active {
         v.push(("⏸".into(), theme::pal().TEXT_WEAK, "Inactive task".into()));
     }
+    if let Some(b) = &t.buffer {
+        v.insert(0, ("⏳".into(), theme::pal().BAR_BUFFER_EDGE, buffer_text(p, t, b)));
+    }
     if t.recurrence.is_some() {
         let n = p.task_index(t.id).map_or(0, |i| p.descendants_range(i).len());
         v.insert(0, ("🔁".into(), theme::pal().ACCENT_MID, format!("Recurring task with {n} occurrences")));
@@ -323,6 +340,21 @@ pub fn indicators(
     let _ = p;
     v.truncate(2);
     v
+}
+
+/// What a Critical Chain buffer row is, as a tooltip: its kind, what it protects, whose safety it
+/// holds and whether it had to be shorter.
+pub fn buffer_text(p: &Project, t: &Task, b: &plancraft_core::ccpm::Buffer) -> String {
+    let mut text = format!("{}: {}", b.kind.label(), p.format_duration(t.duration, false));
+    if let Some(name) = b.protects.and_then(|id| p.task(id)).map(|x| x.name.as_str()) {
+        text += &format!(" before '{name}'");
+    }
+    let n = b.chain.len();
+    text += &format!("\nHolds the safety of {n} task{} ({})", if n == 1 { "" } else { "s" }, b.method.label());
+    if b.shortened_by > 0 {
+        text += &format!("\n{} shorter than its chain calls for: there is no more room", p.format_duration(b.shortened_by, false));
+    }
+    text
 }
 
 pub struct CellCtx<'a> {
@@ -466,6 +498,14 @@ pub fn cell(col: TaskCol, p: &Project, idx: usize, ctx: &CellCtx) -> Cell {
         BoardStatus if summary => Cell::default(),
         BoardStatus => Cell::text(p.board_column_of(idx).and_then(|c| p.board_column(c)).map(|c| c.name.clone()).unwrap_or_default()),
         ShowOnBoard => Cell::text(if t.show_on_board { "Yes" } else { "No" }),
+        // Buffers and summaries have no estimates of their own.
+        FocusedDuration | SafeDuration if summary || t.buffer.is_some() || t.is_milestone() => {
+            Cell { read_only: true, ..Default::default() }
+        }
+        FocusedDuration | SafeDuration => {
+            let v = if col == FocusedDuration { t.focused_duration } else { t.safe_duration };
+            Cell::text(v.map(|m| p.format_duration(m, false)).unwrap_or_default())
+        }
     };
     if summary && col != Name && col != Indicators {
         c.bold = true;
@@ -666,6 +706,24 @@ pub fn commit(col: TaskCol, p: &mut Project, id: TaskId, text: &str) -> Result<(
                 Some((_, rest)) => format!("{text}\n{rest}"),
                 None => text.to_string(),
             };
+        }
+        // Summaries, milestones and buffers have none: clearing them (a selection spanning them)
+        // changes nothing; a value is refused.
+        FocusedDuration | SafeDuration if summary || p.task(id).is_some_and(|t| t.is_milestone() || t.buffer.is_some()) => {
+            if !text.trim().is_empty() {
+                return Err("summary tasks, milestones and buffers have no Critical Chain estimates".into());
+            }
+        }
+        FocusedDuration | SafeDuration => {
+            let typed = text.trim();
+            let value = if typed.is_empty() {
+                None
+            } else {
+                Some(p.parse_duration(typed).map(|(m, _)| m).ok_or_else(|| format!("'{typed}' is not a valid duration"))?)
+            };
+            let t = p.task(id).ok_or("task not found")?;
+            let (focused, safe) = if col == FocusedDuration { (value, t.safe_duration) } else { (t.focused_duration, value) };
+            p.set_chain_estimates(id, focused, safe).map_err(err)?;
         }
         _ => return Err("this field is calculated and cannot be edited".into()),
     }
