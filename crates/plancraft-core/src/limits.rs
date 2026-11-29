@@ -261,6 +261,9 @@ pub fn sanitize(p: &mut Project) -> Vec<String> {
             s.opt_datetime(&mut saved.constraint.date);
             s.opt_datetime(&mut saved.set_constraint.date);
         }
+        for h in &mut c.history {
+            s.date(&mut h.date);
+        }
     }
     let mode_on = p.ccpm.is_some();
     for t in &mut p.tasks {
@@ -563,6 +566,8 @@ impl Fixer {
         if let Some(b) = t.buffer.as_mut() {
             self.list(&mut b.chain, MAX_TASKS, "a Critical Chain buffer lists too many tasks");
             self.minutes(&mut b.shortened_by, "a Critical Chain buffer is out of range");
+            self.minutes(&mut b.planned_size, "a Critical Chain buffer is out of range");
+            self.opt_datetime(&mut b.planned_start);
         }
         self.opt_datetime(&mut t.constraint.date);
         self.opt_datetime(&mut t.deadline);

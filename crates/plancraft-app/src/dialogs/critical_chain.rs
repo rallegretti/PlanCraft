@@ -2,7 +2,7 @@
 //! the plan stands (Project ▸ Critical Chain). The mode is off unless a plan turns it on.
 
 use egui::{Context, RichText};
-use plancraft_core::ccpm::{self, BufferKind, BufferMethod, CcpmReport, CcpmSettings};
+use plancraft_core::ccpm::{self, BufferKind, BufferMethod, BufferPoint, BufferStatus, CcpmReport, CcpmSettings, Zone};
 use plancraft_core::prelude::*;
 use plancraft_core::workspace::Document;
 
@@ -100,7 +100,7 @@ impl CriticalChain {
         let settings = self.read_settings(&doc.project)?;
         let was_on = doc.project.ccpm.is_some();
         let fill = if estimate_counts(&doc.project).0 == 0 { Some(self.fill_share()?) } else { None };
-        let label = if was_on { "Update Critical Chain Buffers" } else { "Turn On Critical Chain" };
+        let label = if was_on { "Re-plan Critical Chain Buffers" } else { "Turn On Critical Chain" };
         let r = doc.edit_msg(label, |p| {
             if let Some(share) = fill {
                 p.fill_chain_estimates(share);
@@ -126,6 +126,24 @@ impl CriticalChain {
             st.table = TaskTable::Entry;
         }
         st.toast(ToastKind::Success, "Critical Chain is off: buffers removed, durations and constraints put back");
+        Ok(())
+    }
+
+    /// Updates the buffers' status as of the status date (today when none is set).
+    fn track(doc: &mut Document, st: &mut UiState) -> Result<(), String> {
+        let date = doc.project.status_date.unwrap_or_else(plancraft_core::dates::today);
+        let status = doc.edit_msg("Update Buffer Status", |p| p.track_buffers(date).map_err(|e| e.to_string()))?;
+        let worst = status.iter().map(|s| s.zone).max_by_key(|z| match z {
+            Zone::Green => 0,
+            Zone::Yellow => 1,
+            Zone::Red => 2,
+        });
+        let msg = match worst {
+            Some(Zone::Red) => format!("Buffer status as of {date}: a buffer needs action"),
+            Some(Zone::Yellow) => format!("Buffer status as of {date}: a buffer needs watching"),
+            _ => format!("Buffer status as of {date}: on track"),
+        };
+        st.toast(ToastKind::Info, msg);
         Ok(())
     }
 
@@ -157,92 +175,135 @@ impl CriticalChain {
             .show(ctx, |ui| {
                 ui.set_max_width(470.0);
                 let report = ccpm::report(&doc.project);
-                match &report {
-                    None => {
-                        ui.label(RichText::new("Critical Chain is off for this plan.").strong());
-                        ui.label(
-                            "Turning it on plans each task on its focused estimate and pools the padding taken out of the \
+                let on = report.is_some();
+                // The body scrolls on a short screen; the buttons stay in view.
+                let room = (ctx.content_rect().height() - 340.0).max(160.0);
+                egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
+                    match &report {
+                        None => {
+                            ui.label(RichText::new("Critical Chain is off for this plan.").strong());
+                            ui.label(
+                                "Turning it on plans each task on its focused estimate and pools the padding taken out of the \
                              tasks into buffers: one before the finish, and one where each other chain of tasks joins the \
                              critical chain. Turning it off puts the plan back as it was.",
-                        );
+                            );
+                        }
+                        Some(r) => status(ui, &doc.project, r),
                     }
-                    Some(r) => status(ui, &doc.project, r),
-                }
-                ui.add_space(6.0);
-                ui.separator();
-
-                // Estimates.
-                let (with, of) = estimate_counts(&doc.project);
-                ui.label(RichText::new("Estimates").strong());
-                ui.label(
-                    RichText::new(
-                        "Focused: the time a task takes with no padding (about even odds). \
+                    ui.add_space(6.0);
+                    ui.separator();
+                    if report.is_some() {
+                        let tracked = ccpm::buffer_status(&doc.project);
+                        ui.label(RichText::new("Buffer status").strong());
+                        status_table(ui, &doc.project, &tracked);
+                        let history = doc.project.ccpm.as_ref().map(|c| c.history.as_slice()).unwrap_or_default();
+                        fever_chart(ui, &doc.project, &tracked, history);
+                        ui.horizontal(|ui| {
+                            let date = doc.project.status_date.map_or_else(|| "today".to_string(), |d| d.to_string());
+                            if ui
+                                .button("Update Buffer Status")
+                                .on_hover_text(format!(
+                                    "As of {date}: each buffer gives up what its chain has used, so the dates it protects hold, \
+                                 and the status goes on the chart"
+                                ))
+                                .clicked()
+                            {
+                                self.error = Self::track(doc, st).err();
+                            }
+                            ui.label(RichText::new(format!("as of {date}")).small().color(weak));
+                        });
+                        ui.add_space(4.0);
+                        ui.separator();
+                    }
+                    egui::CollapsingHeader::new("Estimates and buffer settings").default_open(!on).show(ui, |ui| {
+                        // Estimates.
+                        let (with, of) = estimate_counts(&doc.project);
+                        ui.label(RichText::new("Estimates").strong());
+                        ui.label(
+                            RichText::new(
+                                "Focused: the time a task takes with no padding (about even odds). \
                          Safe: with the usual padding. A buffer holds part of the difference.",
-                    )
-                    .small()
-                    .color(weak),
-                );
-                ui.horizontal(|ui| {
-                    ui.label(format!("{with} of {of} tasks have a focused estimate."));
-                    // The table is offered once the plan uses Critical Chain (it has estimates).
-                    let offered = crate::fields::uses_critical_chain(&doc.project);
-                    if active
-                        && offered
-                        && st.table != TaskTable::CriticalChain
-                        && ui.link("Show them").on_hover_text("The Critical Chain table: Focused and Safe columns").clicked()
-                    {
-                        st.table = TaskTable::CriticalChain;
-                    }
-                });
-                ui.add_enabled_ui(with < of, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Focused =");
-                        ui.add(egui::TextEdit::singleline(&mut self.fill_percent).desired_width(36.0));
-                        ui.label(format!("% of the duration for the {} without one:", of.saturating_sub(with)));
-                        if ui.button("Fill In").on_hover_text("Safe: the task's duration").clicked() {
-                            self.error = self.fill(doc, st).err();
+                            )
+                            .small()
+                            .color(weak),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{with} of {of} tasks have a focused estimate."));
+                            // The table is offered once the plan uses Critical Chain (it has estimates).
+                            let offered = crate::fields::uses_critical_chain(&doc.project);
+                            if active
+                                && offered
+                                && st.table != TaskTable::CriticalChain
+                                && ui.link("Show them").on_hover_text("The Critical Chain table: Focused and Safe columns").clicked()
+                            {
+                                st.table = TaskTable::CriticalChain;
+                            }
+                        });
+                        ui.add_enabled_ui(with < of, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Focused =");
+                                ui.add(egui::TextEdit::singleline(&mut self.fill_percent).desired_width(36.0));
+                                ui.label(format!("% of the duration for the {} without one:", of.saturating_sub(with)));
+                                if ui.button("Fill In").on_hover_text("Safe: the task's duration").clicked() {
+                                    self.error = self.fill(doc, st).err();
+                                }
+                            });
+                        });
+                        if report.is_none() && with == 0 && of > 0 {
+                            ui.label(
+                                RichText::new("No task has a focused estimate yet: Turn On fills them in first, as above.")
+                                    .small()
+                                    .color(weak),
+                            );
+                        }
+                        ui.add_space(4.0);
+                        ui.separator();
+
+                        // Settings.
+                        ui.label(RichText::new("Buffers").strong());
+                        ui.radio_value(&mut self.settings.method, BufferMethod::CutAndPaste, "Half the chain's padding (cut and paste)");
+                        ui.radio_value(
+                            &mut self.settings.method,
+                            BufferMethod::RootSquareError,
+                            "Root square error (smaller for long chains)",
+                        );
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut self.settings.method, BufferMethod::Percent, "A percentage of the chain:");
+                            ui.add_enabled(
+                                self.settings.method == BufferMethod::Percent,
+                                egui::TextEdit::singleline(&mut self.percent).desired_width(44.0),
+                            );
+                            ui.label("%");
+                        });
+                        ui.checkbox(&mut self.settings.whole_days, "Round buffers up to whole days");
+                        ui.horizontal(|ui| {
+                            ui.label("Smallest buffer:");
+                            ui.add(egui::TextEdit::singleline(&mut self.min_buffer).desired_width(60.0).hint_text("none"));
+                        });
+                        ui.checkbox(&mut self.settings.milestone_buffers, "A buffer before each milestone on the critical chain");
+                        ui.checkbox(&mut self.settings.level, "Level resources first (the chain follows who waits for whom)");
+                        if on && (has_progress(&doc.project) || doc.project.ccpm.as_ref().is_some_and(|c| !c.history.is_empty())) {
+                            ui.label(
+                            RichText::new(
+                                "Re-planning sizes the buffers afresh: their status is tracked from then on, and the chart starts over.",
+                            )
+                            .small()
+                            .color(theme::pal().ERROR),
+                        );
                         }
                     });
                 });
-                if report.is_none() && with == 0 && of > 0 {
-                    ui.label(
-                        RichText::new("No task has a focused estimate yet: Turn On fills them in first, as above.").small().color(weak),
-                    );
-                }
-                ui.add_space(4.0);
-                ui.separator();
-
-                // Settings.
-                ui.label(RichText::new("Buffers").strong());
-                ui.radio_value(&mut self.settings.method, BufferMethod::CutAndPaste, "Half the chain's padding (cut and paste)");
-                ui.radio_value(&mut self.settings.method, BufferMethod::RootSquareError, "Root square error (smaller for long chains)");
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut self.settings.method, BufferMethod::Percent, "A percentage of the chain:");
-                    ui.add_enabled(
-                        self.settings.method == BufferMethod::Percent,
-                        egui::TextEdit::singleline(&mut self.percent).desired_width(44.0),
-                    );
-                    ui.label("%");
-                });
-                ui.checkbox(&mut self.settings.whole_days, "Round buffers up to whole days");
-                ui.horizontal(|ui| {
-                    ui.label("Smallest buffer:");
-                    ui.add(egui::TextEdit::singleline(&mut self.min_buffer).desired_width(60.0).hint_text("none"));
-                });
-                ui.checkbox(&mut self.settings.milestone_buffers, "A buffer before each milestone on the critical chain");
-                ui.checkbox(&mut self.settings.level, "Level resources first (the chain follows who waits for whom)");
 
                 if let Some(e) = &self.error {
                     ui.colored_label(theme::pal().ERROR, e);
                 }
                 ui.separator();
-                let on = report.is_some();
                 let row = egui::vec2(ui.available_width(), 24.0);
                 ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Close").clicked() {
                         close = true;
                     }
-                    let main = if on { "  Update Buffers  " } else { "  Turn On  " };
+                    let main = if on { "  Re-plan Buffers  " } else { "  Turn On  " };
                     let tip = if on {
                         "Work the chain and buffers out again with these settings"
                     } else {
@@ -308,6 +369,111 @@ fn status(ui: &mut egui::Ui, p: &Project, r: &CcpmReport) {
             ui.end_row();
         }
     });
+}
+
+/// Whether any task has progress (re-planning buffers then restarts their tracking).
+fn has_progress(p: &Project) -> bool {
+    p.tasks.iter().any(|t| t.percent_complete > 0 || t.actual_start.is_some())
+}
+
+/// A short name for a buffer: its kind, and what it protects.
+fn buffer_name(p: &Project, s: &BufferStatus) -> String {
+    let short = |n: &str| if n.chars().count() > 28 { format!("{}…", n.chars().take(27).collect::<String>()) } else { n.to_string() };
+    match (s.kind, s.protects.and_then(|id| p.task(id))) {
+        (BufferKind::Project, _) | (_, None) => s.kind.label().to_string(),
+        (_, Some(t)) => format!("{} ({})", s.kind.label(), short(&t.name)),
+    }
+}
+
+/// The colour of a zone (the status chips' colours).
+fn zone_color(z: Zone) -> egui::Color32 {
+    match z {
+        Zone::Green => theme::pal().CHIP_OK,
+        Zone::Yellow => theme::pal().CHIP_WARN,
+        Zone::Red => theme::pal().CHIP_ERROR,
+    }
+}
+
+/// Each buffer: how much of its chain is done, how much of it is used, and its zone.
+fn status_table(ui: &mut egui::Ui, p: &Project, status: &[BufferStatus]) {
+    egui::Grid::new("ccpm_buffers").num_columns(4).spacing([12.0, 3.0]).striped(true).show(ui, |ui| {
+        let weak = theme::pal().TEXT_WEAK;
+        for h in ["Buffer", "Chain done", "Buffer used", ""] {
+            ui.label(RichText::new(h).small().color(weak));
+        }
+        ui.end_row();
+        for s in status {
+            ui.label(buffer_name(p, s));
+            ui.label(format!("{:.0}%", s.complete_pct));
+            ui.label(format!("{:.0}% of {}", s.consumed_pct, p.format_duration(s.planned_size, false)));
+            let chip = egui::RichText::new(format!(" {} ", s.zone.label())).small().color(theme::pal().CHIP_TEXT);
+            ui.label(chip.background_color(zone_color(s.zone)));
+            ui.end_row();
+        }
+    });
+}
+
+/// The fever chart: buffer used against chain done, in green, yellow and red zones, with each
+/// buffer's trail of updates and where it stands now.
+fn fever_chart(ui: &mut egui::Ui, p: &Project, status: &[BufferStatus], history: &[BufferPoint]) {
+    use egui::{Align2, FontId, Pos2, Shape, Stroke, pos2, vec2};
+    let pal = theme::pal();
+    let width = ui.available_width().clamp(240.0, 460.0);
+    let (resp, painter) = ui.allocate_painter(vec2(width, 200.0), egui::Sense::hover());
+    let frame = resp.rect;
+    let plot = egui::Rect::from_min_max(frame.min + vec2(36.0, 6.0), frame.max - vec2(18.0, 32.0));
+    // Up to 100% used, or as far as a buffer has gone past it (to 200%).
+    let top = status.iter().map(|s| s.consumed_pct).chain(history.iter().map(|h| h.consumed)).fold(100.0f64, f64::max).min(200.0);
+    let at = |done: f64, used: f64| -> Pos2 {
+        let x = plot.left() + plot.width() * (done.clamp(0.0, 100.0) / 100.0) as f32;
+        let y = plot.bottom() - plot.height() * (used.clamp(0.0, top) / top) as f32;
+        pos2(x, y)
+    };
+    // The zones: below the yellow line green, up to the red line yellow, above it red.
+    let band = |low: &dyn Fn(f64) -> f64, high: &dyn Fn(f64) -> f64, color: egui::Color32| {
+        let steps = [0.0, 100.0];
+        let mut pts: Vec<Pos2> = steps.iter().map(|d| at(*d, low(*d))).collect();
+        pts.extend(steps.iter().rev().map(|d| at(*d, high(*d))));
+        painter.add(Shape::convex_polygon(pts, color.gamma_multiply(0.28), Stroke::NONE));
+    };
+    band(&|_| 0.0, &|d| 15.0 + 0.6 * d, zone_color(Zone::Green));
+    band(&|d| 15.0 + 0.6 * d, &|d| 30.0 + 0.7 * d, zone_color(Zone::Yellow));
+    band(&|d| 30.0 + 0.7 * d, &|_| top, zone_color(Zone::Red));
+    painter.rect_stroke(plot, 0.0, Stroke::new(1.0, pal.GRID_LINE_STRONG), egui::StrokeKind::Inside);
+    let small = FontId::proportional(10.0);
+    let mut used = vec![0.0, 50.0, 100.0];
+    if top > 150.0 {
+        used.push(top);
+    }
+    for v in used {
+        painter.text(pos2(plot.left() - 4.0, at(0.0, v).y), Align2::RIGHT_CENTER, format!("{v:.0}%"), small.clone(), pal.TEXT_WEAK);
+    }
+    for (v, align) in [(0.0, Align2::LEFT_TOP), (50.0, Align2::CENTER_TOP), (100.0, Align2::RIGHT_TOP)] {
+        painter.text(pos2(at(v, 0.0).x, plot.bottom() + 3.0), align, format!("{v:.0}%"), small.clone(), pal.TEXT_WEAK);
+    }
+    painter.text(pos2(plot.center().x, frame.bottom()), Align2::CENTER_BOTTOM, "chain done", small.clone(), pal.TEXT_WEAK);
+    painter.text(pos2(plot.left() + 4.0, plot.top() + 2.0), Align2::LEFT_TOP, "buffer used", small.clone(), pal.TEXT_WEAK);
+    // Each buffer: its trail of updates, then where it is now.
+    let mut hover: Option<String> = None;
+    for s in status {
+        let mut trail: Vec<Pos2> = history.iter().filter(|h| h.buffer == s.id).map(|h| at(h.complete, h.consumed)).collect();
+        let now = at(s.complete_pct, s.consumed_pct);
+        trail.push(now);
+        if trail.len() > 1 {
+            painter.add(Shape::line(trail.clone(), Stroke::new(1.2, pal.TEXT_WEAK)));
+            for pt in trail.iter().take(trail.len().saturating_sub(1)) {
+                painter.circle_filled(*pt, 2.0, pal.TEXT_WEAK);
+            }
+        }
+        let big = s.kind == BufferKind::Project;
+        painter.circle(now, if big { 5.0 } else { 3.5 }, zone_color(s.zone), Stroke::new(1.0, pal.TEXT));
+        if resp.hover_pos().is_some_and(|h| h.distance(now) < 7.0) {
+            hover = Some(format!("{}\n{:.0}% done, {:.0}% of the buffer used", buffer_name(p, s), s.complete_pct, s.consumed_pct));
+        }
+    }
+    if let Some(text) = hover {
+        resp.on_hover_text(text);
+    }
 }
 
 /// "12 tasks: Design … Launch" (names of the first and last, shortened).
@@ -386,7 +552,7 @@ mod tests {
         w.percent = "200".into();
         w.turn_on(&mut doc, &mut st, true).unwrap();
         assert!(size(&doc) > first);
-        assert_eq!(doc.undo_label(), Some("Update Critical Chain Buffers"));
+        assert_eq!(doc.undo_label(), Some("Re-plan Critical Chain Buffers"));
         assert!(doc.undo());
         w.follow(&doc.project);
         assert_eq!((w.settings.method, size(&doc)), (BufferMethod::CutAndPaste, first), "the form shows the plan's settings again");
@@ -395,6 +561,38 @@ mod tests {
         w.turn_off(&mut doc, &mut st, false).unwrap();
         assert!(doc.project.ccpm.is_none());
         assert_eq!(st.table, TaskTable::Work);
+    }
+
+    #[test]
+    fn updating_buffer_status_records_it_as_of_the_status_date() {
+        let (mut doc, mut st) = (demo(), UiState::default());
+        let mut w = CriticalChain::new(&doc.project);
+        assert!(CriticalChain::track(&mut doc, &mut st).is_err(), "nothing to track while the mode is off");
+        w.turn_on(&mut doc, &mut st, true).unwrap();
+        let day = plancraft_core::dates::ymd(2026, 11, 20).unwrap();
+        doc.edit("Status date", |p| p.set_status_date(Some(day))).unwrap();
+        // The first task of the chain not started yet runs three days long.
+        let first = *doc
+            .project
+            .ccpm
+            .as_ref()
+            .unwrap()
+            .critical_chain
+            .iter()
+            .find(|id| doc.project.task(**id).is_some_and(|t| t.percent_complete == 0 && !t.is_milestone()))
+            .unwrap();
+        doc.edit_msg("late", |p| {
+            let d = p.task(first).unwrap().duration;
+            p.set_actual_duration(first, d + 3 * 480).map_err(|e| e.to_string())
+        })
+        .unwrap();
+        CriticalChain::track(&mut doc, &mut st).unwrap();
+        assert_eq!(doc.undo_label(), Some("Update Buffer Status"));
+        let c = doc.project.ccpm.as_ref().unwrap();
+        assert!(!c.history.is_empty() && c.history.iter().all(|h| h.date == day));
+        let project = ccpm::buffer_status(&doc.project).into_iter().find(|s| s.kind == BufferKind::Project).unwrap();
+        assert!(project.consumed > 0, "{project:?}");
+        assert!(has_progress(&doc.project), "re-planning now warns that tracking starts over");
     }
 
     #[test]

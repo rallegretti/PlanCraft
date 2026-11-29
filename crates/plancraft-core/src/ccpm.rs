@@ -43,7 +43,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::dates::{DateTime, add_minutes};
+use crate::dates::{Date, DateTime, add_minutes};
 use crate::duration::{Lag, Minutes};
 use crate::ids::{AssignmentId, ResourceId, TaskId};
 use crate::leveling::{LevelingOptions, level_resources};
@@ -158,10 +158,87 @@ pub struct Buffer {
     /// gets only the room there is in front of the critical chain.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub shortened_by: Minutes,
+    /// Where it was planned to start (where its chain was planned to end) and its size then:
+    /// what its chain has used of it is measured from these ([`buffer_status`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned_start: Option<DateTime>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub planned_size: Minutes,
 }
 
 fn is_zero(m: &Minutes) -> bool {
     *m == 0
+}
+
+/// How a buffer stands, by how much of its chain is done and how much of it the chain has used:
+/// the zones of a fever chart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Zone {
+    /// On track.
+    Green,
+    /// Watch it: plan what to do if it gets worse.
+    Yellow,
+    /// Act now.
+    Red,
+}
+
+impl Zone {
+    /// The zone a buffer is in with `complete` percent of its chain done and `consumed` percent
+    /// of it used. Using buffer early is worse than using it late: yellow starts at 15% used
+    /// with nothing done and rises to 75% at the end; red starts at 30% and rises to 100%.
+    pub fn of(complete: f64, consumed: f64) -> Zone {
+        let done = if complete.is_finite() { complete.clamp(0.0, 100.0) } else { 0.0 };
+        let used = if consumed.is_finite() { consumed } else { f64::MAX };
+        if used >= 30.0 + 0.7 * done {
+            Zone::Red
+        } else if used >= 15.0 + 0.6 * done {
+            Zone::Yellow
+        } else {
+            Zone::Green
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Zone::Green => "On track",
+            Zone::Yellow => "Watch",
+            Zone::Red => "Act",
+        }
+    }
+}
+
+/// The largest number of points [`Ccpm::history`] keeps (the oldest go first).
+pub const MAX_HISTORY: usize = 10_000;
+
+/// One buffer's status on one day, for the fever chart's trail.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BufferPoint {
+    pub buffer: TaskId,
+    pub date: Date,
+    /// Percent of its chain done.
+    pub complete: f64,
+    /// Percent of the buffer used (over 100 when the chain has run past it).
+    pub consumed: f64,
+}
+
+/// How one buffer stands now.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct BufferStatus {
+    pub id: TaskId,
+    pub kind: BufferKind,
+    pub protects: Option<TaskId>,
+    /// Its size when it was planned, in working minutes.
+    pub planned_size: Minutes,
+    /// How far its chain's end has moved past where the buffer was planned to start.
+    pub consumed: Minutes,
+    /// `consumed` as a percentage of `planned_size`.
+    pub consumed_pct: f64,
+    /// How much of its chain is done, in percent (by duration).
+    pub complete_pct: f64,
+    pub zone: Zone,
+    /// Where its chain ends now.
+    pub chain_end: Option<DateTime>,
 }
 
 /// What a task was before Critical Chain mode changed it, and what the mode set (a value changed
@@ -208,6 +285,9 @@ pub struct Ccpm {
     /// feeding buffer only gets the room there is).
     #[serde(skip)]
     pub pushed: Vec<TaskId>,
+    /// Each buffer's status on the days it was updated ([`Project::track_buffers`]), oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<BufferPoint>,
 }
 
 impl Ccpm {
@@ -225,6 +305,18 @@ impl Ccpm {
         self.critical_chain.retain(|t| tasks.contains(t));
         self.dangling.retain(|t| tasks.contains(t));
         self.pushed.retain(|t| tasks.contains(t));
+        self.history.retain(|h| tasks.contains(&h.buffer));
+        if self.history.len() > MAX_HISTORY {
+            let extra = self.history.len().saturating_sub(MAX_HISTORY);
+            self.history.drain(..extra);
+            changed = true;
+        }
+        for h in &mut self.history {
+            let complete = if h.complete.is_finite() { h.complete.clamp(0.0, 100.0) } else { 0.0 };
+            let consumed = if h.consumed.is_finite() { h.consumed.clamp(-1_000.0, 1_000.0) } else { 0.0 };
+            changed |= (complete, consumed) != (h.complete, h.consumed);
+            (h.complete, h.consumed) = (complete, consumed);
+        }
         for s in &mut self.saved {
             let clamped = (s.duration.clamp(0, crate::limits::MAX_MINUTES), s.leveling_delay.clamp(0, crate::limits::MAX_MINUTES));
             changed |= clamped != (s.duration, s.leveling_delay);
@@ -1030,7 +1122,8 @@ impl Project {
             }
         }
         let dangling = Graph::new(self).dangling(end);
-        self.ccpm = Some(Ccpm { settings, saved, added_links, critical_chain: chain.clone(), dangling, pushed: Vec::new() });
+        self.ccpm =
+            Some(Ccpm { settings, saved, added_links, critical_chain: chain.clone(), dangling, pushed: Vec::new(), history: Vec::new() });
         recalculate(self);
         let pushed: Vec<TaskId> = chain
             .iter()
@@ -1043,6 +1136,14 @@ impl Project {
             .collect();
         if let Some(c) = self.ccpm.as_mut() {
             c.pushed = pushed;
+        }
+        // Where each buffer starts now is where its use is measured from.
+        for t in self.tasks.iter_mut() {
+            let (start, size) = (t.sched.start, t.duration);
+            if let Some(b) = t.buffer.as_mut() {
+                b.planned_start = start;
+                b.planned_size = size;
+            }
         }
         report(self).ok_or_else(|| PlanError::Internal("Critical Chain mode did not turn on".into()))
     }
@@ -1167,7 +1268,15 @@ impl Project {
                 t.constraint = Constraint { kind: ConstraintKind::Alap, date: None };
                 t.deadline = b.due;
             }
-            t.buffer = Some(Buffer { kind: b.kind, method, chain: b.chain, protects: b.protects, shortened_by: b.shortened_by });
+            t.buffer = Some(Buffer {
+                kind: b.kind,
+                method,
+                chain: b.chain,
+                protects: b.protects,
+                shortened_by: b.shortened_by,
+                planned_start: None,
+                planned_size: 0,
+            });
             rows.push((row, seq, t, b.before));
         }
         drop(g);
@@ -1255,6 +1364,87 @@ impl Project {
         }
         recalculate(self);
         Ok(())
+    }
+}
+
+/// How each buffer stands now: how much of its chain is done and how much of it the chain has
+/// used (in the plan's schedule, so as progress and the remaining work say). Empty when the mode
+/// is off.
+pub fn buffer_status(p: &Project) -> Vec<BufferStatus> {
+    if p.ccpm.is_none() {
+        return Vec::new();
+    }
+    let index: HashMap<TaskId, usize> = p.tasks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+    let cal = project_calendar(p);
+    p.tasks
+        .iter()
+        .filter_map(|t| {
+            let b = t.buffer.as_ref()?;
+            let chain: Vec<&Task> = b.chain.iter().filter_map(|id| index.get(id).and_then(|i| p.tasks.get(*i))).collect();
+            let chain_end = chain.iter().filter_map(|c| c.sched.finish).max();
+            let consumed = match (b.planned_start, chain_end) {
+                (Some(planned), Some(end)) => cal.between(planned, end).max(0),
+                _ => 0,
+            };
+            let size = b.planned_size.max(0);
+            let consumed_pct = if size > 0 {
+                consumed as f64 / size as f64 * 100.0
+            } else if consumed > 0 {
+                100.0
+            } else {
+                0.0
+            };
+            let total: f64 = chain.iter().map(|c| c.duration.max(0) as f64).sum();
+            let done: f64 = chain.iter().map(|c| c.duration.max(0) as f64 * f64::from(c.sched.percent_complete.clamp(0.0, 100.0))).sum();
+            let complete_pct = if total > 0.0 {
+                done / total
+            } else if !chain.is_empty() && chain.iter().all(|c| c.is_complete()) {
+                100.0
+            } else {
+                0.0
+            };
+            let complete_pct = if complete_pct.is_finite() { complete_pct.clamp(0.0, 100.0) } else { 0.0 };
+            let consumed_pct = if consumed_pct.is_finite() { consumed_pct.clamp(0.0, 1_000.0) } else { 0.0 };
+            Some(BufferStatus {
+                id: t.id,
+                kind: b.kind,
+                protects: b.protects,
+                planned_size: size,
+                consumed,
+                consumed_pct,
+                complete_pct,
+                zone: Zone::of(complete_pct, consumed_pct),
+                chain_end,
+            })
+        })
+        .collect()
+}
+
+impl Project {
+    /// Updates the buffers' status as of `date`: each buffer gives up what its chain has used
+    /// of it (so the dates it protects hold until it runs out), and each one's status goes
+    /// into the history for the fever chart (replacing one already there for that day).
+    pub fn track_buffers(&mut self, date: Date) -> PlanResult<Vec<BufferStatus>> {
+        if self.ccpm.is_none() {
+            return Err(PlanError::Invalid("Critical Chain is off for this plan".into()));
+        }
+        let status = buffer_status(self);
+        let by_id: HashMap<TaskId, &BufferStatus> = status.iter().map(|s| (s.id, s)).collect();
+        for t in self.tasks.iter_mut() {
+            let Some(s) = by_id.get(&t.id) else { continue };
+            t.duration = s.planned_size.saturating_sub(s.consumed).max(0);
+        }
+        if let Some(c) = self.ccpm.as_mut() {
+            c.history.retain(|h| !(h.date == date && by_id.contains_key(&h.buffer)));
+            c.history.extend(status.iter().map(|s| BufferPoint { buffer: s.id, date, complete: s.complete_pct, consumed: s.consumed_pct }));
+            c.history.sort_by_key(|h| h.date);
+            if c.history.len() > MAX_HISTORY {
+                let extra = c.history.len().saturating_sub(MAX_HISTORY);
+                c.history.drain(..extra);
+            }
+        }
+        recalculate(self);
+        Ok(status)
     }
 }
 

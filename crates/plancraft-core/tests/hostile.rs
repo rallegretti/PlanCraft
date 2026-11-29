@@ -595,6 +595,8 @@ enum Op {
     ChainOn(u8, u16, i64, bool, bool, bool),
     ChainOff,
     ChainFill(u8),
+    /// Update the buffers' status this many days after the plan's start.
+    TrackBuffers(i64),
 }
 
 fn edit_op() -> impl Strategy<Value = Op> {
@@ -683,6 +685,7 @@ fn edit_op() -> impl Strategy<Value = Op> {
             .prop_map(|(m, pc, min, w, ms, l)| Op::ChainOn(m, pc, min, w, ms, l)),
         Just(Op::ChainOff),
         any::<u8>().prop_map(Op::ChainFill),
+        big().prop_map(Op::TrackBuffers),
     ]
 }
 
@@ -880,6 +883,10 @@ fn apply(p: &mut Project, op: &Op) -> PlanResult<()> {
         Op::ChainOff => p.disable_critical_chain()?,
         Op::ChainFill(percent) => {
             p.fill_chain_estimates(percent);
+        }
+        Op::TrackBuffers(days) => {
+            let date = start().checked_add_signed(plancraft_core::dates::days(days.clamp(-100_000, 100_000))).unwrap_or(start());
+            p.track_buffers(date)?;
         }
     }
     Ok(())

@@ -2,7 +2,7 @@
 //! Critical Chain mode: worked examples, contention, dangling chains, turning it off, undo and
 //! files.
 
-use plancraft_core::ccpm::{self, BufferKind, BufferMethod, CcpmSettings, buffer_size};
+use plancraft_core::ccpm::{self, BufferKind, BufferMethod, CcpmSettings, Zone, buffer_size};
 use plancraft_core::dates::prelude::*;
 use plancraft_core::prelude::*;
 use plancraft_core::workspace::{ChangeSource, Document};
@@ -732,4 +732,132 @@ fn in_the_mode_the_critical_tasks_are_the_chain_and_buffers_have_no_card() {
     }
     p.disable_critical_chain().unwrap();
     assert!(p.task(c).unwrap().sched.critical == (p.task(c).unwrap().sched.total_slack <= p.settings.critical_slack));
+}
+
+// Tracking: how much of each buffer its chain has used.
+
+#[test]
+fn fever_chart_zones() {
+    assert_eq!(Zone::of(0.0, 14.9), Zone::Green);
+    assert_eq!(Zone::of(0.0, 15.0), Zone::Yellow);
+    assert_eq!(Zone::of(0.0, 30.0), Zone::Red);
+    assert_eq!(Zone::of(50.0, 44.0), Zone::Green);
+    assert_eq!(Zone::of(50.0, 45.0), Zone::Yellow);
+    assert_eq!(Zone::of(50.0, 65.0), Zone::Red);
+    assert_eq!(Zone::of(100.0, 74.0), Zone::Green);
+    assert_eq!(Zone::of(100.0, 100.0), Zone::Red);
+    assert_eq!(Zone::of(f64::NAN, 10.0), Zone::Green);
+    assert_eq!(Zone::of(50.0, f64::NAN), Zone::Red);
+    assert_eq!(Zone::of(500.0, 80.0), Zone::Yellow, "done is at most 100%");
+}
+
+#[test]
+fn a_late_task_uses_the_buffer_and_the_committed_finish_holds() {
+    let Worked { mut p, a, dd, m, .. } = worked();
+    p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    let status = ccpm::buffer_status(&p);
+    assert!(status.iter().all(|s| s.consumed == 0 && s.zone == Zone::Green), "{status:?}");
+    let committed = finish(&p, m);
+    assert_eq!(committed, dt(2026, 11, 12, 17));
+
+    // A takes 6 days instead of 4: D now ends two days later, into the project buffer.
+    p.set_actual_duration(a, 6 * DAY).unwrap();
+    recalculate(&mut p);
+    let project = |p: &Project| ccpm::buffer_status(p).into_iter().find(|s| s.kind == BufferKind::Project).unwrap();
+    let s = project(&p);
+    assert_eq!((s.consumed, s.planned_size), (2 * DAY, 6 * DAY));
+    assert!((s.consumed_pct - 100.0 / 3.0).abs() < 0.01, "{}", s.consumed_pct);
+    // A (6 days) done, B (6) and D (3) not: 40% of the chain.
+    assert!((s.complete_pct - 40.0).abs() < 0.01, "{}", s.complete_pct);
+    assert_eq!(s.zone, Zone::Green);
+    assert_eq!(s.chain_end, Some(finish(&p, dd)));
+    assert!(finish(&p, m) > committed, "before updating, the buffer row still has its planned size");
+
+    // Updating the status: the buffer gives up the two days, and the finish holds.
+    let day = d(2026, 10, 27);
+    p.track_buffers(day).unwrap();
+    assert_eq!(p.task(s.id).unwrap().duration, 4 * DAY);
+    assert_eq!(finish(&p, m), committed);
+    assert_eq!(ccpm::report(&p).unwrap().committed_finish, Some(committed));
+    let history = &p.ccpm.as_ref().unwrap().history;
+    assert_eq!(history.len(), 2, "one point per buffer");
+    assert!(history.iter().any(|h| h.buffer == s.id && h.date == day && (h.consumed - s.consumed_pct).abs() < 0.01));
+    // Updating again the same day replaces the day's points; it changes nothing else.
+    p.track_buffers(day).unwrap();
+    assert_eq!(p.ccpm.as_ref().unwrap().history.len(), 2);
+    assert_eq!(p.task(s.id).unwrap().duration, 4 * DAY);
+    p.track_buffers(d(2026, 10, 28)).unwrap();
+    assert_eq!(p.ccpm.as_ref().unwrap().history.len(), 4);
+}
+
+#[test]
+fn a_chain_running_past_its_buffer_moves_the_finish_and_turns_red() {
+    let Worked { mut p, b, m, .. } = worked();
+    p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    let committed = finish(&p, m);
+    // B needs 12 more days instead of 6: 6 days past a 6-day buffer... and then some.
+    p.set_remaining_duration(b, 14 * DAY).unwrap();
+    recalculate(&mut p);
+    let s = ccpm::buffer_status(&p).into_iter().find(|s| s.kind == BufferKind::Project).unwrap();
+    assert_eq!(s.consumed, 8 * DAY);
+    assert!(s.consumed_pct > 100.0);
+    assert_eq!(s.zone, Zone::Red);
+    p.track_buffers(d(2026, 10, 20)).unwrap();
+    assert_eq!(p.task(s.id).unwrap().duration, 0, "the buffer is used up");
+    assert!(finish(&p, m) > committed, "the finish moves once the buffer is gone");
+}
+
+#[test]
+fn a_feeding_chain_uses_its_own_buffer() {
+    let Worked { mut p, c, .. } = worked();
+    p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    let feeding = |p: &Project| ccpm::buffer_status(p).into_iter().find(|s| s.kind == BufferKind::Feeding).unwrap();
+    assert_eq!(feeding(&p).consumed, 0);
+    // C (2 days, as late as possible) starts when planned and takes 3: it ends a day into its
+    // 1-day buffer.
+    let begun = start(&p, c);
+    p.task_mut(c).unwrap().actual_start = Some(begun);
+    p.set_actual_duration(c, 3 * DAY).unwrap();
+    recalculate(&mut p);
+    let s = feeding(&p);
+    assert_eq!((s.consumed, s.planned_size), (DAY, DAY));
+    assert_eq!(s.complete_pct, 100.0);
+}
+
+#[test]
+fn tracking_needs_the_mode_and_turning_it_on_again_starts_afresh() {
+    let Worked { mut p, a, .. } = worked();
+    assert!(p.track_buffers(d(2026, 10, 20)).is_err());
+    assert!(ccpm::buffer_status(&p).is_empty());
+    p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    p.set_actual_duration(a, 6 * DAY).unwrap();
+    p.track_buffers(d(2026, 10, 27)).unwrap();
+    p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    assert!(p.ccpm.as_ref().unwrap().history.is_empty());
+    assert!(ccpm::buffer_status(&p).iter().all(|s| s.consumed == 0));
+}
+
+#[test]
+fn hostile_tracking_values_are_brought_into_range() {
+    let Worked { mut p, .. } = worked();
+    p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    p.track_buffers(d(2026, 10, 20)).unwrap();
+    let mut json: serde_json::Value = serde_json::from_str(&plancraft_core::io::to_json(&p).unwrap()).unwrap();
+    json["ccpm"]["history"][0]["consumed"] = 1e308.into();
+    json["ccpm"]["history"][1]["complete"] = (-5.0).into();
+    json["ccpm"]["history"][1]["date"] = "9999-01-01".into();
+    json["ccpm"]["history"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({ "buffer": 424242, "date": "2026-10-21", "complete": 1.0, "consumed": 1.0 }));
+    let buffer = json["tasks"].as_array().unwrap().iter().position(|t| t.get("buffer").is_some()).unwrap();
+    json["tasks"][buffer]["buffer"]["planned_size"] = i64::MAX.into();
+    let (back, notes) =
+        plancraft_core::io::from_json_with_notes(&serde_json::to_string(&json).unwrap(), std::path::Path::new("x.plancraft")).unwrap();
+    assert!(!notes.is_empty());
+    let h = &back.ccpm.as_ref().unwrap().history;
+    assert_eq!(h.len(), 2, "the point for a task that does not exist is dropped");
+    assert!(h.iter().all(|x| (0.0..=100.0).contains(&x.complete) && (-1000.0..=1000.0).contains(&x.consumed) && x.date.year() <= 2300));
+    assert!(back.tasks.iter().filter_map(|t| t.buffer.as_ref()).all(|b| b.planned_size <= plancraft_core::limits::MAX_MINUTES));
+    assert!(plancraft_core::limits::sanitize(&mut back.clone()).is_empty());
 }
