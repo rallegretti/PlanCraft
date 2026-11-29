@@ -12,6 +12,7 @@ pub mod analysis;
 pub mod assignments;
 pub mod board;
 pub mod calendars;
+pub mod critical_chain;
 pub mod custom_fields;
 pub mod dependencies;
 pub mod documents;
@@ -127,6 +128,7 @@ pub fn all_tools() -> Vec<Tool> {
     v.extend(history::tools());
     v.extend(print::tools());
     v.extend(tracking::tools());
+    v.extend(critical_chain::tools());
     v.extend(recurring::tools());
     v.extend(board::tools());
     v
@@ -287,6 +289,8 @@ pub fn task_field_props() -> Map<String, Value> {
         "notes": string("Free-form notes."),
         "fixed_cost": number("Fixed cost added to the task's cost."),
         "estimate": estimate(),
+        "focused_duration": { "type": ["string", "number", "null"], "description": "Critical Chain focused estimate (aggressive, about even odds), e.g. \"3d\"; null clears. Used when Critical Chain mode is on (see enable_critical_chain) and by simulate_finish." },
+        "safe_duration": { "type": ["string", "number", "null"], "description": "Critical Chain safe estimate (with the usual safety, about nine in ten), e.g. \"5d\"; not shorter than the focused one; null clears." },
         "deliverable": string("For milestones: the output achieved at this milestone."),
         "show_on_timeline": boolean("Show this task on the timeline view."),
         "board_status": { "type": ["string", "integer", "null"], "description": "Task Board column (Board Status) by name or id; a column with a Set % Complete value also sets % complete. null puts the card back in the first column." },

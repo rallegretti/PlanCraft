@@ -878,8 +878,10 @@ fn match_items(here: &Project, file: &Project, base: Option<&Base>, pairs: &[(u3
 /// Lists split into one value per entry (a custom field's value, one baseline).
 const SPLIT: [&str; 3] = ["custom", "baselines", "interim"];
 /// Top-level values of a plan an update never compares: fixed for its lifetime, worked out,
-/// lists compared item by item, or what Project XML does not carry.
-const PLAN_SKIP: [&str; 16] = [
+/// lists compared item by item, or what Project XML does not carry (of Critical Chain mode, the
+/// file has only what reading it rebuilds: the plan keeps its own records).
+const PLAN_SKIP: [&str; 17] = [
+    "ccpm",
     "format",
     "version",
     "id",
@@ -918,7 +920,8 @@ fn item_fields(kind: Kind, item: &Map<String, Value>) -> BTreeMap<String, Value>
     let mut out = BTreeMap::new();
     for (k, v) in item {
         match (kind, k.as_str()) {
-            (_, "id" | "sched") | (Kind::Task, "outline_level") | (Kind::Assignment, "task" | "resource") => {}
+            // A buffer's details are rebuilt from the file's links when it is read: the plan's own stay.
+            (_, "id" | "sched") | (Kind::Task, "outline_level" | "buffer") | (Kind::Assignment, "task" | "resource") => {}
             (Kind::Task, "baseline") => {
                 out.insert(k.clone(), without_saved(v));
             }

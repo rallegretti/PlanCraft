@@ -657,14 +657,164 @@ fn a_task_under_an_unlinked_summary_can_dangle() {
     assert_eq!(r.dangling, vec![z]);
 }
 
+/// A plan as Microsoft Project would hand it back: written as Project XML and read again.
+fn through_xml(p: &Project) -> (Project, Vec<String>) {
+    let (xml, _) = plancraft_core::mspdi::to_xml(p);
+    let (mut back, notes) = plancraft_core::mspdi::from_xml(&xml, "Chain").unwrap();
+    recalculate(&mut back);
+    (back, notes)
+}
+
+/// Each task's name, dates, duration and Critical Chain data.
+fn chain_shape(p: &Project) -> Vec<String> {
+    p.tasks
+        .iter()
+        .map(|t| {
+            let b = t.buffer.as_ref().map(|b| (b.kind, b.method, b.chain.clone(), b.protects, b.planned_start, b.planned_size));
+            format!(
+                "{} {:?}-{:?} {} {:?}/{:?} {:?} {:?}",
+                t.name, t.sched.start, t.sched.finish, t.duration, t.focused_duration, t.safe_duration, t.constraint.kind, b
+            )
+        })
+        .collect()
+}
+
 #[test]
-fn project_xml_says_what_it_leaves_out() {
-    let Worked { mut p, .. } = worked();
-    let (_, notes) = plancraft_core::mspdi::to_xml(&p);
-    assert!(notes.iter().any(|n| n.contains("Critical Chain estimates")), "{notes:?}");
+fn project_xml_carries_estimates_and_buffers_back() {
+    let Worked { mut p, a, b, c, dd, m } = worked();
+    let (back, notes) = through_xml(&p);
+    assert!(back.ccpm.is_none(), "estimates alone leave the mode off");
+    assert_eq!(chain_shape(&back), chain_shape(&p));
+    assert!(back.custom_fields.is_empty(), "the estimates are no custom fields of the plan");
+    assert!(!notes.iter().any(|n| n.contains("Critical Chain")), "{notes:?}");
+
+    let settings = CcpmSettings { min_buffer: 2 * DAY, ..CcpmSettings::default() };
+    p.enable_critical_chain(settings.clone()).unwrap();
+    let (xml, notes) = plancraft_core::mspdi::to_xml(&p);
+    assert!(!notes.iter().any(|n| n.contains("Critical Chain")), "{notes:?}");
+    for alias in ["Focused Duration", "Safe Duration", "Buffer Type", "Critical Chain", "Critical Chain Settings"] {
+        assert!(xml.contains(&format!("<Alias>{alias}</Alias>")), "{alias}");
+    }
+    assert!(xml.contains("<Value>Project buffer</Value>") && xml.contains("<Value>Feeding buffer</Value>"));
+    let (back, notes) = through_xml(&p);
+    assert!(!notes.iter().any(|n| n.contains("at other times")), "it schedules as it did: {notes:?}");
+    let mode = back.ccpm.as_ref().expect("the mode is back on");
+    assert_eq!(mode.settings, settings);
+    assert_eq!(mode.critical_chain, vec![a, b, dd, m]);
+    assert!(mode.dangling.is_empty());
+    assert_eq!(chain_shape(&back), chain_shape(&p));
+    assert_eq!(ccpm::report(&back), ccpm::report(&p));
+    assert_eq!(ccpm::buffer_status(&back), ccpm::buffer_status(&p));
+    let feeding = back.tasks.iter().find_map(|t| t.buffer.as_ref().filter(|x| x.kind == BufferKind::Feeding)).unwrap();
+    assert_eq!((feeding.chain.clone(), feeding.protects), (vec![c], Some(dd)));
+
+    // Turning it off puts each task back on its safe estimate, the durations it had.
+    let mut back = back;
+    back.disable_critical_chain().unwrap();
+    let Worked { p: before, .. } = worked();
+    assert_eq!(chain_shape(&back), chain_shape(&before));
+}
+
+#[test]
+fn project_xml_keeps_what_tracking_measures_from() {
+    let Worked { mut p, a, .. } = worked();
     p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    p.set_actual_duration(a, 6 * DAY).unwrap();
+    p.track_buffers(d(2026, 10, 27)).unwrap();
+    p.set_actual_duration(a, 7 * DAY).unwrap();
+    recalculate(&mut p);
     let (_, notes) = plancraft_core::mspdi::to_xml(&p);
-    assert!(notes.iter().any(|n| n.contains("Critical Chain mode")), "{notes:?}");
+    assert!(notes.iter().any(|n| n.contains("buffer history")), "{notes:?}");
+    let (mut back, _) = through_xml(&p);
+    assert_eq!(chain_shape(&back), chain_shape(&p));
+    assert_eq!(ccpm::buffer_status(&back), ccpm::buffer_status(&p), "use is measured from where the buffers were planned");
+    assert!(back.ccpm.as_ref().unwrap().history.is_empty());
+    let day = d(2026, 10, 28);
+    assert_eq!(back.track_buffers(day).unwrap(), p.track_buffers(day).unwrap());
+    assert_eq!(chain_shape(&back), chain_shape(&p));
+}
+
+#[test]
+fn project_xml_carries_milestone_buffers_and_their_chains() {
+    let mut p = project();
+    let a = task(&mut p, "A", 2, 4);
+    let gate = milestone(&mut p, "Gate");
+    let b = task(&mut p, "B", 2, 6);
+    let c = task(&mut p, "C", 1, 3);
+    fs(&mut p, a, gate);
+    fs(&mut p, gate, b);
+    fs(&mut p, c, gate);
+    recalculate(&mut p);
+    let settings = CcpmSettings { milestone_buffers: true, method: BufferMethod::RootSquareError, ..CcpmSettings::default() };
+    p.enable_critical_chain(settings).unwrap();
+    assert_eq!(p.tasks.iter().filter(|t| t.buffer.is_some()).count(), 3, "milestone, project and feeding buffers");
+    let (back, _) = through_xml(&p);
+    assert_eq!(chain_shape(&back), chain_shape(&p));
+    assert_eq!(ccpm::report(&back), ccpm::report(&p));
+    let _ = (b, c);
+}
+
+#[test]
+fn project_xml_from_project_with_its_own_numbering_turns_the_mode_on() {
+    let Worked { mut p, .. } = worked();
+    p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    // As Project could write it: other slots, no settings, the kinds in other words, the
+    // critical chain not marked (worked out again).
+    let (xml, _) = plancraft_core::mspdi::to_xml(&p);
+    let at = xml.find("<Value>{").unwrap();
+    let end = at + xml[at..].find("</Value>").unwrap();
+    let xml = format!("{}<Value>{}", &xml[..at], &xml[end..]).replace("<Value>Feeding buffer</Value>", "<Value> FEEDING </Value>");
+    assert!(!xml.contains("cut_and_paste"));
+    let flag =
+        |n| plancraft_core::mspdi::codes::field_id(plancraft_core::mspdi::codes::Slot { kind: CustomFieldKind::Flag, number: n }).unwrap();
+    let xml = xml.replace(&format!("<FieldID>{}</FieldID><Value>1</Value>", flag(1)), "");
+    let (mut back, notes) = plancraft_core::mspdi::from_xml(&xml, "Chain").unwrap();
+    assert!(notes.is_empty(), "{notes:?}");
+    recalculate(&mut back);
+    assert_eq!(chain_shape(&back), chain_shape(&p));
+    assert_eq!(ccpm::report(&back), ccpm::report(&p));
+}
+
+#[test]
+fn project_xml_rows_that_cannot_be_buffers_stay_tasks() {
+    let Worked { mut p, a, c, .. } = worked();
+    let r = p.add_resource("Ana");
+    p.assign(c, r, Some(1.0), None).unwrap();
+    p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    // Marked as buffers in the file: a task with work, and a summary; the settings garbled.
+    let (xml, _) = plancraft_core::mspdi::to_xml(&p);
+    let text =
+        |n| plancraft_core::mspdi::codes::field_id(plancraft_core::mspdi::codes::Slot { kind: CustomFieldKind::Text, number: n }).unwrap();
+    let mark = format!("<ExtendedAttribute><FieldID>{}</FieldID><Value>Feeding buffer</Value></ExtendedAttribute>", text(1));
+    let mut xml = xml;
+    for name in ["C", "A"] {
+        let at = xml.find(&format!("<Name>{name}</Name>")).unwrap();
+        let end = at + xml[at..].find("</Task>").unwrap();
+        xml.insert_str(end, &mark);
+    }
+    assert_eq!(xml.matches("<Value>{").count(), 1, "the settings");
+    let xml = xml.replace("<Value>{", "<Value>oops{");
+    let (back, notes) = plancraft_core::mspdi::from_xml(&xml, "Chain").unwrap();
+    assert!(notes.iter().any(|n| n.contains("kept as ordinary tasks")), "{notes:?}");
+    assert!(notes.iter().any(|n| n.contains("could not be read")), "{notes:?}");
+    assert!(back.task(c).unwrap().buffer.is_none());
+    assert!(back.task(a).unwrap().buffer.is_some(), "a task with no work can be marked a buffer");
+    assert_eq!(back.ccpm.as_ref().unwrap().settings, CcpmSettings::default());
+}
+
+#[test]
+fn project_xml_leaves_out_a_field_named_like_a_plan_field() {
+    let Worked { mut p, a, .. } = worked();
+    let f = p.add_custom_field("safe duration", CustomFieldKind::Duration, &[]).unwrap();
+    p.set_custom_value(a, f, Some(CustomValue::Duration(DAY))).unwrap();
+    let (xml, notes) = plancraft_core::mspdi::to_xml(&p);
+    assert!(notes.iter().any(|n| n.contains("custom field of that name")), "{notes:?}");
+    assert_eq!(xml.matches("Safe Duration").count() + xml.matches("safe duration").count(), 1);
+    // Read back, the plan's field is taken for the safe estimate (the names match), raised to
+    // the focused one.
+    let (back, notes) = through_xml(&p);
+    assert_eq!(back.task(a).unwrap().safe_duration, Some(4 * DAY));
+    assert!(notes.iter().any(|n| n.contains("raised")), "{notes:?}");
 }
 
 #[test]

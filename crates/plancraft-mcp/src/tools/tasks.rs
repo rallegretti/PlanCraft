@@ -333,6 +333,18 @@ pub fn apply_task_fields(p: &mut Project, id: TaskId, a: &Args) -> ToolResult<()
         let i = idx_of(p, id)?;
         row_mut(p, i)?.estimate = est;
     }
+    if a.present("focused_duration") || a.present("safe_duration") {
+        let t = p.task(id).ok_or(plancraft_core::ops::PlanError::TaskNotFound(id))?;
+        let (mut focused, mut safe) = (t.focused_duration, t.safe_duration);
+        for (key, slot) in [("focused_duration", &mut focused), ("safe_duration", &mut safe)] {
+            match a.get(key) {
+                None => {}
+                Some(Value::Null) => *slot = None,
+                Some(v) => *slot = Some(parse_duration_value(p, v, key)?.0),
+            }
+        }
+        p.set_chain_estimates(id, focused, safe)?;
+    }
     if let Some(v) = a.get("duration") {
         let mut typed = parse_task_duration_value(p, v, "duration")?;
         if let Some(e) = a.bool("estimated")? {

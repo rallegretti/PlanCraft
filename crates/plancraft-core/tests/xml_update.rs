@@ -427,3 +427,27 @@ fn changes_keep_their_keys_and_stale_updates_are_refused() {
     assert_ne!(again.token(), String::new());
     assert_eq!(again.token(), update(&here, &file).token());
 }
+
+#[test]
+fn critical_chain_records_stay_through_an_update() {
+    use plancraft_core::ccpm::CcpmSettings;
+    let mut here = imported();
+    here.fill_chain_estimates(50);
+    here.enable_critical_chain(CcpmSettings::default()).unwrap();
+    here.track_buffers(plancraft_core::dates::ymd(2026, 10, 20).unwrap()).unwrap();
+    assert!(!here.ccpm.as_ref().unwrap().history.is_empty());
+    // The file as Project hands it back, with a new focused estimate typed there.
+    let mut file = here.clone();
+    let research = id(&file, "Market research");
+    let safe = file.task(research).unwrap().safe_duration;
+    file.set_chain_estimates(research, Some(480), safe).unwrap();
+    let u = update(&here, &file);
+    let listed = listed(&u);
+    assert!(listed.iter().all(|c| !c.contains("buffer") && !c.contains("ccpm")), "{listed:#?}");
+    assert!(field(&u, "Market research", "focused_duration").is_some(), "{listed:#?}");
+    let history = here.ccpm.as_ref().unwrap().history.clone();
+    apply(&mut here, &u, None);
+    assert_eq!(here.task(research).unwrap().focused_duration, Some(480));
+    assert_eq!(here.ccpm.as_ref().unwrap().history, history, "the plan keeps its own records");
+    assert!(here.tasks.iter().filter_map(|t| t.buffer.as_ref()).all(|b| !b.chain.is_empty()));
+}

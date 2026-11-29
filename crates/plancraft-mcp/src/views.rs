@@ -405,6 +405,13 @@ pub fn task_detail(p: &Project, id: TaskId) -> Value {
         "leveling_delay": dur(p, t.leveling_delay),
         "leveling_delay_minutes": t.leveling_delay,
         "estimate": t.estimate.as_ref().map(|e| estimate_json(p, e)),
+        "focused_duration": t.focused_duration.map(|m| dur(p, m)),
+        "safe_duration": t.safe_duration.map(|m| dur(p, m)),
+        "buffer": t.buffer.as_ref().map(|b| json!({
+            "kind": enum_str(&b.kind),
+            "chain": b.chain.iter().map(|c| json!({ "id": c.0, "name": p.task(*c).map(|x| x.name.clone()) })).collect::<Vec<_>>(),
+            "protects": b.protects.map(|c| json!({ "id": c.0, "name": p.task(c).map(|x| x.name.clone()) })),
+        })),
         "notes": t.notes,
         "deliverable": t.deliverable,
         "show_on_timeline": t.show_on_timeline,

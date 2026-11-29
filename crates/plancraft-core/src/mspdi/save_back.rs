@@ -1132,6 +1132,10 @@ pub fn prepare(here: &Project, source: &str, bytes: &[u8]) -> Result<SaveBack, R
                 .flatten()
                 .find(|n| !n.is_empty())
                 .map_or_else(|| slot.field_name(), str::to_string);
+            // Critical Chain fields keep their slots (the plan holds their values as its own data).
+            if let Some(f) = super::chain::ChainField::of(&name, slot.kind) {
+                numbering.chain.entry(f).or_insert(fid);
+            }
             slot_names.push((fid, name));
         }
     }
@@ -1214,6 +1218,9 @@ pub fn prepare(here: &Project, source: &str, bytes: &[u8]) -> Result<SaveBack, R
             }
         }
     }
+    // The file's Critical Chain fields too: values the plan no longer has go from the records
+    // it rewrites.
+    owned_fids.extend(numbering.chain.values().map(u32::to_string));
     for n in 1..=10u8 {
         if let Some((s, f)) = codes::interim_ids(n) {
             owned_fids.insert(s.to_string());
@@ -1275,6 +1282,40 @@ pub fn prepare(here: &Project, source: &str, bytes: &[u8]) -> Result<SaveBack, R
     let new_tasks: Vec<(i64, Rec)> = records(&new_text, &new_root, "Tasks").into_iter().filter(|(u, _)| *u != 0).collect();
     let task_nodes: Vec<&Node> = root.child("Tasks").map(|c| c.children.iter().collect()).unwrap_or_default();
     let orig_tasks: HashMap<i64, &Rec> = file_tasks.iter().filter(|(u, _)| *u > 0).map(|(u, p)| (*u, p)).collect();
+    // A task whose Critical Chain values differ from the file's is rewritten too (whether it is
+    // on the critical chain is the plan's record, not the task's).
+    let chain_fids: HashSet<String> = numbering
+        .chain
+        .values()
+        .map(u32::to_string)
+        .chain(new_root.child("ExtendedAttributes").into_iter().flat_map(|d| d.children.iter()).filter_map(|d| {
+            let fid = d.int("FieldID").and_then(|f| u32::try_from(f).ok())?;
+            let slot = codes::slot_of(fid)?;
+            super::chain::ChainField::of(d.value("Alias")?, slot.kind).map(|_| fid.to_string())
+        }))
+        .collect();
+    let chain_values = |r: &Rec| -> HashMap<String, String> {
+        r.parts
+            .iter()
+            .filter(|p| p.name == "ExtendedAttribute")
+            .filter_map(|p| {
+                let fid = p.field("FieldID").filter(|f| chain_fids.contains(*f))?;
+                Some((fid.to_string(), p.field("Value").unwrap_or_default().to_string()))
+            })
+            .collect()
+    };
+    let same_chain_value = |a: &str, b: &str| {
+        same_value(a, b)
+            || matches!((codes::duration_of(a), codes::duration_of(b)), (Some(x), Some(y)) if x == y)
+            || matches!((codes::datetime_of(a), codes::datetime_of(b)), (Some(x), Some(y)) if x == y)
+    };
+    for (u, np) in &new_tasks {
+        let Some(op) = orig_tasks.get(u) else { continue };
+        let (was, now) = (chain_values(op), chain_values(np));
+        if was.len() != now.len() || was.iter().any(|(f, v)| now.get(f).is_none_or(|n| !same_chain_value(v, n))) {
+            tasks_changed.insert(*u);
+        }
+    }
     let mut tasks: Vec<(i64, Rec)> = Vec::new();
     for (u, np) in &new_tasks {
         let rec = match orig_tasks.get(u) {

@@ -5,9 +5,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::dates::prelude::*;
 
+use super::chain::{self, ChainField};
 use super::codes::{self, Slot};
 use super::xml::{self, Element, Item};
 use crate::calendar::{Calendar, CalendarException, TimeRange, WorkWeek, normalize_ranges};
+use crate::ccpm::{CcpmSettings, FoundBuffer};
 use crate::custom::{CustomFieldDef, CustomFieldKind, CustomValue};
 use crate::duration::{DurationUnit, Lag, Minutes};
 use crate::ids::*;
@@ -156,6 +158,7 @@ pub fn import(text: &str, fallback_name: &str) -> Result<(Project, Vec<String>),
     let resources = resources(&mut p, &r.resources, &cals, &mut notes);
     assignments(&mut p, &r.assignments, &links.ids, &resources, &mut notes);
     let stored = std::mem::take(&mut links.stored);
+    let chain_found = std::mem::take(&mut links.chain);
     predecessors(&mut p, links, &mut notes);
 
     p.ids.task = p.tasks.iter().map(|t| t.id.0).max().unwrap_or(0);
@@ -165,6 +168,17 @@ pub fn import(text: &str, fallback_name: &str) -> Result<(Project, Vec<String>),
     limits::check_counts(&p).map_err(|e| e.to_string())?;
     let mut out = notes.into_vec();
     out.extend(limits::sanitize(&mut p));
+    // Critical Chain: buffer rows (or the mode's settings) turn the mode back on.
+    if !chain_found.buffers.is_empty() || chain_found.settings.is_some() {
+        let settings = chain_found.settings.unwrap_or_default();
+        match p.adopt_critical_chain(settings, &chain_found.buffers, &chain_found.on_chain) {
+            Ok(n) if n < chain_found.buffers.len() => {
+                out.push("rows marked as Critical Chain buffers that have work, subtasks or no duration were kept as ordinary tasks".into())
+            }
+            Ok(_) => {}
+            Err(e) => out.push(format!("Critical Chain mode could not be turned back on ({e})")),
+        }
+    }
     // First, so a long list of notes never hides it.
     if let Some(note) = moved_note(&mut p, &stored) {
         out.insert(0, note);
@@ -679,6 +693,17 @@ struct Fields {
     by_id: HashMap<u32, (CustomFieldId, CustomFieldKind)>,
     /// Value lists: field id → value id → text.
     lists: HashMap<u32, HashMap<i64, String>>,
+    /// The fields carrying Critical Chain data (not made custom fields), by field id.
+    chain: HashMap<u32, ChainField>,
+}
+
+/// Critical Chain data found in a file's tasks.
+#[derive(Default)]
+struct ChainFound {
+    buffers: Vec<FoundBuffer>,
+    /// The tasks marked as on the critical chain.
+    on_chain: Vec<TaskId>,
+    settings: Option<CcpmSettings>,
 }
 
 fn field_id_of(e: &Element) -> Option<u32> {
@@ -695,14 +720,15 @@ fn definitions(p: &mut Project, defs: &[Element], notes: &mut Notes) -> Fields {
             }
             continue;
         };
-        if out.by_id.contains_key(&fid) {
+        if out.by_id.contains_key(&fid) || out.chain.contains_key(&fid) {
             continue;
         }
-        if p.custom_fields.len() >= crate::custom::MAX_CUSTOM_FIELDS {
+        let name = d.text_of("Alias").or(d.text_of("FieldName")).map_or_else(|| slot.field_name(), str::to_string);
+        let carries = ChainField::of(&name, slot.kind);
+        if carries.is_none() && p.custom_fields.len() >= crate::custom::MAX_CUSTOM_FIELDS {
             notes.add("there were too many custom fields; the rest were not imported");
             break;
         }
-        let name = d.text_of("Alias").or(d.text_of("FieldName")).map_or_else(|| slot.field_name(), str::to_string);
         let mut list = HashMap::new();
         let mut choices = Vec::new();
         if let Some(values) = d.child("ValueList") {
@@ -716,12 +742,21 @@ fn definitions(p: &mut Project, defs: &[Element], notes: &mut Notes) -> Fields {
                 }
             }
         }
+        out.lists.insert(fid, list);
+        if let Some(f) = carries {
+            out.chain.insert(fid, f);
+            continue;
+        }
         let id = p.ids.next_custom_field();
         p.custom_fields.push(CustomFieldDef { id, name, kind: slot.kind, choices });
         out.by_id.insert(fid, (id, slot.kind));
-        out.lists.insert(fid, list);
     }
     out
+}
+
+/// Minutes from a duration custom field's text.
+fn duration_value(raw: &str) -> Option<Minutes> {
+    codes::duration_of(raw).or_else(|| codes::num_of(raw).filter(|v| v.is_finite()).map(|v| v.round() as Minutes))
 }
 
 fn custom_value(kind: CustomFieldKind, raw: &str) -> Option<CustomValue> {
@@ -752,6 +787,7 @@ struct Links {
     links: Vec<RawLink>,
     /// The start and finish the file stores for each task, to compare with PlanCraft's.
     stored: Vec<(TaskId, DateTime, DateTime)>,
+    chain: ChainFound,
 }
 
 /// Minutes of `value` in `format`'s unit (working time; elapsed units use 24-hour days).
@@ -791,6 +827,7 @@ fn tasks(p: &mut Project, records: &[Element], cals: &Calendars, mut fields: Fie
     let (ids, map) = assign_ids(&uids);
     let mut links = Vec::new();
     let mut stored = Vec::new();
+    let mut found = ChainFound::default();
     let mut prev_level = 0u16;
     let now = crate::dates::now();
     let mpd = p.settings.time.minutes_per_day;
@@ -897,9 +934,37 @@ fn tasks(p: &mut Project, records: &[Element], cals: &Calendars, mut fields: Fie
             }
         }
 
-        // Custom fields and the interim plan fields (Start1–10, Finish1–10).
+        // Custom fields, Critical Chain data and the interim plan fields (Start1–10, Finish1–10).
+        let (mut buffer, mut planned_start, mut planned_size) = (None, None, None);
         for ea in t.all("ExtendedAttribute") {
             let Some(fid) = field_id_of(ea) else { continue };
+            if let Some(f) = fields.chain.get(&fid).copied() {
+                let raw = ea
+                    .text_of("Value")
+                    .map(str::to_string)
+                    .or_else(|| int(ea, "ValueID").and_then(|vid| fields.lists.get(&fid).and_then(|l| l.get(&vid)).cloned()));
+                let Some(raw) = raw else { continue };
+                let unread = match f {
+                    ChainField::Focused => duration_value(&raw).map(|m| task.focused_duration = Some(m.max(0))),
+                    ChainField::Safe => duration_value(&raw).map(|m| task.safe_duration = Some(m.max(0))),
+                    ChainField::Buffer => chain::buffer_kind_of(&raw).map(|k| buffer = Some(k)),
+                    ChainField::OnChain => codes::bool_of(&raw).map(|on| {
+                        if on {
+                            found.on_chain.push(id);
+                        }
+                    }),
+                    ChainField::PlannedStart => codes::datetime_of(&raw).map(|d| planned_start = Some(d)),
+                    ChainField::PlannedSize => duration_value(&raw).map(|m| planned_size = Some(m.max(0))),
+                    ChainField::Settings => chain::settings_of(&raw).map(|s| {
+                        found.settings.get_or_insert(s);
+                    }),
+                }
+                .is_none();
+                if unread && !raw.trim().is_empty() {
+                    notes.add(format!("a value of the Critical Chain field {} could not be read", f.name()));
+                }
+                continue;
+            }
             if let Some((n, is_start)) = codes::interim_of(fid) {
                 let v = ea.text_of("Value").and_then(codes::datetime_of);
                 let entry = interim.entry(n).or_default();
@@ -943,6 +1008,15 @@ fn tasks(p: &mut Project, records: &[Element], cals: &Calendars, mut fields: Fie
                 task.interim.insert(n, Interim { start, finish });
             }
         }
+        if let Some(kind) = buffer {
+            found.buffers.push(FoundBuffer { task: id, kind, planned_start, planned_size });
+        }
+        if let (Some(f), Some(s)) = (task.focused_duration, task.safe_duration)
+            && s < f
+        {
+            task.safe_duration = Some(f);
+            notes.add("a safe estimate shorter than its focused one was raised to it");
+        }
 
         for l in t.all("PredecessorLink") {
             let Some(pred) = int(l, "PredecessorUID") else { continue };
@@ -968,7 +1042,7 @@ fn tasks(p: &mut Project, records: &[Element], cals: &Calendars, mut fields: Fie
         notes.add(format!("the plan has more than {MAX_TASKS} tasks"));
     }
     let ids = map.into_iter().map(|(u, i)| (u, TaskId(i))).collect();
-    Links { ids, links, stored }
+    Links { ids, links, stored, chain: found }
 }
 
 fn predecessors(p: &mut Project, links: Links, notes: &mut Notes) {

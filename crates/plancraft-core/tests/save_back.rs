@@ -329,3 +329,36 @@ fn a_utf16_file_is_written_back_as_utf8() {
     assert!(sb.xml.contains("encoding=\"UTF-8\""), "{}", &sb.xml[..80]);
     assert!(mspdi::from_xml(&sb.xml, "x").is_ok());
 }
+
+#[test]
+fn critical_chain_saves_back_and_its_fields_keep_their_slots() {
+    use plancraft_core::ccpm::CcpmSettings;
+    let xml = project_file();
+    let mut p = imported(&xml);
+    assert!(p.fill_chain_estimates(50) > 0);
+    p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    let buffers = p.tasks.iter().filter(|t| t.buffer.is_some()).count();
+    assert!(buffers > 0);
+    let out = save(&mut p, &xml);
+    in_schema_order(&out);
+    let (back, _) = mspdi::from_xml(&out, "Launch").unwrap();
+    assert_eq!(back.ccpm.as_ref().map(|c| c.critical_chain.clone()), p.ccpm.as_ref().map(|c| c.critical_chain.clone()));
+    assert_eq!(back.tasks.iter().filter(|t| t.buffer.is_some()).count(), buffers);
+    let slot = |xml: &str| {
+        let at = xml.find("<Alias>Focused Duration</Alias>").unwrap();
+        let def = &xml[xml[..at].rfind("<ExtendedAttribute>").unwrap()..at];
+        def[def.find("<FieldID>").unwrap()..def.find("</FieldID>").unwrap()].to_string()
+    };
+    // Written back again after a change: the same slots, defined once.
+    let research = id(&p, "Market research");
+    p.set_chain_estimates(research, Some(480), Some(4 * 480)).unwrap();
+    let again = save(&mut p, &out);
+    assert_eq!(again.matches("<Alias>Focused Duration</Alias>").count(), 1);
+    assert_eq!(slot(&again), slot(&out));
+    // Turned off: the buffers go from the file, and the values the plan no longer has.
+    p.disable_critical_chain().unwrap();
+    let off = save(&mut p, &again);
+    let (back, _) = mspdi::from_xml(&off, "Launch").unwrap();
+    assert!(back.ccpm.is_none() && back.tasks.iter().all(|t| t.buffer.is_none()));
+    assert!(!off.contains("<Value>Project buffer</Value>"));
+}

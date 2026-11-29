@@ -1440,3 +1440,79 @@ fn a_plan_opened_from_a_server_through_the_tools() {
     assert_eq!(c.call("get_task", json!({ "task": a.0 }))["name"], "Hers");
     assert!(c.call_err("undo", json!({})).contains("nothing to undo"));
 }
+
+#[test]
+fn agents_plan_in_critical_chain_mode() {
+    let c = Client::new();
+    c.call("new_project", json!({ "name": "Chain", "start": "2026-10-19" }));
+    let a = c.call("create_task", json!({ "name": "A", "duration": "8d" }))["id"].clone();
+    let b = c.call("create_task", json!({ "name": "B", "duration": "10d", "predecessors": [a] }))["id"].clone();
+    // Estimates as task fields, or in a batch.
+    let cc = c.call("create_task", json!({ "name": "C", "duration": "4d", "focused_duration": "2d", "safe_duration": "4d" }));
+    assert_eq!((cc["focused_duration"].as_str(), cc["safe_duration"].as_str()), (Some("2 days"), Some("4 days")), "{cc}");
+    let cc = cc["id"].clone();
+    let d = c.call("create_task", json!({ "name": "D", "duration": "6d", "predecessors": [b, cc] }))["id"].clone();
+    let m = c.call("create_task", json!({ "name": "Finish", "duration": 0, "predecessors": [d] }))["id"].clone();
+    let r = c.call(
+        "set_chain_estimates",
+        json!({ "estimates": [{ "task": a, "focused": "4d", "safe": "8d" }, { "task": "B", "focused": "6d", "safe": "10d" }, { "task": d, "focused": "3d", "safe": "6d" }] }),
+    );
+    assert_eq!(r["tasks"].as_array().unwrap().len(), 3, "{r}");
+    assert_eq!(r["critical_chain_on"], false);
+    let e = c.call_err("set_chain_estimates", json!({ "estimates": [{ "task": a, "safe": "1d" }] }));
+    assert!(e.contains("shorter"), "{e}");
+    assert_eq!(c.call("get_critical_chain", json!({}))["enabled"], false);
+
+    // On: the worked example's project and feeding buffers and its two finish dates.
+    let r = c.call("enable_critical_chain", json!({}));
+    let names: Vec<&str> = r["critical_chain"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["A", "B", "D", "Finish"], "{r}");
+    assert_eq!(r["buffers"].as_array().unwrap().len(), 2, "{r}");
+    assert_eq!((r["focused_finish"].as_str(), r["committed_finish"].as_str()), (Some("2026-11-04 17:00"), Some("2026-11-12 17:00")), "{r}");
+    let project = r["buffers"].as_array().unwrap().iter().find(|x| x["kind"] == "project").unwrap().clone();
+    assert_eq!((project["size"].as_str(), project["protects"]["id"].clone()), (Some("6 days"), m.clone()), "{project}");
+    let row = c.call("get_task", json!({ "task": project["id"] }));
+    assert_eq!(row["buffer"]["kind"], "project", "{row}");
+    let task_a = c.call("get_task", json!({ "task": a }));
+    assert_eq!((task_a["duration"].as_str(), task_a["focused_duration"].as_str()), (Some("4 days"), Some("4 days")), "{task_a}");
+
+    // Finish date odds: reproducible, and the committed finish is the likely one.
+    let odds = c.call("simulate_finish", json!({ "runs": 500, "dates": ["2026-11-20"] }));
+    assert_eq!(odds, c.call("simulate_finish", json!({ "runs": 500, "dates": ["2026-11-20"] })), "the same seed, the same numbers");
+    assert_eq!((odds["runs"].as_u64(), odds["tasks_with_range"].as_u64()), (Some(500), Some(4)), "{odds}");
+    let chance =
+        |what: &str| odds["chances"].as_array().unwrap().iter().find(|x| x["what"] == what).unwrap()["chance_percent"].as_f64().unwrap();
+    assert!(chance("committed_finish") > 70.0 && chance("focused_finish") < chance("committed_finish"), "{odds}");
+    assert!(odds["p50"].is_string() && odds["p90"].is_string() && odds["dates"][0]["chance_percent"].is_number(), "{odds}");
+    assert!(!odds["most_often_setting_the_finish"].as_array().unwrap().is_empty());
+    assert!(c.call_err("simulate_finish", json!({ "runs": 0 })).contains("between"));
+
+    // Tracking: A runs two days long; the project buffer gives them up and the date holds.
+    c.call("update_task", json!({ "task": a, "actual_duration": "6d" }));
+    let s = c.call("update_buffer_status", json!({ "date": "2026-10-27" }));
+    let pb = s["buffers"].as_array().unwrap().iter().find(|x| x["kind"] == "project").unwrap().clone();
+    assert_eq!((pb["consumed"].as_str(), pb["zone"].as_str()), (Some("2 days"), Some("green")), "{s}");
+    assert_eq!(s["committed_finish"], "2026-11-12 17:00", "{s}");
+    let status = c.call("get_critical_chain", json!({ "history": true }));
+    assert_eq!(status["status_updates"], 1, "{status}");
+    assert_eq!(status["history"].as_array().unwrap().len(), 2, "a trail per buffer: {status}");
+    assert_eq!(status["buffer_status"].as_array().unwrap().len(), 2);
+
+    // Off, and back with undo.
+    let off = c.call("disable_critical_chain", json!({}));
+    assert_eq!(off["was_on"], true);
+    assert_eq!(c.call("get_critical_chain", json!({}))["enabled"], false);
+    assert!(c.call_err("update_buffer_status", json!({})).contains("off"));
+    c.call("undo", json!({}));
+    assert_eq!(c.call("get_critical_chain", json!({}))["enabled"], true);
+    // Settings change on a second run; filling in estimates counts what it filled.
+    let r = c.call("enable_critical_chain", json!({ "method": "root_square_error", "milestone_buffers": true, "min_buffer": "2d" }));
+    assert_eq!(
+        (r["settings"]["method"].as_str(), r["settings"]["min_buffer"].as_str()),
+        (Some("root_square_error"), Some("2 days")),
+        "{r}"
+    );
+    assert!(c.call_err("enable_critical_chain", json!({ "method": "guess" })).contains("method"));
+    assert_eq!(c.call("fill_chain_estimates", json!({}))["filled"], 0, "every task that takes estimates has them");
+    let _ = cc;
+}
