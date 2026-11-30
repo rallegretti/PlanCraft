@@ -167,7 +167,8 @@ proptest! {
         t.splits.push(Split { work: 60, resume: shift(start().and_hms_opt(8, 0, 0).unwrap(), 20 * 480) });
         if chain {
             // Critical Chain on, every task estimated: its settings, saved values and buffers.
-            let leaves: Vec<(TaskId, Minutes)> = p.tasks.iter().filter(|t| !t.sched.is_summary).map(|t| (t.id, t.duration)).collect();
+            let leaves: Vec<(TaskId, Minutes)> =
+                p.tasks.iter().filter(|t| !t.sched.is_summary && !t.is_milestone() && t.duration >= 2).map(|t| (t.id, t.duration)).collect();
             for (id, d) in leaves {
                 p.set_chain_estimates(id, Some(d / 2), Some(d)).unwrap();
             }
@@ -401,7 +402,8 @@ proptest! {
         prop_assert!(off.is_ok(), "{off:?}");
         // Estimates on every task (half its duration focused), so there is safety to pool.
         let estimated = doc.try_edit("estimates", ChangeSource::Agent, |p| {
-            let leaves: Vec<(TaskId, Minutes)> = p.tasks.iter().filter(|t| !t.sched.is_summary).map(|t| (t.id, t.duration)).collect();
+            let leaves: Vec<(TaskId, Minutes)> =
+                p.tasks.iter().filter(|t| !t.sched.is_summary && !t.is_milestone() && t.duration >= 2).map(|t| (t.id, t.duration)).collect();
             for (id, d) in leaves {
                 p.set_chain_estimates(id, Some(d / 2), Some(d))?;
             }

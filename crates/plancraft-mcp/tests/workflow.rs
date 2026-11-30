@@ -1522,10 +1522,11 @@ fn agents_plan_in_critical_chain_mode() {
     assert!(t["safe_duration"].is_null() && t["focused_duration"].is_null(), "{t}");
     let e = c.call_err("set_chain_estimates", json!({ "estimates": [{ "task": cc, "focus": "1d" }] }));
     assert!(e.contains("focus"), "{e}");
-    // Estimates on a milestone are kept, and said to be unused.
-    let r = c.call("set_chain_estimates", json!({ "estimates": [{ "task": m, "focused": "1d", "safe": "2d" }] }));
-    assert_eq!(r["tasks"][0]["uses_estimates"], false);
-    assert!(r["tasks"][0]["note"].is_string(), "{r}");
+    // A milestone has no estimates; a zero or negative one is refused.
+    let e = c.call_err("set_chain_estimates", json!({ "estimates": [{ "task": m, "focused": "1d", "safe": "2d" }] }));
+    assert!(e.contains("milestones"), "{e}");
+    let e = c.call_err("set_chain_estimates", json!({ "estimates": [{ "task": cc, "focused": "0d" }] }));
+    assert!(e.contains("longer than zero"), "{e}");
 
     // Turning it off twice leaves one step to undo.
     c.call("disable_critical_chain", json!({}));

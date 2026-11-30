@@ -823,23 +823,31 @@ struct Planned {
 }
 
 impl Project {
-    /// Sets a task's Critical Chain estimates (`None` clears one).
+    /// Sets a task's Critical Chain estimates (`None` clears one). Each must be longer than zero;
+    /// buffers, summary tasks and milestones have none (clearing both is allowed anywhere).
     pub fn set_chain_estimates(&mut self, id: TaskId, focused: Option<Minutes>, safe: Option<Minutes>) -> PlanResult<()> {
         let bounded = |v: Option<Minutes>, what: &str| match v {
-            Some(m) if !(0..=crate::limits::MAX_MINUTES).contains(&m) => {
-                Err(PlanError::Invalid(format!("the {what} duration is out of range")))
-            }
+            Some(m) if m < 0 => Err(PlanError::Invalid(format!("the {what} estimate cannot be negative"))),
+            Some(0) => Err(PlanError::Invalid(format!("the {what} estimate must be longer than zero"))),
+            Some(m) if m > crate::limits::MAX_MINUTES => Err(PlanError::Invalid(format!("the {what} estimate is out of range"))),
             other => Ok(other),
         };
         let (focused, safe) = (bounded(focused, "focused")?, bounded(safe, "safe")?);
         if let (Some(f), Some(s)) = (focused, safe)
             && s < f
         {
-            return Err(PlanError::Invalid("the safe duration is shorter than the focused one".into()));
+            return Err(PlanError::Invalid("the safe estimate is shorter than the focused one".into()));
         }
-        let t = self.task_mut(id).ok_or(PlanError::TaskNotFound(id))?;
-        if t.buffer.is_some() {
-            return Err(PlanError::Invalid("a buffer has no estimates of its own".into()));
+        let idx = self.require_task(id)?;
+        let summary = self.has_children(idx);
+        let t = self.row_mut(idx)?;
+        if focused.is_some() || safe.is_some() {
+            if t.buffer.is_some() {
+                return Err(PlanError::Invalid("a buffer has no estimates of its own".into()));
+            }
+            if summary || t.is_milestone() {
+                return Err(PlanError::Invalid("summary tasks and milestones have no Critical Chain estimates".into()));
+            }
         }
         t.focused_duration = focused;
         t.safe_duration = safe;
