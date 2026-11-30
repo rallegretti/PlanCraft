@@ -1,6 +1,7 @@
 //! Task Information dialog.
 
 use egui::{Context, RichText, Ui};
+use plancraft_core::ccpm;
 use plancraft_core::custom::CustomFieldKind;
 use plancraft_core::prelude::*;
 use plancraft_core::workspace::Document;
@@ -92,12 +93,64 @@ pub struct TaskInfo {
     most_likely: String,
     pessimistic: String,
     est_work: String,
+    /// Critical Chain estimates (empty: none).
+    focused: String,
+    safe: String,
     deliverable: String,
     members: Vec<TaskRef>,
     notes: String,
     custom: Vec<CustomRow>,
     error: Option<String>,
     summary: bool,
+}
+
+/// Whether a task can have Critical Chain estimates: not a summary task, milestone or buffer.
+fn has_chain_estimates(t: &Task) -> bool {
+    !t.sched.is_summary && !t.is_milestone() && t.buffer.is_none()
+}
+
+/// A buffer's part in the plan: its kind, what it protects, its chain and how it stands.
+fn buffer_info(ui: &mut Ui, p: &Project, t: &Task, b: &ccpm::Buffer) {
+    let weak = theme::pal().TEXT_WEAK;
+    egui::Grid::new("ti_buffer").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        ui.label("Buffer:");
+        ui.label(b.kind.label());
+        ui.end_row();
+        ui.label("Protects:");
+        let protects = b.protects.and_then(|id| p.task(id)).map(|t| t.name.clone());
+        ui.label(protects.unwrap_or_else(|| "The end of the plan".into()));
+        ui.end_row();
+        ui.label("Chain:");
+        let n = b.chain.len();
+        ui.label(if n == 1 { "1 task".to_string() } else { format!("{n} tasks") });
+        ui.end_row();
+        ui.label("Size:");
+        ui.label(p.format_duration(t.duration.max(0), false));
+        ui.end_row();
+        if b.shortened_by > 0 {
+            ui.label("Shortened by:");
+            ui.label(p.format_duration(b.shortened_by, false))
+                .on_hover_text("There was only this much room in front of the critical chain");
+            ui.end_row();
+        }
+        if let Some(s) = ccpm::buffer_status(p).into_iter().find(|s| s.id == t.id) {
+            ui.label("Used:");
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "{} of {} ({:.0}%), with {:.0}% of the chain done",
+                    p.format_duration(s.consumed, false),
+                    p.format_duration(s.planned_size, false),
+                    s.consumed_pct,
+                    s.complete_pct
+                ));
+                let chip = RichText::new(format!(" {} ", s.zone.label())).small().color(theme::pal().CHIP_TEXT);
+                ui.label(chip.background_color(crate::dialogs::critical_chain::zone_color(s.zone)));
+            });
+            ui.end_row();
+        }
+    });
+    ui.add_space(4.0);
+    ui.label(RichText::new("A buffer has no estimates of its own: it holds the safety taken out of its chain.").color(weak));
 }
 
 /// A custom value as text the dialog can edit and parse back (ISO dates, plain numbers).
@@ -173,6 +226,8 @@ impl TaskInfo {
             most_likely: m,
             pessimistic: pe,
             est_work: w,
+            focused: t.focused_duration.map(|m| p.format_duration(m, false)).unwrap_or_default(),
+            safe: t.safe_duration.map(|m| p.format_duration(m, false)).unwrap_or_default(),
             deliverable: t.deliverable.clone(),
             members: t.members.clone(),
             notes: t.notes.clone(),
@@ -226,6 +281,8 @@ impl TaskInfo {
             most_likely,
             pessimistic,
             est_work,
+            focused,
+            safe,
             deliverable,
             notes
         );
@@ -304,6 +361,8 @@ impl TaskInfo {
                 most_likely,
                 pessimistic,
                 est_work,
+                focused,
+                safe,
                 deliverable,
                 notes
             );
@@ -465,6 +524,9 @@ impl TaskInfo {
                 p.set_typed_duration(id, typed).map_err(err)?;
             }
         }
+        if self.focused.trim() != o.focused.trim() || self.safe.trim() != o.safe.trim() {
+            self.apply_chain_estimates(p, o)?;
+        }
         if self.preds != o.preds {
             let mut deps = Vec::new();
             for r in &self.preds {
@@ -513,6 +575,27 @@ impl TaskInfo {
             p.set_resume(id, resume).map_err(err)?;
         }
         Ok(())
+    }
+
+    /// Writes the Critical Chain estimates changed since the dialog opened (`orig`); the other one
+    /// keeps the task's own value. Summary tasks, milestones and buffers have none: in Multiple
+    /// Task Information they are passed over, as their durations are.
+    fn apply_chain_estimates(&self, p: &mut Project, orig: &TaskInfo) -> Result<(), String> {
+        let t = p.task(self.id).ok_or("task was deleted")?;
+        if !has_chain_estimates(t) {
+            return Ok(());
+        }
+        let (now_focused, now_safe) = (t.focused_duration, t.safe_duration);
+        let parse = |s: &str| -> Result<Option<Minutes>, String> {
+            let typed = s.trim();
+            if typed.is_empty() {
+                return Ok(None);
+            }
+            p.parse_duration(typed).map(|(m, _)| Some(m)).ok_or_else(|| format!("'{typed}' is not a valid duration"))
+        };
+        let focused = if self.focused.trim() != orig.focused.trim() { parse(&self.focused)? } else { now_focused };
+        let safe = if self.safe.trim() != orig.safe.trim() { parse(&self.safe)? } else { now_safe };
+        p.set_chain_estimates(self.id, focused, safe).map_err(|e| e.to_string())
     }
 
     /// Writes the Resources tab's changes since the dialog opened (`orig`): resources removed
@@ -945,6 +1028,78 @@ impl TaskInfo {
                 ui.end_row();
             }
         });
+        // Offered once the plan uses Critical Chain, as its columns are.
+        if crate::fields::uses_critical_chain(p) {
+            ui.add_space(8.0);
+            ui.separator();
+            ui.label(RichText::new("Critical Chain").strong());
+            ui.add_space(2.0);
+            self.chain_section(ui, p);
+        }
+    }
+
+    /// The Critical Chain estimates, or for a buffer, what it protects and how it stands.
+    fn chain_section(&mut self, ui: &mut Ui, p: &Project) {
+        let weak = theme::pal().TEXT_WEAK;
+        if !self.is_multi()
+            && let Some(t) = p.task(self.id)
+            && let Some(b) = &t.buffer
+        {
+            buffer_info(ui, p, t, b);
+            return;
+        }
+        let ids: Vec<TaskId> = std::iter::once(self.id).chain(self.others.iter().copied()).collect();
+        let tasks: Vec<&Task> = ids.iter().filter_map(|id| p.task(*id)).filter(|t| has_chain_estimates(t)).collect();
+        if tasks.is_empty() {
+            let what = if self.is_multi() {
+                "These tasks have"
+            } else if self.milestone {
+                "A milestone has"
+            } else {
+                "A summary task has"
+            };
+            ui.label(RichText::new(format!("{what} no Critical Chain estimates.")).color(weak));
+            return;
+        }
+        ui.label(
+            RichText::new(
+                "Focused: a duration with about even odds of being met. Safe: one with about nine in ten. With Critical \
+                 Chain on, the task is planned on its focused estimate and the difference goes into the buffers.",
+            )
+            .color(weak),
+        );
+        ui.add_space(4.0);
+        egui::Grid::new("ti_chain").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+            ui.label("Focused:");
+            ui.add(egui::TextEdit::singleline(&mut self.focused).desired_width(80.0).hint_text("e.g. 3d"));
+            ui.end_row();
+            ui.label("Safe:");
+            ui.add(egui::TextEdit::singleline(&mut self.safe).desired_width(80.0).hint_text("e.g. 5d"));
+            ui.end_row();
+            let parse = |s: &str| p.parse_duration(s.trim()).map(|(m, _)| m);
+            if let (Some(f), Some(s)) = (parse(&self.focused), parse(&self.safe)) {
+                ui.label("Safety:");
+                if s < f {
+                    ui.colored_label(theme::pal().ERROR, "The safe estimate is shorter than the focused one");
+                } else {
+                    ui.label(p.format_duration(s.saturating_sub(f), false));
+                }
+                ui.end_row();
+            }
+        });
+        if !tasks.iter().any(|t| ccpm::takes_estimate(t)) {
+            let whose = if self.is_multi() { "these tasks" } else { "this task" };
+            ui.label(
+                RichText::new(format!(
+                    "Kept, but not used for {whose}: only automatically scheduled, unstarted tasks with a duration use estimates."
+                ))
+                .color(weak),
+            );
+        } else if p.ccpm.is_some() {
+            ui.label(
+                RichText::new("Changed estimates take effect when the buffers are re-planned (Project › Critical Chain).").color(weak),
+            );
+        }
     }
 
     fn custom_tab(&mut self, ui: &mut Ui, p: &Project) {
@@ -1286,5 +1441,76 @@ mod tests {
         let mut info = TaskInfo::new(&p, id, false).unwrap();
         info.fixed_cost = "lots".into();
         assert!(info.apply(&mut p).is_err());
+    }
+
+    fn leaves(p: &Project) -> Vec<TaskId> {
+        p.tasks.iter().filter(|t| ccpm::takes_estimate(t)).map(|t| t.id).collect()
+    }
+
+    /// Critical Chain estimates are typed in the Estimate tab: each box sets its own estimate,
+    /// an emptied box clears it, and the other keeps what the task has (an agent's change too).
+    #[test]
+    fn critical_chain_estimates_are_set_and_cleared_in_task_information() {
+        let mut p = demo();
+        let day = p.settings.time.minutes_per_day;
+        let id = leaves(&p)[0];
+        let mut info = TaskInfo::new(&p, id, false).unwrap();
+        assert_eq!((info.focused.as_str(), info.safe.as_str()), ("", ""));
+        info.focused = "3d".into();
+        info.safe = "5d".into();
+        info.apply(&mut p).unwrap();
+        let t = p.task(id).unwrap();
+        assert_eq!((t.focused_duration, t.safe_duration), (Some(3 * day), Some(5 * day)));
+
+        // Reopened, it shows them; meanwhile an agent changes the safe one; the user empties the
+        // focused one only.
+        let mut info = TaskInfo::new(&p, id, false).unwrap();
+        assert_eq!(info.focused, p.format_duration(3 * day, false));
+        p.set_chain_estimates(id, Some(3 * day), Some(6 * day)).unwrap();
+        info.focused = " ".into();
+        info.apply(&mut p).unwrap();
+        let t = p.task(id).unwrap();
+        assert_eq!((t.focused_duration, t.safe_duration), (None, Some(6 * day)), "the agent's safe estimate stays");
+
+        // A safe estimate shorter than the focused one, or junk, is refused.
+        let mut info = TaskInfo::new(&p, id, false).unwrap();
+        info.focused = "8d".into();
+        assert!(info.apply(&mut p).unwrap_err().contains("shorter"));
+        let mut info = TaskInfo::new(&p, id, false).unwrap();
+        info.safe = "soon".into();
+        assert!(info.apply(&mut p).unwrap_err().contains("not a valid duration"));
+    }
+
+    /// Multiple Task Information: estimates that differ start empty; a typed one goes to every
+    /// task that can have one, while summary tasks, milestones and buffers are passed over.
+    #[test]
+    fn multiple_task_information_sets_chain_estimates_and_passes_over_buffers() {
+        let mut p = demo();
+        p.fill_chain_estimates(50);
+        p.enable_critical_chain(ccpm::CcpmSettings::default()).unwrap();
+        let ids = leaves(&p);
+        let buffer = p.tasks.iter().find(|t| t.buffer.is_some()).unwrap().id;
+        let milestone = p.tasks.iter().find(|t| t.is_milestone()).unwrap().id;
+        let summary = p.tasks.iter().find(|t| t.sched.is_summary).unwrap().id;
+        let picked = [ids[0], ids[1], buffer, milestone, summary];
+        let safe_before: Vec<Option<Minutes>> = ids.iter().take(2).map(|id| p.task(*id).unwrap().safe_duration).collect();
+
+        let mut info = TaskInfo::new_multi(&p, &picked).unwrap();
+        info.focused = "1h".into();
+        info.apply_all(&mut p).unwrap();
+        for (id, safe) in ids.iter().take(2).zip(safe_before) {
+            let t = p.task(*id).unwrap();
+            assert_eq!((t.focused_duration, t.safe_duration), (Some(60), safe), "{}", t.name);
+        }
+        for id in [buffer, milestone, summary] {
+            let t = p.task(id).unwrap();
+            assert_eq!((t.focused_duration, t.safe_duration), (None, None), "{}", t.name);
+        }
+
+        // A single buffer: nothing to set, and nothing is refused.
+        let mut info = TaskInfo::new(&p, buffer, false).unwrap();
+        info.focused = "2d".into();
+        info.apply(&mut p).unwrap();
+        assert_eq!(p.task(buffer).unwrap().focused_duration, None);
     }
 }
