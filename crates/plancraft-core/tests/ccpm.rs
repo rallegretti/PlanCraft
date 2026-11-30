@@ -320,6 +320,40 @@ fn estimates_are_checked() {
     assert!(w.set_chain_estimates(r.buffers[0].id, Some(DAY), None).is_err());
 }
 
+/// Regression: a zero estimate was taken (the mode then left the task's duration alone, while its
+/// whole safe estimate went into the buffer), and summary tasks and milestones took estimates
+/// that no view showed or could clear.
+#[test]
+fn zero_estimates_and_estimates_on_summaries_and_milestones_are_refused() {
+    let mut p = project();
+    let a = task(&mut p, "A", 2, 4);
+    let e = p.set_chain_estimates(a, Some(0), Some(DAY)).unwrap_err().to_string();
+    assert!(e.contains("longer than zero"), "{e}");
+    let e = p.set_chain_estimates(a, Some(-DAY), None).unwrap_err().to_string();
+    assert!(e.contains("negative"), "{e}");
+    assert_eq!(p.task(a).unwrap().focused_duration, Some(2 * DAY), "left as it was");
+
+    let m = milestone(&mut p, "M");
+    assert!(p.set_chain_estimates(m, Some(DAY), None).unwrap_err().to_string().contains("milestones"));
+    let summary = p.add_task("Phase", Some(0));
+    p.indent(a).unwrap();
+    assert!(p.has_children(p.task_index(summary).unwrap()));
+    assert!(p.set_chain_estimates(summary, None, Some(DAY)).is_err());
+    // Clearing is allowed anywhere: a task that became a summary may have kept some.
+    p.task_mut(summary).unwrap().focused_duration = Some(DAY);
+    p.set_chain_estimates(summary, None, None).unwrap();
+    assert_eq!(p.task(summary).unwrap().focused_duration, None);
+
+    // A task that becomes a milestone gives its estimates up, whichever way it does.
+    let b = task(&mut p, "B", 1, 2);
+    p.set_milestone(b, true).unwrap();
+    assert_eq!((p.task(b).unwrap().focused_duration, p.task(b).unwrap().safe_duration), (None, None));
+    let c = task(&mut p, "C", 1, 2);
+    p.set_duration(c, 0, false).unwrap();
+    assert!(p.task(c).unwrap().is_milestone());
+    assert_eq!((p.task(c).unwrap().focused_duration, p.task(c).unwrap().safe_duration), (None, None));
+}
+
 #[test]
 fn an_empty_plan_is_refused_and_left_alone() {
     let mut p = project();

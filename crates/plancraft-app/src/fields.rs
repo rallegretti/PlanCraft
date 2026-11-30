@@ -440,6 +440,10 @@ mod tests {
             assert!(focused.commit(&mut p, id, "1d").is_err());
             assert_eq!(p.task(id).unwrap().focused_duration, None);
         }
+        // Estimates a summary kept from before it was one are cleared by emptying the cell.
+        p.task_mut(summary).unwrap().safe_duration = Some(480);
+        Field::Builtin(TaskCol::SafeDuration).commit(&mut p, summary, "").unwrap();
+        assert_eq!(p.task(summary).unwrap().safe_duration, None);
     }
 
     #[test]

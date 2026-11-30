@@ -21,12 +21,12 @@ pub fn tools() -> Vec<Tool> {
         Tool::new(
             "set_chain_estimates",
             "Set Critical Chain estimates",
-            "Set tasks' Critical Chain estimates: 'focused' (aggressive, about even odds; the mode schedules on it) and 'safe' (with the usual safety, about nine in ten; safe minus focused is the safety pooled into buffers). They change nothing until Critical Chain mode is turned on (enable_critical_chain); while it is on, run enable_critical_chain again to rework the buffers (that starts the buffer history afresh). Only automatically scheduled, unstarted tasks with a duration use them. Finish date odds (simulate_finish) also draw durations from them.",
+            "Set tasks' Critical Chain estimates: 'focused' (aggressive, about even odds; the mode schedules on it) and 'safe' (with the usual safety, about nine in ten; safe minus focused is the safety pooled into buffers). They change nothing until Critical Chain mode is turned on (enable_critical_chain); while it is on, run enable_critical_chain again to rework the buffers (that starts the buffer history afresh). Only automatically scheduled, unstarted tasks with a duration use them; summary tasks, milestones and buffers have none (a milestone loses its estimates). Finish date odds (simulate_finish) also draw durations from them.",
             schema(
                 json!({
                     "estimates": {
                         "type": "array",
-                        "description": "One entry per task: {\"task\": 12, \"focused\": \"3d\", \"safe\": \"5d\"}. An estimate left out stays as it is; null clears it. Safe must not be shorter than focused.",
+                        "description": "One entry per task: {\"task\": 12, \"focused\": \"3d\", \"safe\": \"5d\"}. An estimate left out stays as it is; null clears it. Each must be longer than zero, and safe must not be shorter than focused.",
                         "items": {
                             "type": "object",
                             "properties": {

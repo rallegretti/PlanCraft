@@ -109,7 +109,7 @@ impl Project {
             || self.tasks.get(si).is_some_and(|t| t.mode == ScheduleMode::Manual)
     }
 
-    fn require_task(&self, id: TaskId) -> PlanResult<usize> {
+    pub(crate) fn require_task(&self, id: TaskId) -> PlanResult<usize> {
         self.task_index(id).ok_or(PlanError::TaskNotFound(id))
     }
 
@@ -118,7 +118,7 @@ impl Project {
         self.tasks.get(idx).ok_or_else(|| PlanError::Internal(format!("row {idx} is out of range")))
     }
 
-    fn row_mut(&mut self, idx: usize) -> PlanResult<&mut Task> {
+    pub(crate) fn row_mut(&mut self, idx: usize) -> PlanResult<&mut Task> {
         self.tasks.get_mut(idx).ok_or_else(|| PlanError::Internal(format!("row {idx} is out of range")))
     }
 
@@ -889,6 +889,9 @@ impl Project {
         // manually (a summary, handled above, never becomes one).
         if minutes == 0 && t.kind == TaskKind::Task {
             t.kind = TaskKind::Milestone;
+            // A milestone has no Critical Chain estimates.
+            t.focused_duration = None;
+            t.safe_duration = None;
         } else if minutes > 0 && t.kind == TaskKind::Milestone && t.members.is_empty() {
             t.kind = TaskKind::Task;
         }
@@ -922,6 +925,9 @@ impl Project {
             t.kind = TaskKind::Milestone;
             t.duration = 0;
             t.estimated = false;
+            // A milestone has no Critical Chain estimates.
+            t.focused_duration = None;
+            t.safe_duration = None;
         } else {
             t.kind = TaskKind::Task;
             if t.duration == 0 {

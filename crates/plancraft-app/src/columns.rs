@@ -708,10 +708,13 @@ pub fn commit(col: TaskCol, p: &mut Project, id: TaskId, text: &str) -> Result<(
             };
         }
         // Summaries, milestones and buffers have none: clearing them (a selection spanning them)
-        // changes nothing; a value is refused.
+        // clears any they kept from before (a task that became one); a value is refused.
         FocusedDuration | SafeDuration if summary || p.task(id).is_some_and(|t| t.is_milestone() || t.buffer.is_some()) => {
             if !text.trim().is_empty() {
                 return Err("summary tasks, milestones and buffers have no Critical Chain estimates".into());
+            }
+            if p.task(id).is_some_and(|t| t.focused_duration.is_some() || t.safe_duration.is_some()) {
+                p.set_chain_estimates(id, None, None).map_err(err)?;
             }
         }
         FocusedDuration | SafeDuration => {

@@ -600,7 +600,7 @@ fn buffer_name(p: &Project, s: &BufferStatus) -> String {
 }
 
 /// The colour of a zone (the status chips' colours).
-fn zone_color(z: Zone) -> egui::Color32 {
+pub(crate) fn zone_color(z: Zone) -> egui::Color32 {
     match z {
         Zone::Green => theme::pal().CHIP_OK,
         Zone::Yellow => theme::pal().CHIP_WARN,
