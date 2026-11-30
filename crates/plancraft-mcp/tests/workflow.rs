@@ -1442,6 +1442,29 @@ fn a_plan_opened_from_a_server_through_the_tools() {
 }
 
 #[test]
+fn phases_held_by_dates_get_phase_buffers_over_mcp() {
+    // Phase A, then phase B held by a date two days after A's focused finish (Mon 2026-10-26):
+    // A's 2-day phase buffer, in whole days, runs past it and is reported.
+    let c = Client::new();
+    c.call("new_project", json!({ "name": "Phases", "start": "2026-10-19" }));
+    c.call("create_task", json!({ "name": "A", "duration": "8d", "focused_duration": "4d", "safe_duration": "8d" }));
+    c.call(
+        "create_task",
+        json!({ "name": "B", "duration": "4d", "focused_duration": "2d", "safe_duration": "4d", "constraint_type": "snet", "constraint_date": "2026-10-26" }),
+    );
+    let r = c.call("enable_critical_chain", json!({}));
+    let phase = r["buffers"].as_array().unwrap().iter().find(|x| x["kind"] == "phase").unwrap().clone();
+    assert_eq!((phase["size"].as_str(), phase["protects"]["name"].as_str()), (Some("2 days"), Some("B")), "{r}");
+    assert_eq!(r["overlaps"].as_array().unwrap().len(), 1, "{r}");
+    assert!(r["warning"].as_str().unwrap().contains("phase buffers"), "{r}");
+    assert!(r["dangling"].as_array().unwrap().is_empty(), "{r}");
+    // Moving B's date out by a day clears the overlap; B does not move otherwise.
+    c.call("update_task", json!({ "task": "B", "constraint_type": "snet", "constraint_date": "2026-10-27" }));
+    let now = c.call("get_critical_chain", json!({}));
+    assert!(now["overlaps"].as_array().unwrap().is_empty(), "{now}");
+}
+
+#[test]
 fn agents_plan_in_critical_chain_mode() {
     let c = Client::new();
     c.call("new_project", json!({ "name": "Chain", "start": "2026-10-19" }));

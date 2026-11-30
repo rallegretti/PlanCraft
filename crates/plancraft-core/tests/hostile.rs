@@ -402,8 +402,9 @@ proptest! {
         milestone_buffers in any::<bool>(),
         level in any::<bool>(),
         whole_days in any::<bool>(),
+        held in prop::collection::vec(any::<prop::sample::Index>(), 0..4),
     ) {
-        use plancraft_core::ccpm::{BufferMethod, CcpmSettings};
+        use plancraft_core::ccpm::{BufferKind, BufferMethod, CcpmSettings};
         let mut doc = Document::new(1, demo_project(start()), None);
         for op in ops {
             let _ = doc.try_edit("junk", ChangeSource::Agent, |p| apply(p, &op));
@@ -420,6 +421,20 @@ proptest! {
             Ok::<(), PlanError>(())
         });
         prop_assert!(estimated.is_ok(), "{estimated:?}");
+        // Some tasks held by a Start No Earlier Than date where they start (phases on fixed
+        // dates, which get phase buffers).
+        let leaves: Vec<TaskId> = doc.project.tasks.iter().filter(|t| !t.sched.is_summary && t.sched.start.is_some()).map(|t| t.id).collect();
+        if !leaves.is_empty() {
+            let chosen: Vec<TaskId> = held.iter().map(|i| leaves[i.index(leaves.len())]).collect();
+            let dated = doc.try_edit("dates", ChangeSource::Agent, |p| {
+                for id in &chosen {
+                    let Some(t) = p.task_mut(*id) else { continue };
+                    t.constraint = Constraint { kind: ConstraintKind::Snet, date: t.sched.start };
+                }
+                Ok::<(), PlanError>(())
+            });
+            prop_assert!(dated.is_ok(), "{dated:?}");
+        }
         // Everything a task and an assignment hold (the schedule aside, but for the dates).
         let shape = |p: &Project| -> Vec<String> {
             p.tasks
@@ -445,6 +460,14 @@ proptest! {
                 let joins = b.protects.and_then(|id| doc.project.task(id)).and_then(|t| t.sched.start);
                 prop_assert!(finish <= joins, "a feeding buffer runs into the critical chain");
             }
+            // A phase buffer holds a chain, protects a task (not a buffer), and leads to nothing.
+            for b in r.buffers.iter().filter(|b| b.kind == BufferKind::Phase) {
+                let protected = b.protects.and_then(|id| doc.project.task(id));
+                prop_assert!(!b.chain.is_empty() && protected.is_some_and(|t| t.buffer.is_none()), "{b:?}");
+                prop_assert!(!doc.project.tasks.iter().any(|t| t.predecessors.iter().any(|d| d.predecessor.local() == Some(b.id))));
+            }
+            let again = plancraft_core::ccpm::report(&doc.project);
+            prop_assert!(again.as_ref() == Some(r), "the report reads back as enable gave it");
             let mut copy = doc.project.clone();
             prop_assert!(limits::sanitize(&mut copy).is_empty(), "Critical Chain left values out of range");
             let off = doc.try_edit("off", ChangeSource::Agent, |p| p.disable_critical_chain());

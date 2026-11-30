@@ -1350,3 +1350,181 @@ fn the_history_keeps_the_newest_points() {
     assert!(h.iter().all(|x| x.date > first), "the first day went");
     assert_eq!(h.last().unwrap().date, plancraft_core::dates::add_days(first, days as i64 - 1).unwrap());
 }
+
+/// The test plan from issue 48 (its Project 2): five phases of tasks one after another, each
+/// ending in a design review, then the submission after the last. Every phase after the first is
+/// held by a Start No Earlier Than date where the one before ends with its buffer (half its
+/// safety): Feb 8, Mar 17, Apr 20 and May 27, 2027, at 13:00. The day counts are the focused
+/// estimates; the safe ones are twice as long. `linked` also links each review to the next
+/// phase's first task.
+struct Phased {
+    p: Project,
+    /// Each phase's tasks and its review, in order.
+    phases: Vec<Vec<TaskId>>,
+    submission: TaskId,
+}
+
+const PHASE_DAYS: [&[i64]; 5] = [&[5, 2, 10], &[1, 5, 2, 10], &[10, 5, 1], &[2, 10, 5, 1], &[5, 2, 10]];
+
+fn phase_dates() -> [DateTime; 4] {
+    [dt(2027, 2, 8, 13), dt(2027, 3, 17, 13), dt(2027, 4, 20, 13), dt(2027, 5, 27, 13)]
+}
+
+fn phased(linked: bool) -> Phased {
+    let mut p = Project::new("MedDev", d(2027, 1, 4));
+    let mut phases = Vec::new();
+    for (k, days) in PHASE_DAYS.iter().enumerate() {
+        let summary = p.add_task(format!("Phase 2.{k}"), None);
+        let mut ids: Vec<TaskId> =
+            days.iter().enumerate().map(|(n, f)| task(&mut p, &format!("Task 2.{k}.{}", n + 1), *f, 2 * f)).collect();
+        ids.push(milestone(&mut p, &format!("Design Review 2.{k}")));
+        for id in &ids {
+            p.task_mut(*id).unwrap().outline_level = 2;
+        }
+        p.task_mut(summary).unwrap().outline_level = 1;
+        for w in ids.windows(2) {
+            fs(&mut p, w[0], w[1]);
+        }
+        if let Some(date) = k.checked_sub(1).map(|i| phase_dates()[i]) {
+            p.task_mut(ids[0]).unwrap().constraint = Constraint { kind: ConstraintKind::Snet, date: Some(date) };
+        }
+        phases.push(ids);
+    }
+    let submission = milestone(&mut p, "510(k) Submission");
+    fs(&mut p, *phases[4].last().unwrap(), submission);
+    if linked {
+        for k in 0..4 {
+            fs(&mut p, *phases[k].last().unwrap(), phases[k + 1][0]);
+        }
+    }
+    recalculate(&mut p);
+    Phased { p, phases, submission }
+}
+
+/// Buffers of a kind, in the order of their rows.
+fn buffers_of(r: &ccpm::CcpmReport, kind: BufferKind) -> Vec<&ccpm::BufferInfo> {
+    r.buffers.iter().filter(|b| b.kind == kind).collect()
+}
+
+/// Half-day buffers, as the test plan has them.
+fn exact() -> CcpmSettings {
+    CcpmSettings { whole_days: false, ..CcpmSettings::default() }
+}
+
+#[test]
+fn phases_held_by_dates_get_phase_buffers() {
+    let Phased { mut p, phases, submission } = phased(false);
+    let before = shape(&p);
+    let r = p.enable_critical_chain(exact()).unwrap();
+    assert!(r.dangling.is_empty(), "every phase is protected: {:?}", r.dangling);
+    assert!(r.overlaps.is_empty(), "{:?}", r.overlaps);
+    assert!(buffers_of(&r, BufferKind::Feeding).is_empty());
+    let phase = buffers_of(&r, BufferKind::Phase);
+    // Half the safety of each phase, as the test plan works them out.
+    let sizes: Vec<Minutes> = phase.iter().map(|b| b.size).collect();
+    assert_eq!(sizes, vec![DAY * 17 / 2, 9 * DAY, 8 * DAY, 9 * DAY]);
+    for (k, b) in phase.iter().enumerate() {
+        assert_eq!(b.chain, phases[k], "phase {k}: its tasks and review");
+        assert_eq!(b.protects, Some(phases[k + 1][0]), "phase {k}: the next phase's first task");
+        // Right after the review, ending where the next phase starts (nothing moves).
+        assert!(start(&p, b.id) >= finish(&p, *phases[k].last().unwrap()));
+        assert_eq!(start(&p, phases[k + 1][0]), phase_dates()[k]);
+        assert!(finish(&p, b.id) <= phase_dates()[k]);
+        assert_eq!(p.task(b.id).unwrap().deadline, Some(phase_dates()[k]));
+    }
+    assert_eq!((start(&p, phase[0].id), finish(&p, phase[0].id)), (dt(2027, 1, 27, 8), dt(2027, 2, 8, 12)));
+    // The last phase is the critical chain, with the project buffer before the submission.
+    assert_eq!(r.critical_chain, [phases[4].clone(), vec![submission]].concat());
+    let pb = buffers_of(&r, BufferKind::Project);
+    assert_eq!((pb.len(), pb[0].size, pb[0].protects), (1, DAY * 17 / 2, Some(submission)));
+    assert_eq!(finish(&p, submission), dt(2027, 7, 1, 17));
+    assert_eq!(r.committed_finish, Some(dt(2027, 7, 1, 17)));
+
+    // Working it out again gives the same buffers; turning it off puts the plan back.
+    let again = chain_shape(&p);
+    p.enable_critical_chain(exact()).unwrap();
+    assert_eq!(chain_shape(&p), again);
+    p.disable_critical_chain().unwrap();
+    assert_eq!(shape(&p), before);
+}
+
+#[test]
+fn a_phase_buffer_running_past_the_next_phase_shows_as_an_overlap() {
+    // In whole days the half-day buffers round up and run half a day into the next phase.
+    let Phased { mut p, phases, .. } = phased(false);
+    let r = p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    let phase: Vec<TaskId> = buffers_of(&r, BufferKind::Phase).iter().map(|b| b.id).collect();
+    assert_eq!(phase.len(), 4);
+    assert_eq!(r.overlaps, vec![phase[0]], "the first phase's 8.5-day buffer became 9 days");
+    let warned = &p.task(phase[0]).unwrap().sched.warnings;
+    assert!(warned.iter().any(|w| w.contains("deadline")), "{warned:?}");
+    for (k, first) in phases.iter().skip(1).map(|ph| ph[0]).enumerate() {
+        assert_eq!(start(&p, first), phase_dates()[k], "the dates hold");
+    }
+
+    // A phase running late runs into the next one, which stays on its date.
+    let Phased { mut p, phases, .. } = phased(false);
+    p.enable_critical_chain(exact()).unwrap();
+    let late = phases[1][1];
+    let had = p.task(late).unwrap().duration;
+    p.set_duration(late, had + DAY, false).unwrap();
+    recalculate(&mut p);
+    let r = ccpm::report(&p).unwrap();
+    let second = buffers_of(&r, BufferKind::Phase)[1].id;
+    assert_eq!(r.overlaps, vec![second]);
+    assert_eq!(start(&p, phases[2][0]), phase_dates()[1]);
+    // Tracking: the phase has used a day of its buffer, and the buffer shrinks to keep the date.
+    let status = p.track_buffers(d(2027, 2, 15)).unwrap();
+    let s = status.iter().find(|s| s.id == second).unwrap();
+    assert_eq!((s.kind, s.consumed), (BufferKind::Phase, DAY));
+    assert_eq!(p.task(second).unwrap().duration, 8 * DAY);
+    assert!(ccpm::report(&p).unwrap().overlaps.is_empty());
+}
+
+#[test]
+fn linked_phases_held_by_dates_get_phase_buffers_too() {
+    // Linked as well as held by dates (one by its summary's date): each phase still waits for
+    // its date, and gets a phase buffer rather than a feeding one.
+    let Phased { mut p, phases, .. } = phased(true);
+    let summary = p.tasks[p.tasks.iter().position(|t| t.id == phases[2][0]).unwrap() - 1].id;
+    let date = p.task(phases[2][0]).unwrap().constraint;
+    p.task_mut(phases[2][0]).unwrap().constraint = Constraint::default();
+    p.task_mut(summary).unwrap().constraint = date;
+    recalculate(&mut p);
+    let r = p.enable_critical_chain(exact()).unwrap();
+    assert!(buffers_of(&r, BufferKind::Feeding).is_empty(), "{:?}", r.buffers);
+    let phase = buffers_of(&r, BufferKind::Phase);
+    assert_eq!(phase.iter().map(|b| b.protects).collect::<Vec<_>>(), (1..5).map(|k| Some(phases[k][0])).collect::<Vec<_>>());
+    assert!(r.overlaps.is_empty() && r.dangling.is_empty());
+    for (k, first) in phases.iter().skip(1).map(|ph| ph[0]).enumerate() {
+        assert_eq!(start(&p, first), phase_dates()[k]);
+    }
+    // Linked, a phase running late (by more than its buffer) pushes the next one past its date:
+    // an overlap all the same, and the next phase, starting late, now runs into its own
+    // buffer's due date too. The phase after that still starts on its date.
+    let late = phases[1][1];
+    let had = p.task(late).unwrap().duration;
+    p.set_duration(late, had + 10 * DAY, false).unwrap();
+    recalculate(&mut p);
+    let r = ccpm::report(&p).unwrap();
+    assert_eq!(r.overlaps, vec![phase[1].id, phase[2].id]);
+    assert!(start(&p, phases[2][0]) > phase_dates()[1]);
+    assert_eq!(start(&p, phases[3][0]), phase_dates()[2]);
+}
+
+#[test]
+fn project_xml_carries_phase_buffers_back() {
+    let Phased { mut p, .. } = phased(false);
+    p.enable_critical_chain(exact()).unwrap();
+    let (xml, _) = plancraft_core::mspdi::to_xml(&p);
+    assert!(xml.contains("<Value>Phase buffer</Value>"));
+    let (back, notes) = through_xml(&p);
+    assert!(!notes.iter().any(|n| n.contains("at other times")), "{notes:?}");
+    // (A summary's own duration comes back as the span of its subtasks.)
+    let leaves = |p: &Project| -> Vec<String> {
+        let rows = chain_shape(p);
+        p.tasks.iter().zip(rows).filter(|(t, _)| !t.sched.is_summary).map(|(_, r)| r).collect()
+    };
+    assert_eq!(leaves(&back), leaves(&p));
+    assert_eq!(ccpm::report(&back), ccpm::report(&p));
+}
