@@ -36,6 +36,9 @@ pub struct PrintDialog {
     sending: Option<Receiver<Result<String, String>>>,
     status: Option<(bool, String)>,
     cache: Option<(String, Arc<print::Document>)>,
+    /// The finish date odds for the Critical Chain report: the plan (handle, revision) they were
+    /// worked out for, and the simulation (none when no task has a range).
+    odds: Option<(u64, u64, Option<plancraft_core::montecarlo::Simulation>)>,
     /// Set by "Save as PDF…"; taken by the app.
     pub pending_pdf: Option<PendingPdf>,
 }
@@ -56,6 +59,7 @@ impl PrintDialog {
             sending: None,
             status: None,
             cache: None,
+            odds: None,
             pending_pdf: None,
         }
     }
@@ -127,7 +131,12 @@ impl PrintDialog {
                 return d.clone();
             }
         }
-        let d = Arc::new(printing::document(&doc.project, st, self.view, &self.setup, from, to));
+        // The odds run once for each version of the plan, not each time the page setup changes.
+        if self.view == PrintView::Chain && !self.odds.as_ref().is_some_and(|(h, r, _)| (*h, *r) == (doc.handle, doc.revision)) {
+            self.odds = Some((doc.handle, doc.revision, print::chain::simulation(&doc.project)));
+        }
+        let odds = self.odds.as_ref().and_then(|(_, _, s)| s.as_ref());
+        let d = Arc::new(printing::document(&doc.project, st, self.view, &self.setup, from, to, odds));
         self.cache = Some((key, d.clone()));
         d
     }
@@ -202,7 +211,7 @@ impl PrintDialog {
                     ui.vertical(|ui| {
                         ui.set_width(290.0);
                         egui::ScrollArea::vertical().max_height(h).show(ui, |ui| {
-                            self.settings(ui, &pages, &mut print_now, &mut save_pdf, &mut close);
+                            self.settings(ui, &doc.project, &pages, &mut print_now, &mut save_pdf, &mut close);
                         });
                     });
                     ui.separator();
@@ -233,9 +242,20 @@ impl PrintDialog {
         true
     }
 
-    fn settings(&mut self, ui: &mut Ui, pages: &print::Document, print_now: &mut bool, save_pdf: &mut bool, close: &mut bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn settings(
+        &mut self,
+        ui: &mut Ui,
+        project: &plancraft_core::model::Project,
+        pages: &print::Document,
+        print_now: &mut bool,
+        save_pdf: &mut bool,
+        close: &mut bool,
+    ) {
         let weak = theme::pal().TEXT_WEAK;
         let drawing = self.view.is_drawing();
+        // The Critical Chain report always fits the page's width and has no blank pages.
+        let report = self.view == PrintView::Chain;
         let heading = |ui: &mut Ui, t: &str| {
             ui.add_space(6.0);
             ui.label(RichText::new(t).strong());
@@ -243,7 +263,8 @@ impl PrintDialog {
         egui::Grid::new("print_main").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
             ui.label("View");
             egui::ComboBox::from_id_salt("print_view").width(170.0).selected_text(self.view.label()).show_ui(ui, |ui| {
-                for v in PrintView::ALL {
+                let current = self.view;
+                for v in PrintView::ALL.into_iter().filter(|v| v.offered(project) || *v == current) {
                     if ui.selectable_value(&mut self.view, v, v.label()).clicked() {
                         self.page = 0;
                     }
@@ -345,44 +366,46 @@ impl PrintDialog {
                 ui.end_row();
             }
         });
-        heading(ui, if drawing { "Size" } else { "Timescale" });
-        // Diagrams have their own size setting, so sizing one never changes the Gantt's timescale.
-        let mut wide = match if drawing { s.drawing_fit } else { s.timescale } {
-            TimescaleFit::PagesWide(n) => n,
-            TimescaleFit::AsShown => 0,
-        };
-        ui.horizontal(|ui| {
-            if ui.radio(wide > 0, "Fit to").clicked() && wide == 0 {
-                wide = 1;
-            }
-            let mut n = wide.max(1);
-            if ui.add_enabled(wide > 0, egui::DragValue::new(&mut n).range(1..=print::MAX_PAGES_WIDE)).changed() {
-                wide = n;
-            }
-            ui.label(if wide == 1 { "page wide" } else { "pages wide" });
-        });
-        if ui.radio(wide == 0, if drawing { "Actual size (scale above)" } else { "As zoomed on screen" }).clicked() {
-            wide = 0;
-        }
-        let fit = if wide == 0 { TimescaleFit::AsShown } else { TimescaleFit::PagesWide(wide) };
-        if drawing {
-            s.drawing_fit = fit;
-        } else {
-            s.timescale = fit;
-        }
-        if drawing {
-            heading(ui, "Pages");
-            ui.checkbox(&mut s.print_blank_pages, "Print pages with nothing on them");
-        } else {
-            heading(ui, "Columns and pages");
+        if !report {
+            heading(ui, if drawing { "Size" } else { "Timescale" });
+            // Diagrams have their own size setting, so sizing one never changes the Gantt's timescale.
+            let mut wide = match if drawing { s.drawing_fit } else { s.timescale } {
+                TimescaleFit::PagesWide(n) => n,
+                TimescaleFit::AsShown => 0,
+            };
             ui.horizontal(|ui| {
-                ui.label("Repeat the first");
-                ui.add(egui::DragValue::new(&mut s.repeat_columns).range(0..=20));
-                ui.label("columns on every page");
+                if ui.radio(wide > 0, "Fit to").clicked() && wide == 0 {
+                    wide = 1;
+                }
+                let mut n = wide.max(1);
+                if ui.add_enabled(wide > 0, egui::DragValue::new(&mut n).range(1..=print::MAX_PAGES_WIDE)).changed() {
+                    wide = n;
+                }
+                ui.label(if wide == 1 { "page wide" } else { "pages wide" });
             });
-            ui.checkbox(&mut s.print_all_columns, "Print all table columns")
-                .on_hover_text("Otherwise only the columns left of the divider print, as on screen");
-            ui.checkbox(&mut s.print_blank_pages, "Print pages with no bars on them");
+            if ui.radio(wide == 0, if drawing { "Actual size (scale above)" } else { "As zoomed on screen" }).clicked() {
+                wide = 0;
+            }
+            let fit = if wide == 0 { TimescaleFit::AsShown } else { TimescaleFit::PagesWide(wide) };
+            if drawing {
+                s.drawing_fit = fit;
+            } else {
+                s.timescale = fit;
+            }
+            if drawing {
+                heading(ui, "Pages");
+                ui.checkbox(&mut s.print_blank_pages, "Print pages with nothing on them");
+            } else {
+                heading(ui, "Columns and pages");
+                ui.horizontal(|ui| {
+                    ui.label("Repeat the first");
+                    ui.add(egui::DragValue::new(&mut s.repeat_columns).range(0..=20));
+                    ui.label("columns on every page");
+                });
+                ui.checkbox(&mut s.print_all_columns, "Print all table columns")
+                    .on_hover_text("Otherwise only the columns left of the divider print, as on screen");
+                ui.checkbox(&mut s.print_blank_pages, "Print pages with no bars on them");
+            }
         }
         heading(ui, "Header and footer");
         for (label, texts) in [("Header", &mut s.header), ("Footer", &mut s.footer)] {

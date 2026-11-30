@@ -83,7 +83,7 @@ Critical Chain (optional per plan): set_chain_estimates / fill_chain_estimates (
 get_critical_chain, update_buffer_status (after entering progress), disable_critical_chain; simulate_finish gives finish date odds for any plan with estimates. \
 Custom fields: list_custom_fields / create_custom_field (text with optional pick-list, number, cost, date, duration, flag); set values with \
 update_task's `custom` object, e.g. {\"Status\": \"Done\"}. \
-Printing: export_pdf writes the Gantt chart or task table as a paginated PDF; set_page_setup changes paper, orientation, scale, \
+Printing: export_pdf writes the Gantt chart, task table, Network Diagram, Task Board or Critical Chain report as a paginated PDF; set_page_setup changes paper, orientation, scale, \
 timescale width, legend, header and footer (saved with the plan).
 
 Every change is a single undoable step attributed to the agent (undo / redo / get_history), and the schedule is recalculated automatically. \

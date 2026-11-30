@@ -93,7 +93,14 @@ pub fn items(p: &Project, d: &Diagram, opts: NetPrintOptions, pal: &Palette) -> 
     for (k, node) in d.nodes.iter().enumerate() {
         let (Some(br), Some(t)) = (d.rect(k), p.tasks.get(node.task)) else { continue };
         let r = Rect::new(br.x, br.y, br.w, br.h);
-        let (edge, edge_w) = if t.sched.critical { (pal.bar_critical, 1.8) } else { (pal.bar_task_edge, 1.0) };
+        // A Critical Chain buffer: no work, the safety pooled from its chain.
+        let (edge, edge_w, fill) = if t.buffer.is_some() {
+            (pal.bar_buffer_edge, 1.2, pal.bar_buffer)
+        } else if t.sched.critical {
+            (pal.bar_critical, 1.8, pal.white)
+        } else {
+            (pal.bar_task_edge, 1.0, pal.white)
+        };
         let stroke = Stroke::new(edge_w, edge);
         if t.is_milestone() {
             // Pointed ends mark milestones.
@@ -107,14 +114,14 @@ pub fn items(p: &Project, d: &Diagram, opts: NetPrintOptions, pal: &Palette) -> 
                 pt(r.x + c, r.bottom()),
                 pt(r.x, my),
             ];
-            out.push(Item::Polygon { points: shape.clone(), fill: pal.white });
+            out.push(Item::Polygon { points: shape.clone(), fill });
             let mut outline = shape;
             if let Some(&first) = outline.first() {
                 outline.push(first);
             }
             out.push(Item::Line { points: outline, stroke });
         } else {
-            out.push(Item::Rect { rect: r, fill: Some(pal.white), stroke: Some(stroke) });
+            out.push(Item::Rect { rect: r, fill: Some(fill), stroke: Some(stroke) });
         }
         if t.sched.is_summary {
             // A band along the top marks summaries.

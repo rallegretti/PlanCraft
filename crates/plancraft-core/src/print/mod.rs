@@ -7,6 +7,7 @@
 
 pub mod board;
 pub mod canvas;
+pub mod chain;
 pub mod fallback;
 pub mod font;
 pub mod layout;

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use plancraft_core::dates::prelude::*;
 
+use plancraft_core::montecarlo::Simulation;
 use plancraft_core::prelude::*;
 use plancraft_core::print::layout::Palette;
 use plancraft_core::print::{self, Align, ChartOptions, PrintCell, PrintColumn, PrintJob, PrintRow, RowKind, Sheet, font};
@@ -35,10 +36,12 @@ pub enum PrintView {
     Resources,
     Network,
     Board,
+    /// The Critical Chain report: buffers, the fever chart and the finish date odds.
+    Chain,
 }
 
 impl PrintView {
-    pub const ALL: [PrintView; 7] = [
+    pub const ALL: [PrintView; 8] = [
         PrintView::Gantt,
         PrintView::Tracking,
         PrintView::Baselines,
@@ -46,6 +49,7 @@ impl PrintView {
         PrintView::Resources,
         PrintView::Network,
         PrintView::Board,
+        PrintView::Chain,
     ];
 
     pub fn label(self) -> &'static str {
@@ -57,12 +61,19 @@ impl PrintView {
             PrintView::Resources => "Resource Sheet",
             PrintView::Network => "Network Diagram",
             PrintView::Board => "Task Board",
+            PrintView::Chain => "Critical Chain",
         }
     }
 
     /// A drawing printed as it is (tiled over pages) rather than a table with a timescale.
     pub fn is_drawing(self) -> bool {
-        matches!(self, PrintView::Network | PrintView::Board)
+        matches!(self, PrintView::Network | PrintView::Board | PrintView::Chain)
+    }
+
+    /// Whether the Print window offers it for `p`: the Critical Chain report only while the plan
+    /// has the mode on.
+    pub fn offered(self, p: &Project) -> bool {
+        self != PrintView::Chain || p.ccpm.is_some()
     }
 
     /// The printable view closest to what is on screen.
@@ -192,7 +203,9 @@ pub fn sheet(p: &Project, st: &UiState, view: PrintView, all_columns: bool) -> (
         PrintView::TaskTable => (task_sheet(p, st, view.label(), &pal, true), None),
         PrintView::Resources => (views::resource_sheet::print_sheet(p, &pal), None),
         // Drawings are not sheets (see `drawing`); an empty sheet if asked anyway.
-        PrintView::Network | PrintView::Board => (Sheet { title: view.label().into(), columns: Vec::new(), rows: Vec::new() }, None),
+        PrintView::Network | PrintView::Board | PrintView::Chain => {
+            (Sheet { title: view.label().into(), columns: Vec::new(), rows: Vec::new() }, None)
+        }
     }
 }
 
@@ -225,7 +238,8 @@ fn drawing(p: &Project, st: &UiState, view: PrintView) -> (Vec<print::Item>, f32
     }
 }
 
-/// Lays out `view` with `setup` over `from..=to` (the whole project when `None`).
+/// Lays out `view` with `setup` over `from..=to` (the whole project when `None`). `odds`: the
+/// plan's finish date simulation, for the Critical Chain report.
 pub fn document(
     p: &Project,
     st: &UiState,
@@ -233,7 +247,12 @@ pub fn document(
     setup: &print::PageSetup,
     from: Option<Date>,
     to: Option<Date>,
+    odds: Option<&Simulation>,
 ) -> print::Document {
+    if view == PrintView::Chain {
+        let as_of = crate::dialogs::critical_chain::as_of(p);
+        return print::chain::document(p, setup, odds, as_of, plancraft_core::dates::now());
+    }
     if view.is_drawing() {
         let (items, width, height) = drawing(p, st, view);
         return print::layout_canvas(&print::CanvasJob {
@@ -457,7 +476,7 @@ mod tests {
         let (wide, _) = super::sheet(&p, &st, PrintView::Gantt, true);
         assert!(narrow.columns.len() < wide.columns.len() && narrow.columns.len() >= 2);
         // And the whole thing lays out and writes.
-        let doc = document(&p, &st, PrintView::Gantt, &print::PageSetup::default(), None, None);
+        let doc = document(&p, &st, PrintView::Gantt, &print::PageSetup::default(), None, None, None);
         assert!(!doc.pages.is_empty());
         assert!(print::pdf::write(&doc).starts_with(b"%PDF"));
     }
@@ -481,7 +500,7 @@ mod tests {
         assert_eq!(PrintView::for_view(ViewKind::Board), PrintView::Board);
         let setup = print::PageSetup::default();
         for view in [PrintView::Network, PrintView::Board] {
-            let doc = document(&p, &st, view, &setup, None, None);
+            let doc = document(&p, &st, view, &setup, None, None, None);
             assert!(!doc.pages.is_empty() && !doc.truncated);
             let mut all = Vec::new();
             for page in &doc.pages {
@@ -498,7 +517,7 @@ mod tests {
         // The view's filter applies: no milestones means fewer boxes and cards.
         let count = |st: &UiState, view| {
             let mut all = Vec::new();
-            for page in &document(&p, st, view, &setup, None, None).pages {
+            for page in &document(&p, st, view, &setup, None, None, None).pages {
                 texts(&page.items, &mut all);
             }
             all.iter().filter(|t| t.starts_with("Start: ") || t.starts_with("Due ")).count()
@@ -507,5 +526,50 @@ mod tests {
         st.filter = crate::state::TaskFilter::Milestones;
         assert!(count(&st, PrintView::Network) < net);
         assert!(count(&st, PrintView::Board) < board);
+    }
+
+    /// The Critical Chain report is offered only while the plan has the mode on; it prints the
+    /// plan's buffers, and buffers show in the Network Diagram printout in their own colour.
+    #[test]
+    fn critical_chain_prints_its_report_and_buffers() {
+        let mut p = plancraft_core::sample::demo_project(plancraft_core::dates::ymd(2026, 11, 2).unwrap());
+        assert!(!PrintView::Chain.offered(&p) && PrintView::Gantt.offered(&p));
+        p.fill_chain_estimates(50);
+        p.enable_critical_chain(Default::default()).unwrap();
+        assert!(PrintView::Chain.offered(&p) && PrintView::Chain.is_drawing());
+        let st = UiState::default();
+        let setup = print::PageSetup::default();
+        let sim = print::chain::simulation(&p);
+        let doc = document(&p, &st, PrintView::Chain, &setup, None, None, sim.as_ref());
+        let mut all = Vec::new();
+        for page in &doc.pages {
+            texts(&page.items, &mut all);
+        }
+        assert!(all.iter().any(|t| t == "Critical Chain: Product Launch"), "{all:?}");
+        assert!(all.iter().any(|t| t == "Finish date odds") && all.iter().any(|t| t.starts_with("Project buffer")));
+        assert!(print::pdf::write(&doc).starts_with(b"%PDF"));
+        // Without odds the report leaves that section out.
+        let mut without = Vec::new();
+        for page in &document(&p, &st, PrintView::Chain, &setup, None, None, None).pages {
+            texts(&page.items, &mut without);
+        }
+        assert!(!without.iter().any(|t| t == "Finish date odds"));
+
+        fn fills(items: &[print::Item], out: &mut Vec<print::Rgb>) {
+            for i in items {
+                match i {
+                    print::Item::Rect { fill: Some(f), .. } => out.push(*f),
+                    print::Item::Polygon { fill, .. } => out.push(*fill),
+                    print::Item::Clip { items, .. } => fills(items, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut colours = Vec::new();
+        for page in &document(&p, &st, PrintView::Network, &setup, None, None, None).pages {
+            fills(&page.items, &mut colours);
+        }
+        let buffers = p.tasks.iter().filter(|t| t.buffer.is_some()).count();
+        assert_eq!(colours.iter().filter(|c| **c == Palette::default().bar_buffer).count(), buffers);
     }
 }
