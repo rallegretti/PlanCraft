@@ -89,7 +89,15 @@ fn chain_text(p: &Project, ids: &[TaskId]) -> String {
 /// The phase buffers running past the start of the task held by a date after them ("2 buffers:
 /// Phase buffer (Task 2.1.1) … Phase buffer (Task 2.3.1)").
 pub fn overlap_text(p: &Project, ids: &[TaskId]) -> String {
-    let name = |id: Option<&TaskId>| short(&id.and_then(|id| p.task(*id)).map_or_else(|| "?".to_string(), |t| t.name.clone()), 34);
+    // "Phase buffer (Design review)": the kind and the task it protects, as named now.
+    let name = |id: Option<&TaskId>| {
+        let b = id.and_then(|id| p.task(*id)).and_then(|t| t.buffer.as_ref());
+        match (b, b.and_then(|b| b.protects).and_then(|id| p.task(id))) {
+            (Some(b), Some(t)) => format!("{} ({})", b.kind.label(), short(&t.name, 30)),
+            (Some(b), None) => b.kind.label().to_string(),
+            (None, _) => "?".to_string(),
+        }
+    };
     match ids.len() {
         0 => "none".into(),
         1 => format!("1 buffer: {}", name(ids.first())),

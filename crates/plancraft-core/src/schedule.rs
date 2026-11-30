@@ -1253,6 +1253,14 @@ fn calculate(p: &mut Project) -> ScheduleReport {
     // project level on top of the leaves.
     let own = rollup_summaries(p);
 
+    // A phase buffer running into the next phase (held by its date), as the dates are now.
+    let overruns: HashMap<TaskId, DateTime> = crate::ccpm::phase_overruns(p).into_iter().collect();
+    for t in p.tasks.iter_mut().filter(|_| !overruns.is_empty()) {
+        if let Some(next) = overruns.get(&t.id) {
+            t.sched.warnings.push(format!("Finishes after the next phase starts ({})", next.format("%Y-%m-%d")));
+        }
+    }
+
     // Project-level rollup.
     let leaves: Vec<&Task> = p.tasks.iter().filter(|t| !t.sched.is_summary && t.active).collect();
     // The project spans its leaves and its manually scheduled summaries (whose dates are their own).

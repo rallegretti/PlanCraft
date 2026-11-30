@@ -1430,7 +1430,7 @@ fn phases_held_by_dates_get_phase_buffers() {
         assert!(start(&p, b.id) >= finish(&p, *phases[k].last().unwrap()));
         assert_eq!(start(&p, phases[k + 1][0]), phase_dates()[k]);
         assert!(finish(&p, b.id) <= phase_dates()[k]);
-        assert_eq!(p.task(b.id).unwrap().deadline, Some(phase_dates()[k]));
+        assert_eq!(p.task(b.id).unwrap().deadline, None, "the next phase's start is checked as it is, not copied");
     }
     assert_eq!((start(&p, phase[0].id), finish(&p, phase[0].id)), (dt(2027, 1, 27, 8), dt(2027, 2, 8, 12)));
     // The last phase is the critical chain, with the project buffer before the submission.
@@ -1456,11 +1456,22 @@ fn a_phase_buffer_running_past_the_next_phase_shows_as_an_overlap() {
     let phase: Vec<TaskId> = buffers_of(&r, BufferKind::Phase).iter().map(|b| b.id).collect();
     assert_eq!(phase.len(), 4);
     assert_eq!(r.overlaps, vec![phase[0]], "the first phase's 8.5-day buffer became 9 days");
-    let warned = &p.task(phase[0]).unwrap().sched.warnings;
-    assert!(warned.iter().any(|w| w.contains("deadline")), "{warned:?}");
+    let warned = |p: &Project| p.task(phase[0]).unwrap().sched.warnings.iter().any(|w| w.contains("next phase starts"));
+    assert!(warned(&p), "{:?}", p.task(phase[0]).unwrap().sched.warnings);
     for (k, first) in phases.iter().skip(1).map(|ph| ph[0]).enumerate() {
         assert_eq!(start(&p, first), phase_dates()[k], "the dates hold");
     }
+    // Regression: moving the next phase's date (as the warning advises) clears it at once, in
+    // the report and on the row, without working the chain out again.
+    let next = phases[1][0];
+    p.task_mut(next).unwrap().constraint.date = Some(dt(2027, 2, 9, 13));
+    recalculate(&mut p);
+    assert!(!ccpm::report(&p).unwrap().overlaps.contains(&phase[0]));
+    assert!(!warned(&p), "{:?}", p.task(phase[0]).unwrap().sched.warnings);
+    p.task_mut(next).unwrap().constraint.date = Some(dt(2027, 2, 5, 13));
+    recalculate(&mut p);
+    assert!(ccpm::report(&p).unwrap().overlaps.contains(&phase[0]));
+    assert!(warned(&p));
 
     // A phase running late runs into the next one, which stays on its date.
     let Phased { mut p, phases, .. } = phased(false);
@@ -1486,11 +1497,7 @@ fn linked_phases_held_by_dates_get_phase_buffers_too() {
     // Linked as well as held by dates (one by its summary's date): each phase still waits for
     // its date, and gets a phase buffer rather than a feeding one.
     let Phased { mut p, phases, .. } = phased(true);
-    let summary = p.tasks[p.tasks.iter().position(|t| t.id == phases[2][0]).unwrap() - 1].id;
-    let date = p.task(phases[2][0]).unwrap().constraint;
-    p.task_mut(phases[2][0]).unwrap().constraint = Constraint::default();
-    p.task_mut(summary).unwrap().constraint = date;
-    recalculate(&mut p);
+    held_by_its_summary(&mut p, &phases);
     let r = p.enable_critical_chain(exact()).unwrap();
     assert!(buffers_of(&r, BufferKind::Feeding).is_empty(), "{:?}", r.buffers);
     let phase = buffers_of(&r, BufferKind::Phase);
@@ -1512,19 +1519,149 @@ fn linked_phases_held_by_dates_get_phase_buffers_too() {
     assert_eq!(start(&p, phases[3][0]), phase_dates()[2]);
 }
 
+/// Moves the date holding phase 2.2 from its first task to its summary.
+fn held_by_its_summary(p: &mut Project, phases: &[Vec<TaskId>]) {
+    let summary = p.tasks[p.tasks.iter().position(|t| t.id == phases[2][0]).unwrap() - 1].id;
+    let date = p.task(phases[2][0]).unwrap().constraint;
+    p.task_mut(phases[2][0]).unwrap().constraint = Constraint::default();
+    p.task_mut(summary).unwrap().constraint = date;
+    recalculate(p);
+}
+
 #[test]
 fn project_xml_carries_phase_buffers_back() {
-    let Phased { mut p, .. } = phased(false);
-    p.enable_critical_chain(exact()).unwrap();
-    let (xml, _) = plancraft_core::mspdi::to_xml(&p);
-    assert!(xml.contains("<Value>Phase buffer</Value>"));
-    let (back, notes) = through_xml(&p);
-    assert!(!notes.iter().any(|n| n.contains("at other times")), "{notes:?}");
-    // (A summary's own duration comes back as the span of its subtasks.)
-    let leaves = |p: &Project| -> Vec<String> {
-        let rows = chain_shape(p);
-        p.tasks.iter().zip(rows).filter(|(t, _)| !t.sched.is_summary).map(|(_, r)| r).collect()
-    };
-    assert_eq!(leaves(&back), leaves(&p));
+    for linked in [false, true] {
+        let Phased { mut p, phases, .. } = phased(linked);
+        if linked {
+            held_by_its_summary(&mut p, &phases);
+        }
+        p.enable_critical_chain(exact()).unwrap();
+        let (xml, _) = plancraft_core::mspdi::to_xml(&p);
+        assert!(xml.contains("<Value>Phase buffer</Value>"));
+        let (back, notes) = through_xml(&p);
+        assert!(!notes.iter().any(|n| n.contains("at other times")), "{notes:?}");
+        // (A summary's own duration comes back as the span of its subtasks.)
+        let leaves = |p: &Project| -> Vec<String> {
+            let rows = chain_shape(p);
+            p.tasks.iter().zip(rows).filter(|(t, _)| !t.sched.is_summary).map(|(_, r)| r).collect()
+        };
+        assert_eq!(leaves(&back), leaves(&p), "linked: {linked}");
+        assert_eq!(ccpm::report(&back), ccpm::report(&p), "linked: {linked}");
+    }
+}
+
+fn hold(p: &mut Project, id: TaskId, kind: ConstraintKind, at: DateTime) {
+    p.task_mut(id).unwrap().constraint = Constraint { kind, date: Some(at) };
+}
+
+fn phase_buffers(p: &Project) -> Vec<(Vec<TaskId>, Option<TaskId>)> {
+    p.tasks
+        .iter()
+        .filter_map(|t| t.buffer.as_ref())
+        .filter(|b| b.kind == BufferKind::Phase)
+        .map(|b| (b.chain.clone(), b.protects))
+        .collect()
+}
+
+#[test]
+fn a_parallel_stream_of_the_same_phase_is_not_the_next_phase() {
+    // Regression: phase 2 (held by its summary's date) runs two streams side by side, C → D and
+    // E → F. C → D's buffer protected E, which starts with it, so it "ran into" it at once.
+    let mut p = project();
+    let a = task(&mut p, "A", 2, 4);
+    let b = task(&mut p, "B", 2, 4);
+    fs(&mut p, a, b);
+    let s2 = p.add_task("Phase 2", None);
+    let streams: Vec<TaskId> = ["C", "D", "E", "F"].iter().map(|n| task(&mut p, n, 2, 4)).collect();
+    fs(&mut p, streams[0], streams[1]);
+    fs(&mut p, streams[2], streams[3]);
+    let s3 = p.add_task("Phase 3", None);
+    let g = task(&mut p, "G", 4, 8);
+    for id in streams.iter().chain([&g]) {
+        p.task_mut(*id).unwrap().outline_level = 2;
+    }
+    hold(&mut p, s2, ConstraintKind::Snet, dt(2026, 11, 9, 8));
+    hold(&mut p, s3, ConstraintKind::Snet, dt(2026, 12, 7, 8));
+    recalculate(&mut p);
+    let r = p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    assert!(r.overlaps.is_empty() && r.dangling.is_empty(), "{r:?}");
+    let mut got = phase_buffers(&p);
+    got.sort();
+    let mut want = vec![(vec![a, b], Some(streams[0])), (vec![streams[0], streams[1]], Some(g)), (vec![streams[2], streams[3]], Some(g))];
+    want.sort();
+    assert_eq!(got, want);
+    // Read back from Project XML, each buffer protects the same task.
+    let (back, _) = through_xml(&p);
+    assert_eq!(ccpm::report(&back), ccpm::report(&p));
+}
+
+#[test]
+fn must_start_on_dates_and_milestones_hold_phases_too() {
+    for gate_is_milestone in [false, true] {
+        let mut p = project();
+        let a = task(&mut p, "A", 4, 8);
+        let gate = if gate_is_milestone { milestone(&mut p, "Gate") } else { task(&mut p, "B", 2, 4) };
+        let kind = if gate_is_milestone { ConstraintKind::Snet } else { ConstraintKind::Mso };
+        hold(&mut p, gate, kind, dt(2026, 11, 16, 8));
+        let z = task(&mut p, "Z", 2, 4);
+        fs(&mut p, gate, z);
+        recalculate(&mut p);
+        let r = p.enable_critical_chain(CcpmSettings::default()).unwrap();
+        assert!(r.dangling.is_empty(), "milestone gate: {gate_is_milestone}; {r:?}");
+        assert_eq!(phase_buffers(&p), vec![(vec![a], Some(gate))], "milestone gate: {gate_is_milestone}");
+        assert_eq!(start(&p, gate), dt(2026, 11, 16, 8));
+        p.disable_critical_chain().unwrap();
+        assert_eq!(p.task(gate).unwrap().constraint.kind, kind, "its own date comes back");
+    }
+}
+
+#[test]
+fn a_date_that_holds_no_phase_gets_no_phase_buffer() {
+    // A manually scheduled task with a date, and a held task above the chain in the outline (not
+    // linked to it), are no phase the chain comes before: it stays dangling.
+    for manual in [true, false] {
+        let mut p = project();
+        let (a, b) = if manual {
+            let a = task(&mut p, "A", 4, 8);
+            let b = task(&mut p, "B", 2, 4);
+            (a, b)
+        } else {
+            let b = task(&mut p, "B", 2, 4);
+            let a = task(&mut p, "A", 4, 8);
+            (a, b)
+        };
+        hold(&mut p, b, ConstraintKind::Snet, dt(2026, 11, 16, 8));
+        if manual {
+            p.task_mut(b).unwrap().mode = ScheduleMode::Manual;
+        }
+        let z = task(&mut p, "Z", 2, 4);
+        fs(&mut p, b, z);
+        recalculate(&mut p);
+        let r = p.enable_critical_chain(CcpmSettings::default()).unwrap();
+        assert!(phase_buffers(&p).is_empty(), "manual: {manual}; {:?}", phase_buffers(&p));
+        assert!(r.dangling.contains(&a), "manual: {manual}; {r:?}");
+    }
+}
+
+#[test]
+fn project_xml_reads_a_phase_chain_back_as_it_was_made() {
+    // Regression: read back, a phase chain walked on through a task already on a feeding chain
+    // (F1, feeding H2 through F2), so G's phase buffer held F1's safety twice.
+    let mut p = project();
+    let f1 = task(&mut p, "F1", 2, 4);
+    let f2 = task(&mut p, "F2", 2, 4);
+    let g = task(&mut p, "G", 1, 2);
+    let h = task(&mut p, "H", 6, 12);
+    let h2 = task(&mut p, "H2", 2, 4);
+    fs(&mut p, f1, f2);
+    fs(&mut p, f2, h2);
+    fs(&mut p, f1, g);
+    fs(&mut p, h, h2);
+    hold(&mut p, h, ConstraintKind::Snet, dt(2026, 11, 2, 8));
+    recalculate(&mut p);
+    p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    assert_eq!(phase_buffers(&p), vec![(vec![g], Some(h))]);
+    let (back, _) = through_xml(&p);
+    assert_eq!(phase_buffers(&back), phase_buffers(&p));
     assert_eq!(ccpm::report(&back), ccpm::report(&p));
 }

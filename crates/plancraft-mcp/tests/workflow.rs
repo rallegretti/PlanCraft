@@ -1458,10 +1458,18 @@ fn phases_held_by_dates_get_phase_buffers_over_mcp() {
     assert_eq!(r["overlaps"].as_array().unwrap().len(), 1, "{r}");
     assert!(r["warning"].as_str().unwrap().contains("phase buffers"), "{r}");
     assert!(r["dangling"].as_array().unwrap().is_empty(), "{r}");
-    // Moving B's date out by a day clears the overlap; B does not move otherwise.
+    // The phase buffer moves nothing: B stays on its date, and the buffer row says it runs late.
+    let b = c.call("get_task", json!({ "task": "B" }));
+    assert_eq!(b["start"], "2026-10-26 08:00", "{b}");
+    let row = c.call("get_task", json!({ "task": phase["id"] }));
+    assert!(row.to_string().contains("next phase starts"), "{row}");
+    // Moving B's date out by a day clears the overlap at once, on the row too.
     c.call("update_task", json!({ "task": "B", "constraint_type": "snet", "constraint_date": "2026-10-27" }));
     let now = c.call("get_critical_chain", json!({}));
     assert!(now["overlaps"].as_array().unwrap().is_empty(), "{now}");
+    assert_eq!(c.call("get_task", json!({ "task": "B" }))["start"], "2026-10-27 08:00");
+    let row = c.call("get_task", json!({ "task": phase["id"] }));
+    assert!(!row.to_string().contains("next phase starts"), "{row}");
 }
 
 #[test]

@@ -156,6 +156,7 @@ proptest! {
         Just(serde_json::json!("+262143-12-31T23:59:59")),
         Just(serde_json::json!("-262143-01-01")),
         Just(serde_json::json!("24:00-23:00")),
+        Just(serde_json::json!("phase")),
         Just(serde_json::json!([])),
         Just(serde_json::json!({})),
         "\\PC{0,12}".prop_map(serde_json::Value::from),
@@ -172,7 +173,10 @@ proptest! {
             for (id, d) in leaves {
                 p.set_chain_estimates(id, Some(d / 2), Some(d)).unwrap();
             }
-            p.enable_critical_chain(plancraft_core::ccpm::CcpmSettings { milestone_buffers: true, ..Default::default() }).unwrap();
+            static PHASE: std::sync::OnceLock<Option<TaskId>> = std::sync::OnceLock::new();
+            hold_a_phase(&mut p, &PHASE, |p| {
+                p.enable_critical_chain(plancraft_core::ccpm::CcpmSettings { milestone_buffers: true, ..Default::default() }).unwrap();
+            });
             // Buffer status tracked twice: the fever chart's history.
             p.track_buffers(start()).unwrap();
             p.track_buffers(plancraft_core::dates::add_days(start(), 7).unwrap()).unwrap();
@@ -468,6 +472,16 @@ proptest! {
             }
             let again = plancraft_core::ccpm::report(&doc.project);
             prop_assert!(again.as_ref() == Some(r), "the report reads back as enable gave it");
+            // The odds and the printed report work with whatever buffers it made.
+            check_simulation(&doc.project)?;
+            let printed = plancraft_core::print::chain::document(
+                &doc.project,
+                &doc.project.page_setup,
+                None,
+                start(),
+                start().and_hms_opt(9, 0, 0).unwrap(),
+            );
+            prop_assert!(!printed.pages.is_empty());
             let mut copy = doc.project.clone();
             prop_assert!(limits::sanitize(&mut copy).is_empty(), "Critical Chain left values out of range");
             let off = doc.try_edit("off", ChangeSource::Agent, |p| p.disable_critical_chain());
@@ -1368,9 +1382,38 @@ fn mspdi_sample() -> String {
     p.save_plan(PlanSlot::Scheduled, PlanSlot::Interim(1), &Scope::default()).unwrap();
     // Critical Chain data too: estimates, buffers of every kind, where they were planned.
     p.fill_chain_estimates(50);
-    p.enable_critical_chain(plancraft_core::ccpm::CcpmSettings { milestone_buffers: true, ..Default::default() }).unwrap();
+    static PHASE: std::sync::OnceLock<Option<TaskId>> = std::sync::OnceLock::new();
+    hold_a_phase(&mut p, &PHASE, |p| {
+        p.enable_critical_chain(plancraft_core::ccpm::CcpmSettings { milestone_buffers: true, ..Default::default() }).unwrap();
+    });
     p.track_buffers(plancraft_core::dates::add_days(start(), 10).unwrap()).unwrap();
     plancraft_core::mspdi::to_xml(&p).0
+}
+
+/// Holds a task of `p` by a Start No Earlier Than date where it starts, one that gives a phase
+/// buffer once `on` turns Critical Chain on (which it then does), so the sweeps' plans hold every
+/// kind of buffer. The choice is remembered in `chosen`: each plan is built the same way.
+fn hold_a_phase(p: &mut Project, chosen: &std::sync::OnceLock<Option<TaskId>>, on: impl Fn(&mut Project)) {
+    let at_start = |p: &mut Project, id: TaskId| {
+        let t = p.task_mut(id).unwrap();
+        t.constraint = Constraint { kind: ConstraintKind::Snet, date: t.sched.start };
+        recalculate(p);
+    };
+    let has_phase =
+        |p: &Project| p.tasks.iter().any(|t| t.buffer.as_ref().is_some_and(|b| b.kind == plancraft_core::ccpm::BufferKind::Phase));
+    let pick = *chosen.get_or_init(|| {
+        let leaves: Vec<TaskId> = p.tasks.iter().filter(|t| !t.sched.is_summary && t.sched.start.is_some()).map(|t| t.id).collect();
+        leaves.into_iter().find(|id| {
+            let mut q = p.clone();
+            at_start(&mut q, *id);
+            on(&mut q);
+            has_phase(&q)
+        })
+    });
+    let id = pick.expect("a task of the demo plan holds a phase");
+    at_start(p, id);
+    on(p);
+    assert!(has_phase(p), "the plan holds a phase buffer");
 }
 
 thread_local! {
@@ -1451,6 +1494,8 @@ proptest! {
         Just("25:61:61".to_string()),
         Just(String::new()),
         Just("Feeding buffer".to_string()),
+        Just("Phase buffer".to_string()),
+        Just("phase".to_string()),
         Just("{\"percent\": 65535, \"min_buffer\": -9223372036854775808}".to_string()),
         Just("{\"method\": \"bogus\"}".to_string()),
         "\\PC{0,12}",
