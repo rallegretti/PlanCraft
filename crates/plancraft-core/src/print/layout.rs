@@ -280,20 +280,37 @@ pub(crate) fn boxed_text(out: &mut Vec<Item>, r: Rect, s: &str, size: f32, color
     out.push(text(pt(x, baseline), size, color, bold, fitted));
 }
 
-/// Diagonal stripes across a Critical Chain buffer's bar (clipped to it; at most a few hundred
-/// however long the bar is).
-fn stripes(out: &mut Vec<Item>, bar: Rect, color: Rgb) {
-    if !(bar.w.is_finite() && bar.h.is_finite()) || bar.w <= 0.0 || bar.h <= 0.0 {
+/// Room between a buffer's stripes, in points.
+const STRIPE_STEP: f32 = 4.5;
+/// The most stripes one bar gets on a page (far more than a page is wide).
+const MAX_STRIPES: usize = 1000;
+
+/// Diagonal stripes across the part of a Critical Chain buffer's bar inside `visible` (the page
+/// body), clipped to it, evenly spaced from the bar's start, as the screen draws them. Worked out
+/// from the visible part, so a bar far off the page (a huge x, where adding a step to it changes
+/// nothing) costs nothing.
+fn stripes(out: &mut Vec<Item>, bar: Rect, visible: Rect, color: Rgb) {
+    let finite = |r: &Rect| [r.x, r.y, r.w, r.h].iter().all(|v| v.is_finite());
+    if !finite(&bar) || !finite(&visible) || bar.w <= 0.0 || bar.h <= 0.0 {
         return;
     }
-    let step = (bar.w / 400.0).max(4.5);
-    let mut lines = Vec::new();
-    let mut x = bar.x - bar.h;
-    while x < bar.right() {
-        lines.push(Item::Line { points: vec![pt(x, bar.bottom()), pt(x + bar.h, bar.y)], stroke: Stroke::new(0.5, color) });
-        x += step;
+    let (left, right) = (bar.x.max(visible.x), bar.right().min(visible.right()));
+    if right <= left {
+        return;
     }
-    out.push(Item::Clip { rect: bar, items: lines });
+    let h = bar.h;
+    // The first stripe touching the visible part, on the bar's own spacing.
+    let first = left - h - (left - h - bar.x).rem_euclid(STRIPE_STEP);
+    let mut lines = Vec::new();
+    for k in 0..MAX_STRIPES {
+        let x = first + k as f32 * STRIPE_STEP;
+        if x >= right {
+            break;
+        }
+        lines.push(Item::Line { points: vec![pt(x, bar.bottom()), pt(x + h, bar.y)], stroke: Stroke::new(0.5, color) });
+    }
+    let clip = Rect::new(left, bar.y, right - left, h);
+    out.push(Item::Clip { rect: clip, items: lines });
 }
 
 fn hline(out: &mut Vec<Item>, x0: f32, x1: f32, y: f32, stroke: Stroke) {
@@ -717,7 +734,7 @@ impl Chart<'_> {
                 } else {
                     out.push(Item::Rect { rect: bar, fill: Some(fill), stroke: Some(Stroke::new(0.6, edge)) });
                     if t.buffer.is_some() {
-                        stripes(out, bar, edge);
+                        stripes(out, bar, body, edge);
                     }
                 }
                 if manual {
@@ -889,7 +906,7 @@ fn legend(out: &mut Vec<Item>, job: &PrintJob, opts: &ChartOptions, r: Rect) {
         entries.push(("Buffer", |o, c, p| {
             let r = Rect::new(c.x, c.y - 3.5, 22.0, 7.0);
             o.push(Item::Rect { rect: r, fill: Some(p.bar_buffer), stroke: Some(Stroke::new(0.6, p.bar_buffer_edge)) });
-            stripes(o, r, p.bar_buffer_edge);
+            stripes(o, r, r, p.bar_buffer_edge);
         }));
     }
     if opts.progress {
@@ -1361,16 +1378,53 @@ mod tests {
         assert!(striped > buffers, "stripes on every buffer bar and the legend swatch ({striped})");
     }
 
+    /// Regression: a buffer bar far off the page (a huge x, where adding the stripe step changes
+    /// nothing) looped until memory ran out; stripes cover only the page, evenly spaced.
     #[test]
-    fn stripes_stay_bounded_on_a_very_long_bar() {
-        let mut out = Vec::new();
-        stripes(&mut out, Rect::new(0.0, 0.0, 1e7, 7.0), Rgb(0, 0, 0));
-        let Some(Item::Clip { items, .. }) = out.first() else { panic!("no clip") };
-        assert!(items.len() <= 402, "{}", items.len());
-        let mut none = Vec::new();
-        stripes(&mut none, Rect::new(0.0, 0.0, f32::NAN, 7.0), Rgb(0, 0, 0));
-        stripes(&mut none, Rect::new(0.0, 0.0, 0.0, 7.0), Rgb(0, 0, 0));
-        assert!(none.is_empty());
+    fn stripes_cover_only_the_page_and_stay_bounded() {
+        let page = Rect::new(0.0, 0.0, 700.0, 500.0);
+        let black = Rgb(0, 0, 0);
+        let count = |bar: Rect| {
+            let mut out = Vec::new();
+            stripes(&mut out, bar, page, black);
+            match out.first() {
+                Some(Item::Clip { rect, items }) => {
+                    assert!(rect.x >= page.x && rect.right() <= page.right() + 0.01);
+                    items.len()
+                }
+                _ => 0,
+            }
+        };
+        // A long bar: stripes over the page's width only, at the fixed spacing.
+        let n = count(Rect::new(-1e7, 10.0, 2e7, 7.0));
+        assert!((150..=160).contains(&n), "{n}");
+        // Far off the page, either side, at any size: nothing.
+        for x in [1e8, 3e9, -1e12, f32::MAX / 2.0] {
+            assert_eq!(count(Rect::new(x, 10.0, 1e6, 7.0)), 0);
+        }
+        assert_eq!(count(Rect::new(0.0, 0.0, f32::NAN, 7.0)), 0);
+        assert_eq!(count(Rect::new(0.0, 0.0, 0.0, 7.0)), 0);
+        assert_eq!(count(Rect::new(f32::INFINITY, 0.0, 5.0, 7.0)), 0);
+        // A short bar on the page: stripes across it (one starts left of it, clipped).
+        assert_eq!(count(Rect::new(100.0, 10.0, 45.0, 7.0)), 12);
+    }
+
+    /// Regression: printing a Critical Chain plan over a far-off date range at several pages
+    /// wide put its buffers' bars at huge x, and striping them never ended (out of memory).
+    #[test]
+    fn a_critical_chain_plan_prints_over_a_far_off_range() {
+        let mut p = sample::demo_project(crate::dates::ymd(2026, 11, 2).unwrap());
+        p.fill_chain_estimates(50);
+        p.enable_critical_chain(Default::default()).unwrap();
+        let sheet = task_sheet(&p, true);
+        for (year, wide) in [(2299, 20), (2299, 5), (1900, 20)] {
+            let setup = PageSetup { timescale: TimescaleFit::PagesWide(wide), ..Default::default() };
+            let mut j = job(&p, &setup, &sheet, true);
+            j.from = crate::dates::ymd(year, 1, 1);
+            j.to = crate::dates::ymd(year, 1, 2);
+            let doc = layout(&j);
+            assert!(!doc.pages.is_empty() && doc.pages.len() <= MAX_PAGES);
+        }
     }
 
     /// Every point an item draws at (a clip counts as its rectangle: what it holds is cut to it).

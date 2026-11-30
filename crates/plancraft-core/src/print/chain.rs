@@ -216,7 +216,11 @@ fn blocks(p: &Project, sim: Option<&Simulation>, as_of: Date, pal: &Palette) -> 
             let text = format!("{} (lead to neither the chain nor a buffer)", chain_text(p, &r.dangling));
             y = field(o, y, "Not protected:", &text, pal.error, pal);
         }
-        let when = history.iter().map(|h| h.date).max().map_or_else(|| "not updated yet".to_string(), day);
+        // As the Critical Chain window says it: as of the status date (or today), and when the
+        // buffers were last updated.
+        let updated = history.iter().map(|h| h.date).filter(|d| *d <= as_of).max();
+        let when =
+            format!("{} ({})", day(as_of), updated.map_or_else(|| "not updated yet".to_string(), |d| format!("last updated {}", day(d))));
         field(o, y, "Buffer status as of:", &when, pal.text, pal)
     }));
     if report.is_some() && !status.is_empty() {
@@ -265,22 +269,32 @@ pub fn document(p: &Project, setup: &PageSetup, sim: Option<&Simulation>, as_of:
     let top = frame.top() + if frame.has_header { GAP } else { 0.0 };
     let body_w = frame.w.max(1.0);
     let body_h = (frame.h - top - frame.bottom() - if frame.has_footer { GAP } else { 0.0 }).max(1.0);
-    let k = (body_w / WIDTH).min(1.0);
+    let blocks = blocks(p, sim, as_of, &pal);
+    // As wide as the page, and small enough that every block fits on a page (a large scale on
+    // short paper would otherwise cut the tallest at the page's foot).
+    let tallest = blocks.iter().map(|b| b.h).fold(1.0f32, f32::max);
+    let k = (body_w / WIDTH).min(1.0).min(body_h / tallest);
     let k = if k.is_finite() && k > 0.0 { k } else { 1.0 };
+    let (pages, truncated) = paginate(blocks, k, top, body_h, MAX_PAGES);
+    let pages = pages.into_iter().map(|items| vec![Item::Clip { rect: Rect::new(0.0, top, body_w, body_h), items }]).collect();
+    let out = frame.finish(pages, setup, p, "Critical Chain", printed, &pal);
+    Document { title: format!("{} – Critical Chain", p.name), pages: out, truncated }
+}
+
+/// Puts the blocks, scaled by `k`, on pages `body_h` high starting at `top`: a block that doesn't
+/// fit starts a new page, up to `max_pages` (then the rest is left out, and it says so).
+fn paginate(blocks: Vec<Block>, k: f32, top: f32, body_h: f32, max_pages: usize) -> (Vec<Vec<Item>>, bool) {
     let mut pages: Vec<Vec<Item>> = Vec::new();
     let mut page: Vec<Item> = Vec::new();
     let mut y = 0.0f32;
-    let mut truncated = false;
-    for b in blocks(p, sim, as_of, &pal) {
+    for b in blocks {
         let h = b.h * k;
-        // A block that doesn't fit starts a new page (one taller than a page is cut at its foot).
         if y > 0.0 && y + h > body_h {
-            if pages.len() >= MAX_PAGES {
-                truncated = true;
-                break;
-            }
             pages.push(std::mem::take(&mut page));
             y = 0.0;
+            if pages.len() >= max_pages {
+                return (pages, true);
+            }
         }
         for mut item in b.items {
             scale_item(&mut item, k, 0.0, top + y);
@@ -288,12 +302,10 @@ pub fn document(p: &Project, setup: &PageSetup, sim: Option<&Simulation>, as_of:
         }
         y += h;
     }
-    if !page.is_empty() && pages.len() < MAX_PAGES {
+    if !page.is_empty() {
         pages.push(page);
     }
-    let pages = pages.into_iter().map(|items| vec![Item::Clip { rect: Rect::new(0.0, top, body_w, body_h), items }]).collect();
-    let out = frame.finish(pages, setup, p, "Critical Chain", printed, &pal);
-    Document { title: format!("{} – Critical Chain", p.name), pages: out, truncated }
+    (pages, false)
 }
 
 /// Each buffer: its number (on the fever chart), name, size, how much of its chain is done and
@@ -303,10 +315,10 @@ fn buffer_table(out: &mut Vec<Item>, top: f32, p: &Project, status: &[BufferStat
     // (title, width, right-aligned)
     let cols: [(&str, f32, bool); 6] = [
         ("#", 22.0, true),
-        ("Buffer", 218.0, false),
+        ("Buffer", 178.0, false),
         ("Size", 70.0, true),
         ("Chain done", 62.0, true),
-        ("Buffer used", 108.0, true),
+        ("Buffer used", 148.0, true),
         ("Zone", 60.0, false),
     ];
     let row_h = LINE + 2.0;
@@ -398,6 +410,8 @@ fn fever_chart(out: &mut Vec<Item>, top: f32, status: &[BufferStatus], history: 
     }
     centre_text(out, plot.x + plot.w / 2.0, plot.bottom() + 8.0 + 2.0 * cap + 2.0, SMALL, pal.text_weak, false, "chain done");
     text(out, pt(plot.x + 4.0, plot.y + 4.0 + cap), SMALL, pal.text_weak, false, "buffer used");
+    // Each buffer's number beside its point; buffers at the same point share one label ("1, 2").
+    let mut labels: Vec<(Pt, f32, Vec<usize>)> = Vec::new();
     for (k, s) in status.iter().enumerate() {
         let points: Vec<&BufferPoint> = history.iter().filter(|h| h.buffer == s.id).collect();
         let mut trail: Vec<Pt> = points.iter().map(|h| at(h.complete, h.consumed)).collect();
@@ -414,7 +428,23 @@ fn fever_chart(out: &mut Vec<Item>, top: f32, status: &[BufferStatus], history: 
         }
         let r = if s.kind == BufferKind::Project { 4.0 } else { 3.0 };
         dot(out, now, r, zone_color(s.zone, pal), Some(pal.text));
-        text(out, pt(now.x + r + 2.0, now.y - r), SMALL, pal.text, true, (k.saturating_add(1)).to_string());
+        let n = k.saturating_add(1);
+        match labels.iter_mut().find(|(at, ..)| (at.x - now.x).abs() < 5.0 && (at.y - now.y).abs() < 5.0) {
+            Some((_, big, ns)) => {
+                *big = big.max(r);
+                ns.push(n);
+            }
+            None => labels.push((now, r, vec![n])),
+        }
+    }
+    for (at, r, ns) in labels {
+        let mut label = ns.iter().take(6).map(usize::to_string).collect::<Vec<_>>().join(", ");
+        if ns.len() > 6 {
+            label += &format!(" … ({} buffers)", ns.len());
+        }
+        let x = at.x + r + 2.0;
+        let fitted = font::fit(&label, SMALL, true, (WIDTH - x).max(0.0));
+        text(out, pt(x, at.y - r), SMALL, pal.text, true, fitted);
     }
     // What the zones mean, beside the plot.
     let kx = plot.right() + 14.0;
@@ -608,6 +638,104 @@ mod tests {
         assert!(h > 0.0);
         let t = texts(&out);
         assert!(t.iter().any(|s| s == "41") && t.iter().any(|s| s == "45") && !t.iter().any(|s| s == "1"), "{t:?}");
+    }
+
+    /// A plan with many feeding chains: lots of buffers.
+    fn many_buffers() -> Project {
+        let mut p = Project::new("Many", crate::dates::ymd(2026, 10, 19).unwrap_or_default());
+        let mut chain = Vec::new();
+        for i in 0..40 {
+            let id = p.add_task(format!("Chain {i}"), None);
+            let _ = p.set_duration(id, 960, false);
+            if let Some(&prev) = chain.last() {
+                let _ = p.link(crate::prelude::TaskRef::Local(prev), id, crate::prelude::LinkType::FS, crate::prelude::Lag::None);
+            }
+            chain.push(id);
+        }
+        for (i, &join) in chain.iter().enumerate().skip(3) {
+            let id = p.add_task(format!("Side {i}"), None);
+            let _ = p.set_duration(id, 480, false);
+            let _ = p.link(crate::prelude::TaskRef::Local(id), join, crate::prelude::LinkType::FS, crate::prelude::Lag::None);
+        }
+        p.fill_chain_estimates(50);
+        let _ = p.enable_critical_chain(ccpm::CcpmSettings::default());
+        p
+    }
+
+    /// Regression: on landscape paper at a large scale a 20-row buffer table was taller than the
+    /// page and its last rows were cut off without a word; the report now shrinks to fit its
+    /// tallest block. And the status line is as of the status date, as the window says it.
+    #[test]
+    fn every_buffer_row_prints_at_any_scale() {
+        let p = many_buffers();
+        let n = ccpm::buffer_status(&p).len();
+        assert!(n > 25, "{n} buffers");
+        let when = crate::dates::ymd(2026, 11, 20).unwrap_or_default();
+        for scale_percent in [100, 150, 200, 400] {
+            for orientation in [super::super::Orientation::Landscape, super::super::Orientation::Portrait] {
+                let setup = PageSetup { orientation, scale_percent, ..Default::default() };
+                let doc = document(&p, &setup, None, when, DateTime::default());
+                assert!(!doc.truncated);
+                let mut numbers = std::collections::HashSet::new();
+                let mut status_line = None;
+                for page in &doc.pages {
+                    for item in &page.items {
+                        let Item::Clip { rect, items } = item else { continue };
+                        for i in items {
+                            if let Item::Text { at, size, text, .. } = i {
+                                let ascent = font::metrics().ascent * size;
+                                assert!(at.y - ascent >= rect.y - 0.5 && at.y <= rect.bottom() + 0.5, "{text:?} cut at {scale_percent}%");
+                                if text.parse::<usize>().is_ok() {
+                                    numbers.insert(text.clone());
+                                }
+                                if text.starts_with(&day(when)) {
+                                    status_line = Some(text.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                for k in 1..=n {
+                    assert!(numbers.contains(&k.to_string()), "row {k} is missing at {scale_percent}% {orientation:?}");
+                }
+                assert_eq!(status_line.as_deref(), Some(format!("{} (not updated yet)", day(when)).as_str()));
+            }
+        }
+    }
+
+    /// Regression: a report needing exactly one page more than the limit dropped its last page
+    /// without saying it was cut short.
+    #[test]
+    fn a_report_past_the_page_limit_says_so() {
+        let blocks = |n: usize| {
+            (0..n)
+                .map(|_| {
+                    block(|o| {
+                        o.push(Item::Rect { rect: Rect::new(0.0, 0.0, 10.0, 10.0), fill: None, stroke: None });
+                        60.0
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        // Two blocks a page: 6 blocks need 3 pages.
+        assert_eq!(paginate(blocks(6), 1.0, 0.0, 130.0, 3).0.len(), 3);
+        assert!(!paginate(blocks(6), 1.0, 0.0, 130.0, 3).1);
+        let (pages, truncated) = paginate(blocks(7), 1.0, 0.0, 130.0, 3);
+        assert!(truncated && pages.len() == 3, "7 blocks need a 4th page");
+    }
+
+    /// Regression: buffers at the same point on the fever chart (all of them, right after
+    /// planning) had their numbers drawn on top of each other.
+    #[test]
+    fn buffers_at_one_point_share_a_label() {
+        let p = chain_plan();
+        let one = ccpm::buffer_status(&p).into_iter().next();
+        let Some(one) = one else { return };
+        let same: Vec<BufferStatus> = (0..3).map(|_| one.clone()).collect();
+        let mut out = Vec::new();
+        fever_chart(&mut out, 0.0, &same, &[], crate::dates::ymd(2026, 11, 20).unwrap_or_default(), &Palette::default());
+        let t = texts(&out);
+        assert!(t.iter().any(|s| s == "1, 2, 3"), "{t:?}");
     }
 
     #[test]

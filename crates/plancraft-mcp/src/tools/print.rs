@@ -20,7 +20,7 @@ fn setup_props() -> serde_json::Map<String, Value> {
         "orientation": string_enum("Page orientation.", &ORIENTATIONS),
         "margin_mm": number("Margin on every side in millimetres (0-50)."),
         "scale_percent": integer("Print at this percentage of normal size (25-400)."),
-        "pages_wide": integer("Spread the timescale over this many pages across (1-20); 0 = as zoomed on screen. For export_pdf of the Network Diagram or Task Board it sets their size instead (drawing_pages_wide)."),
+        "pages_wide": integer("Spread the timescale over this many pages across (1-20); 0 = as zoomed on screen. For export_pdf of the Network Diagram or Task Board it sets their size instead (drawing_pages_wide); the Critical Chain report always fits the page width."),
         "drawing_pages_wide": integer("Fit the Network Diagram and the Task Board to this many pages across (1-20); 0 = actual size. Saved apart from the Gantt timescale."),
         "repeat_columns": integer("Repeat the first N table columns on pages to the right."),
         "legend": string_enum("Where the bar legend prints.", &LEGENDS),
@@ -40,7 +40,7 @@ pub fn tools() -> Vec<Tool> {
         (
             "view",
             string_enum(
-                "What to print (default gantt): the Gantt chart, the Tracking Gantt (with Baseline), the Multiple Baselines Gantt (Baseline, Baseline1 and Baseline2 bars), the task table alone, the Network Diagram (every task as a box, with its links), the Task Board (cards in their status columns) or the Critical Chain report (the chain, the focused and committed finish, each buffer's status, the fever chart and the finish date odds). 'from' and 'to' don't apply to the Network Diagram, the Task Board and the Critical Chain report.",
+                "What to print (default gantt): the Gantt chart, the Tracking Gantt (with Baseline), the Multiple Baselines Gantt (Baseline, Baseline1 and Baseline2 bars), the task table alone, the Network Diagram (every task as a box, with its links), the Task Board (cards in their status columns) or the Critical Chain report (the chain, the focused and committed finish, each buffer's status, the fever chart and the finish date odds; only while the plan has Critical Chain on). 'from' and 'to' don't apply to the Network Diagram, the Task Board and the Critical Chain report.",
                 &VIEWS,
             ),
         ),
@@ -197,6 +197,9 @@ fn export_pdf(ctx: &Ctx, a: &Args) -> ToolResult {
     // stays responsive during a long export).
     let drawing_view = matches!(view.as_str(), "network" | "board" | "critical_chain");
     let (project, setup) = ctx.read(a, |doc| {
+        if view == "critical_chain" && doc.project.ccpm.is_none() {
+            return err("Critical Chain is off for this plan: turn it on with enable_critical_chain to print its report");
+        }
         let mut setup = doc.project.page_setup.clone();
         apply(&mut setup, a)?;
         // For a diagram, `pages_wide` is its size (unless `drawing_pages_wide` says otherwise).

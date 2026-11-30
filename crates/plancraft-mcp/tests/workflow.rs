@@ -1534,6 +1534,11 @@ fn agents_plan_in_critical_chain_mode() {
     let out = c.call("export_pdf", json!({ "path": pdf.to_str().unwrap(), "view": "critical_chain" }));
     assert!(out["pages"].as_u64().unwrap() >= 1, "{out}");
     assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF-1.7"));
+    // Not while the mode is off.
+    c.call("disable_critical_chain", json!({}));
+    let e = c.call_err("export_pdf", json!({ "path": pdf.to_str().unwrap(), "view": "critical_chain", "overwrite": true }));
+    assert!(e.contains("enable_critical_chain"), "{e}");
+    c.call("undo", json!({}));
 
     // Turning it off twice leaves one step to undo.
     c.call("disable_critical_chain", json!({}));
