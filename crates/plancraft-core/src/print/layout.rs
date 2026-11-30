@@ -163,6 +163,9 @@ pub struct Palette {
     pub baseline_series: [Rgb; 11],
     pub bar_slack: Rgb,
     pub bar_inactive: Rgb,
+    /// Critical Chain buffers (striped bars).
+    pub bar_buffer: Rgb,
+    pub bar_buffer_edge: Rgb,
     pub milestone: Rgb,
     pub link: Rgb,
     /// Lines from tasks to the milestones they are members of (Network Diagram).
@@ -170,6 +173,8 @@ pub struct Palette {
     /// The empty part of a progress bar (Task Board cards).
     pub track: Rgb,
     pub ok: Rgb,
+    /// Watch it (a buffer's yellow zone).
+    pub warn: Rgb,
     pub status_date: Rgb,
     pub deadline: Rgb,
     pub error: Rgb,
@@ -214,11 +219,14 @@ impl Default for Palette {
             ],
             bar_slack: Rgb(0x2C, 0x9C, 0x8F),
             bar_inactive: Rgb(0xE6, 0xE8, 0xEC),
+            bar_buffer: Rgb(0xF7, 0xDD, 0xA6),
+            bar_buffer_edge: Rgb(0xB9, 0x7A, 0x12),
             milestone: Rgb(0x1B, 0x3A, 0x8C),
             link: Rgb(0x3C, 0x4A, 0x66),
             member_link: Rgb(0xC8, 0x96, 0x1E),
             track: Rgb(0xE6, 0xEA, 0xF1),
             ok: Rgb(0x2E, 0x8B, 0x57),
+            warn: Rgb(0xB4, 0x53, 0x09),
             status_date: Rgb(0x8E, 0x44, 0xAD),
             deadline: Rgb(0x2E, 0x8B, 0x57),
             error: Rgb(0xC6, 0x28, 0x28),
@@ -270,6 +278,39 @@ pub(crate) fn boxed_text(out: &mut Vec<Item>, r: Rect, s: &str, size: f32, color
     let m = font::metrics();
     let baseline = r.y + r.h / 2.0 + (m.cap_height * size) / 2.0;
     out.push(text(pt(x, baseline), size, color, bold, fitted));
+}
+
+/// Room between a buffer's stripes, in points.
+const STRIPE_STEP: f32 = 4.5;
+/// The most stripes one bar gets on a page (far more than a page is wide).
+const MAX_STRIPES: usize = 1000;
+
+/// Diagonal stripes across the part of a Critical Chain buffer's bar inside `visible` (the page
+/// body), clipped to it, evenly spaced from the bar's start, as the screen draws them. Worked out
+/// from the visible part, so a bar far off the page (a huge x, where adding a step to it changes
+/// nothing) costs nothing.
+fn stripes(out: &mut Vec<Item>, bar: Rect, visible: Rect, color: Rgb) {
+    let finite = |r: &Rect| [r.x, r.y, r.w, r.h].iter().all(|v| v.is_finite());
+    if !finite(&bar) || !finite(&visible) || bar.w <= 0.0 || bar.h <= 0.0 {
+        return;
+    }
+    let (left, right) = (bar.x.max(visible.x), bar.right().min(visible.right()));
+    if right <= left {
+        return;
+    }
+    let h = bar.h;
+    // The first stripe touching the visible part, on the bar's own spacing.
+    let first = left - h - (left - h - bar.x).rem_euclid(STRIPE_STEP);
+    let mut lines = Vec::new();
+    for k in 0..MAX_STRIPES {
+        let x = first + k as f32 * STRIPE_STEP;
+        if x >= right {
+            break;
+        }
+        lines.push(Item::Line { points: vec![pt(x, bar.bottom()), pt(x + h, bar.y)], stroke: Stroke::new(0.5, color) });
+    }
+    let clip = Rect::new(left, bar.y, right - left, h);
+    out.push(Item::Clip { rect: clip, items: lines });
 }
 
 fn hline(out: &mut Vec<Item>, x0: f32, x1: f32, y: f32, stroke: Stroke) {
@@ -665,6 +706,8 @@ impl Chart<'_> {
                 let manual = t.mode == ScheduleMode::Manual;
                 let (fill, edge) = if !t.active {
                     (pal.bar_inactive, pal.bar_baseline)
+                } else if t.buffer.is_some() {
+                    (pal.bar_buffer, pal.bar_buffer_edge)
                 } else if critical {
                     (pal.bar_critical, pal.bar_critical_edge)
                 } else if manual {
@@ -690,6 +733,9 @@ impl Chart<'_> {
                     }
                 } else {
                     out.push(Item::Rect { rect: bar, fill: Some(fill), stroke: Some(Stroke::new(0.6, edge)) });
+                    if t.buffer.is_some() {
+                        stripes(out, bar, body, edge);
+                    }
                 }
                 if manual {
                     for (x, dir) in [(bar.x, 1.0), (bar.right(), -1.0)] {
@@ -729,13 +775,18 @@ impl Chart<'_> {
                     hline(out, x1, xs(lf), yc + BAR_H / 2.0 + 1.5, Stroke::new(1.0, pal.bar_slack));
                 }
                 if o.resource_names {
-                    let names = p.format_resource_names(t.id);
+                    // A buffer has no resources: its kind and size instead.
+                    let names = match &t.buffer {
+                        Some(b) => format!("{} {}", b.kind.label(), p.format_duration(t.duration, false)),
+                        None => p.format_resource_names(t.id),
+                    };
                     if !names.is_empty() {
                         out.push(text(pt(x1 + 4.0, yc + 2.5), SMALL, pal.text, false, names));
                     }
                 }
             }
-            if let Some(dl) = t.deadline {
+            // (A feeding buffer's deadline is only where it joins the chain.)
+            if let Some(dl) = t.deadline.filter(|_| t.buffer.is_none()) {
                 let xd = xs(dl);
                 out.push(Item::Polygon { points: vec![pt(xd, yc - 4.5), pt(xd + 3.5, yc - 4.5), pt(xd, yc - 1.0)], fill: pal.deadline });
                 vline(out, xd, yc - 4.5, yc + 4.5, Stroke::new(0.6, pal.deadline));
@@ -850,6 +901,13 @@ fn legend(out: &mut Vec<Item>, job: &PrintJob, opts: &ChartOptions, r: Rect) {
                 })
             }),
         );
+    }
+    if p.ccpm.is_some() {
+        entries.push(("Buffer", |o, c, p| {
+            let r = Rect::new(c.x, c.y - 3.5, 22.0, 7.0);
+            o.push(Item::Rect { rect: r, fill: Some(p.bar_buffer), stroke: Some(Stroke::new(0.6, p.bar_buffer_edge)) });
+            stripes(o, r, r, p.bar_buffer_edge);
+        }));
     }
     if opts.progress {
         entries.push(("Progress", |o, c, p| {
@@ -1271,6 +1329,101 @@ mod tests {
         assert!(first.iter().any(|t| t == "Milestone"), "legend");
         for page in &doc.pages {
             assert_eq!((page.width, page.height), (792.0, 612.0));
+        }
+    }
+
+    /// Critical Chain buffers print as striped buffer bars labelled with their kind and size (no
+    /// deadline marker), with a Buffer entry in the legend; a plan without the mode has none.
+    #[test]
+    fn critical_chain_buffers_print_striped_with_a_legend_entry() {
+        let mut p = sample::demo_project(crate::dates::ymd(2026, 11, 2).unwrap());
+        let setup = PageSetup::default();
+        let plain = layout(&job(&p, &setup, &task_sheet(&p, true), true));
+        assert!(!plain.pages.iter().any(|pg| texts(pg).iter().any(|t| t == "Buffer")), "no buffers, no Buffer key");
+        p.fill_chain_estimates(50);
+        p.enable_critical_chain(Default::default()).unwrap();
+        let sheet = task_sheet(&p, true);
+        let mut j = job(&p, &setup, &sheet, true);
+        j.chart = Some(ChartOptions { resource_names: true, ..Default::default() });
+        let doc = layout(&j);
+        let all: Vec<String> = doc.pages.iter().flat_map(texts).collect();
+        assert!(all.iter().any(|t| t == "Buffer"), "legend: {all:?}");
+        assert!(all.iter().any(|t| t.starts_with("Project buffer ")), "its kind and size beside the bar: {all:?}");
+        fn fills(items: &[Item], out: &mut Vec<Rgb>, clips: &mut usize, pal: &Palette) {
+            for i in items {
+                match i {
+                    Item::Rect { fill: Some(f), .. } => out.push(*f),
+                    Item::Clip { items, .. } => {
+                        // A clip holding only lines in the buffer colour: a bar's stripes.
+                        if !items.is_empty()
+                            && items.iter().all(|i| matches!(i, Item::Line { stroke, .. } if stroke.color == pal.bar_buffer_edge))
+                        {
+                            *clips += 1;
+                        }
+                        fills(items, out, clips, pal);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let pal = Palette::default();
+        let (mut colours, mut striped) = (Vec::new(), 0);
+        for pg in &doc.pages {
+            fills(&pg.items, &mut colours, &mut striped, &pal);
+        }
+        let buffers = p.tasks.iter().filter(|t| t.buffer.is_some()).count();
+        assert!(buffers >= 2);
+        // Each buffer bar, and the legend's swatch.
+        assert!(colours.iter().filter(|c| **c == pal.bar_buffer).count() > buffers, "{colours:?}");
+        assert!(striped > buffers, "stripes on every buffer bar and the legend swatch ({striped})");
+    }
+
+    /// Regression: a buffer bar far off the page (a huge x, where adding the stripe step changes
+    /// nothing) looped until memory ran out; stripes cover only the page, evenly spaced.
+    #[test]
+    fn stripes_cover_only_the_page_and_stay_bounded() {
+        let page = Rect::new(0.0, 0.0, 700.0, 500.0);
+        let black = Rgb(0, 0, 0);
+        let count = |bar: Rect| {
+            let mut out = Vec::new();
+            stripes(&mut out, bar, page, black);
+            match out.first() {
+                Some(Item::Clip { rect, items }) => {
+                    assert!(rect.x >= page.x && rect.right() <= page.right() + 0.01);
+                    items.len()
+                }
+                _ => 0,
+            }
+        };
+        // A long bar: stripes over the page's width only, at the fixed spacing.
+        let n = count(Rect::new(-1e7, 10.0, 2e7, 7.0));
+        assert!((150..=160).contains(&n), "{n}");
+        // Far off the page, either side, at any size: nothing.
+        for x in [1e8, 3e9, -1e12, f32::MAX / 2.0] {
+            assert_eq!(count(Rect::new(x, 10.0, 1e6, 7.0)), 0);
+        }
+        assert_eq!(count(Rect::new(0.0, 0.0, f32::NAN, 7.0)), 0);
+        assert_eq!(count(Rect::new(0.0, 0.0, 0.0, 7.0)), 0);
+        assert_eq!(count(Rect::new(f32::INFINITY, 0.0, 5.0, 7.0)), 0);
+        // A short bar on the page: stripes across it (one starts left of it, clipped).
+        assert_eq!(count(Rect::new(100.0, 10.0, 45.0, 7.0)), 12);
+    }
+
+    /// Regression: printing a Critical Chain plan over a far-off date range at several pages
+    /// wide put its buffers' bars at huge x, and striping them never ended (out of memory).
+    #[test]
+    fn a_critical_chain_plan_prints_over_a_far_off_range() {
+        let mut p = sample::demo_project(crate::dates::ymd(2026, 11, 2).unwrap());
+        p.fill_chain_estimates(50);
+        p.enable_critical_chain(Default::default()).unwrap();
+        let sheet = task_sheet(&p, true);
+        for (year, wide) in [(2299, 20), (2299, 5), (1900, 20)] {
+            let setup = PageSetup { timescale: TimescaleFit::PagesWide(wide), ..Default::default() };
+            let mut j = job(&p, &setup, &sheet, true);
+            j.from = crate::dates::ymd(year, 1, 1);
+            j.to = crate::dates::ymd(year, 1, 2);
+            let doc = layout(&j);
+            assert!(!doc.pages.is_empty() && doc.pages.len() <= MAX_PAGES);
         }
     }
 

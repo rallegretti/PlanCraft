@@ -160,9 +160,9 @@ fn every_tool_argument_with_junk() {
     assert!(calls > 1000, "only {calls} calls");
 }
 
-/// `export_pdf` of the Network Diagram and the Task Board (their own layout code): junk in every
-/// other argument (Page Setup values, page counts, headers), with a real path in a temporary
-/// folder.
+/// `export_pdf` of the Network Diagram, the Task Board and the Critical Chain report (their own
+/// layout code; the plan has Critical Chain on): junk in every other argument (Page Setup values,
+/// page counts, headers), with a real path in a temporary folder.
 #[test]
 fn drawing_pdf_export_with_junk() {
     count_panics();
@@ -172,11 +172,14 @@ fn drawing_pdf_export_with_junk() {
         tool.input_schema.get("properties").and_then(Value::as_object).map(|m| m.keys().cloned().collect()).unwrap_or_default();
     assert!(props.iter().any(|p| p == "view"));
     let mut calls = 0;
-    for view in ["network", "board"] {
+    let mut chain = demo_project(plancraft_core::dates::ymd(2026, 10, 19).unwrap());
+    chain.fill_chain_estimates(50);
+    chain.enable_critical_chain(Default::default()).unwrap();
+    for view in ["network", "board", "critical_chain"] {
         for prop in props.iter().filter(|p| *p != "view" && *p != "path") {
             for (k, value) in junk_values().iter().enumerate() {
                 let mut ws = Workspace::default();
-                ws.add(demo_project(plancraft_core::dates::ymd(2026, 10, 19).unwrap()), None);
+                ws.add(chain.clone(), None);
                 let s = McpServer::with_options(ws.shared(), ServerOptions { allow_file_access: true, ..ServerOptions::default() });
                 let mut args = Map::new();
                 args.insert("path".into(), json!(dir.path().join(format!("{view}-{k}.pdf")).to_string_lossy()));

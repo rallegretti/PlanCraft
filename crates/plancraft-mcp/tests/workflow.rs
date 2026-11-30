@@ -1528,6 +1528,18 @@ fn agents_plan_in_critical_chain_mode() {
     let e = c.call_err("set_chain_estimates", json!({ "estimates": [{ "task": cc, "focused": "0d" }] }));
     assert!(e.contains("longer than zero"), "{e}");
 
+    // The Critical Chain report prints as a PDF.
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = dir.path().join("chain.pdf");
+    let out = c.call("export_pdf", json!({ "path": pdf.to_str().unwrap(), "view": "critical_chain" }));
+    assert!(out["pages"].as_u64().unwrap() >= 1, "{out}");
+    assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF-1.7"));
+    // Not while the mode is off.
+    c.call("disable_critical_chain", json!({}));
+    let e = c.call_err("export_pdf", json!({ "path": pdf.to_str().unwrap(), "view": "critical_chain", "overwrite": true }));
+    assert!(e.contains("enable_critical_chain"), "{e}");
+    c.call("undo", json!({}));
+
     // Turning it off twice leaves one step to undo.
     c.call("disable_critical_chain", json!({}));
     let steps = c.call("get_history", json!({}))["undo_steps"].as_u64().unwrap();

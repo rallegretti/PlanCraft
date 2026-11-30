@@ -2,7 +2,7 @@
 //! and Print / Save as PDF. The preview draws the very pages that print.
 
 use std::sync::Arc;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use egui::{Align2, Color32, Context, FontId, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, pos2, vec2};
 use plancraft_core::dates::prelude::*;
@@ -13,6 +13,11 @@ use crate::edit::EditExt;
 use crate::printing::{self, PrintView};
 use crate::state::UiState;
 use crate::theme;
+
+use plancraft_core::montecarlo::Simulation;
+
+/// A version of a plan: its document handle and revision.
+type PlanVersion = (u64, u64);
 
 /// A PDF waiting to be saved (the file dialog opens after the workspace lock is released).
 pub struct PendingPdf {
@@ -36,6 +41,12 @@ pub struct PrintDialog {
     sending: Option<Receiver<Result<String, String>>>,
     status: Option<(bool, String)>,
     cache: Option<(String, Arc<print::Document>)>,
+    /// The finish date odds for the Critical Chain report: the plan version (handle, revision)
+    /// they were worked out for, and the simulation (none when no task has a range).
+    odds: Option<(PlanVersion, Option<Arc<Simulation>>)>,
+    /// The odds being worked out off the UI thread (a large plan takes a while): for which
+    /// version, and where the result comes.
+    odds_job: Option<(PlanVersion, Receiver<Option<Simulation>>)>,
     /// Set by "Save as PDF…"; taken by the app.
     pub pending_pdf: Option<PendingPdf>,
 }
@@ -56,6 +67,8 @@ impl PrintDialog {
             sending: None,
             status: None,
             cache: None,
+            odds: None,
+            odds_job: None,
             pending_pdf: None,
         }
     }
@@ -83,11 +96,50 @@ impl PrintDialog {
         Ok((a, b))
     }
 
+    /// The finish date odds for the report: those of the plan as it is once worked out, in the
+    /// background (one simulation at a time; an edit meanwhile starts another when it is done).
+    /// Until then the odds of an earlier version of the plan stand in, or none.
+    fn odds(&mut self, ctx: &Context, doc: &Document) -> Option<Arc<Simulation>> {
+        let want = (doc.handle, doc.revision);
+        if let Some((version, rx)) = &self.odds_job {
+            match rx.try_recv() {
+                Ok(sim) => self.odds = Some((*version, sim.map(Arc::new))),
+                // The simulation failed: no odds for that version.
+                Err(TryRecvError::Disconnected) => self.odds = Some((*version, None)),
+                Err(TryRecvError::Empty) => {}
+            }
+            if self.odds.as_ref().is_some_and(|(v, _)| v == version) {
+                self.odds_job = None;
+            }
+        }
+        if self.odds_job.is_none() && self.odds.as_ref().is_none_or(|(v, _)| *v != want) {
+            if print::chain::has_ranges(&doc.project) {
+                let (tx, rx) = mpsc::channel();
+                let (project, ctx) = (doc.project.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    let sim = plancraft_core::guard::catch("finish date odds", || print::chain::simulation(&project)).ok().flatten();
+                    let _ = tx.send(sim);
+                    ctx.request_repaint();
+                });
+                self.odds_job = Some((want, rx));
+            } else {
+                self.odds = Some((want, None));
+            }
+        }
+        self.odds.as_ref().filter(|((h, _), _)| *h == doc.handle).and_then(|(_, s)| s.clone())
+    }
+
+    /// Whether the report's odds are being worked out for a newer version of the plan.
+    fn odds_pending(&self) -> bool {
+        self.view == PrintView::Chain && self.odds_job.is_some()
+    }
+
     /// The printed pages, laid out again only when something they depend on changed (and not
     /// while a slider is being dragged: the last pages stay until it is let go).
     fn pages(&mut self, ctx: &Context, doc: &Document, st: &UiState) -> Arc<print::Document> {
         use std::hash::{Hash, Hasher};
         let (from, to) = self.range().unwrap_or((None, None));
+        let odds = if self.view == PrintView::Chain { self.odds(ctx, doc) } else { None };
         let g = &st.gantt;
         // What the view shows that a printout follows: collapsed rows and groups, column widths.
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -117,7 +169,8 @@ impl PrintDialog {
             g.px_per_day,
             (g.show_critical, g.show_baseline, g.show_progress, g.show_links, g.show_slack, g.show_resource_names),
         ) + &format!("|{}|{}", g.baseline_slot, g.multi_baselines)
-            + &format!("|{:?}|{:?}", st.network.opts, (st.network.show_summaries, st.network.link_labels, st.network.progress_marks));
+            + &format!("|{:?}|{:?}", st.network.opts, (st.network.show_summaries, st.network.link_labels, st.network.progress_marks))
+            + &format!("|{:?}", self.odds.as_ref().map(|(v, s)| (v, s.is_some())));
         if let Some((k, d)) = &self.cache {
             if *k == key {
                 return d.clone();
@@ -127,7 +180,7 @@ impl PrintDialog {
                 return d.clone();
             }
         }
-        let d = Arc::new(printing::document(&doc.project, st, self.view, &self.setup, from, to));
+        let d = Arc::new(printing::document(&doc.project, st, self.view, &self.setup, from, to, odds.as_deref()));
         self.cache = Some((key, d.clone()));
         d
     }
@@ -202,7 +255,7 @@ impl PrintDialog {
                     ui.vertical(|ui| {
                         ui.set_width(290.0);
                         egui::ScrollArea::vertical().max_height(h).show(ui, |ui| {
-                            self.settings(ui, &pages, &mut print_now, &mut save_pdf, &mut close);
+                            self.settings(ui, &doc.project, &pages, &mut print_now, &mut save_pdf, &mut close);
                         });
                     });
                     ui.separator();
@@ -233,9 +286,21 @@ impl PrintDialog {
         true
     }
 
-    fn settings(&mut self, ui: &mut Ui, pages: &print::Document, print_now: &mut bool, save_pdf: &mut bool, close: &mut bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn settings(
+        &mut self,
+        ui: &mut Ui,
+        project: &plancraft_core::model::Project,
+        pages: &print::Document,
+        print_now: &mut bool,
+        save_pdf: &mut bool,
+        close: &mut bool,
+    ) {
         let weak = theme::pal().TEXT_WEAK;
         let drawing = self.view.is_drawing();
+        // The Critical Chain report always fits the page's width and has no blank pages.
+        let report = self.view == PrintView::Chain;
+        let pending = self.odds_pending();
         let heading = |ui: &mut Ui, t: &str| {
             ui.add_space(6.0);
             ui.label(RichText::new(t).strong());
@@ -243,7 +308,8 @@ impl PrintDialog {
         egui::Grid::new("print_main").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
             ui.label("View");
             egui::ComboBox::from_id_salt("print_view").width(170.0).selected_text(self.view.label()).show_ui(ui, |ui| {
-                for v in PrintView::ALL {
+                let current = self.view;
+                for v in PrintView::ALL.into_iter().filter(|v| v.offered(project) || *v == current) {
                     if ui.selectable_value(&mut self.view, v, v.label()).clicked() {
                         self.page = 0;
                     }
@@ -345,44 +411,49 @@ impl PrintDialog {
                 ui.end_row();
             }
         });
-        heading(ui, if drawing { "Size" } else { "Timescale" });
-        // Diagrams have their own size setting, so sizing one never changes the Gantt's timescale.
-        let mut wide = match if drawing { s.drawing_fit } else { s.timescale } {
-            TimescaleFit::PagesWide(n) => n,
-            TimescaleFit::AsShown => 0,
-        };
-        ui.horizontal(|ui| {
-            if ui.radio(wide > 0, "Fit to").clicked() && wide == 0 {
-                wide = 1;
-            }
-            let mut n = wide.max(1);
-            if ui.add_enabled(wide > 0, egui::DragValue::new(&mut n).range(1..=print::MAX_PAGES_WIDE)).changed() {
-                wide = n;
-            }
-            ui.label(if wide == 1 { "page wide" } else { "pages wide" });
-        });
-        if ui.radio(wide == 0, if drawing { "Actual size (scale above)" } else { "As zoomed on screen" }).clicked() {
-            wide = 0;
+        if pending {
+            ui.label(RichText::new("Working out the finish date odds…").small().color(weak));
         }
-        let fit = if wide == 0 { TimescaleFit::AsShown } else { TimescaleFit::PagesWide(wide) };
-        if drawing {
-            s.drawing_fit = fit;
-        } else {
-            s.timescale = fit;
-        }
-        if drawing {
-            heading(ui, "Pages");
-            ui.checkbox(&mut s.print_blank_pages, "Print pages with nothing on them");
-        } else {
-            heading(ui, "Columns and pages");
+        if !report {
+            heading(ui, if drawing { "Size" } else { "Timescale" });
+            // Diagrams have their own size setting, so sizing one never changes the Gantt's timescale.
+            let mut wide = match if drawing { s.drawing_fit } else { s.timescale } {
+                TimescaleFit::PagesWide(n) => n,
+                TimescaleFit::AsShown => 0,
+            };
             ui.horizontal(|ui| {
-                ui.label("Repeat the first");
-                ui.add(egui::DragValue::new(&mut s.repeat_columns).range(0..=20));
-                ui.label("columns on every page");
+                if ui.radio(wide > 0, "Fit to").clicked() && wide == 0 {
+                    wide = 1;
+                }
+                let mut n = wide.max(1);
+                if ui.add_enabled(wide > 0, egui::DragValue::new(&mut n).range(1..=print::MAX_PAGES_WIDE)).changed() {
+                    wide = n;
+                }
+                ui.label(if wide == 1 { "page wide" } else { "pages wide" });
             });
-            ui.checkbox(&mut s.print_all_columns, "Print all table columns")
-                .on_hover_text("Otherwise only the columns left of the divider print, as on screen");
-            ui.checkbox(&mut s.print_blank_pages, "Print pages with no bars on them");
+            if ui.radio(wide == 0, if drawing { "Actual size (scale above)" } else { "As zoomed on screen" }).clicked() {
+                wide = 0;
+            }
+            let fit = if wide == 0 { TimescaleFit::AsShown } else { TimescaleFit::PagesWide(wide) };
+            if drawing {
+                s.drawing_fit = fit;
+            } else {
+                s.timescale = fit;
+            }
+            if drawing {
+                heading(ui, "Pages");
+                ui.checkbox(&mut s.print_blank_pages, "Print pages with nothing on them");
+            } else {
+                heading(ui, "Columns and pages");
+                ui.horizontal(|ui| {
+                    ui.label("Repeat the first");
+                    ui.add(egui::DragValue::new(&mut s.repeat_columns).range(0..=20));
+                    ui.label("columns on every page");
+                });
+                ui.checkbox(&mut s.print_all_columns, "Print all table columns")
+                    .on_hover_text("Otherwise only the columns left of the divider print, as on screen");
+                ui.checkbox(&mut s.print_blank_pages, "Print pages with no bars on them");
+            }
         }
         heading(ui, "Header and footer");
         for (label, texts) in [("Header", &mut s.header), ("Footer", &mut s.footer)] {
@@ -494,5 +565,53 @@ fn paint_items(painter: &Painter, items: &[Item], at: &dyn Fn(print::Pt) -> Pos2
                 paint_items(&painter.with_clip_rect(clip), items, at, k);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Waits for the background odds of the dialog's plan, as the window would over frames.
+    fn settle(d: &mut PrintDialog, ctx: &Context, doc: &Document) -> Option<Arc<Simulation>> {
+        for _ in 0..600 {
+            let odds = d.odds(ctx, doc);
+            if !d.odds_pending() {
+                return odds;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the odds never came");
+    }
+
+    /// Regression: the report's finish date odds ran on the UI thread (holding the workspace)
+    /// for every change to the plan; now they are worked out in the background, once per
+    /// version, the last ones standing in meanwhile.
+    #[test]
+    fn the_reports_odds_are_worked_out_in_the_background() {
+        let mut p = plancraft_core::sample::demo_project(plancraft_core::dates::ymd(2026, 10, 19).unwrap());
+        p.fill_chain_estimates(50);
+        p.enable_critical_chain(Default::default()).unwrap();
+        let mut doc = Document::new(1, p, None);
+        let st = UiState::default();
+        let ctx = Context::default();
+        let mut d = PrintDialog::new(&doc, &st);
+        d.view = PrintView::Chain;
+        assert!(d.odds(&ctx, &doc).is_none(), "none yet: the first simulation has only started");
+        assert!(d.odds_pending());
+        let first = settle(&mut d, &ctx, &doc).expect("the demo has ranges");
+        // The same version again: no new simulation.
+        assert!(Arc::ptr_eq(&d.odds(&ctx, &doc).unwrap(), &first) && !d.odds_pending());
+        // An edit: the earlier odds stand in until the new ones come.
+        doc.edit_msg("Rename", |p| {
+            p.name = "Renamed".into();
+            Ok(())
+        })
+        .unwrap();
+        let meanwhile = d.odds(&ctx, &doc).unwrap();
+        assert!(Arc::ptr_eq(&meanwhile, &first) && d.odds_pending());
+        let second = settle(&mut d, &ctx, &doc).unwrap();
+        assert!(!Arc::ptr_eq(&second, &first));
+        assert_eq!(d.odds.as_ref().map(|(v, _)| *v), Some((doc.handle, doc.revision)));
     }
 }

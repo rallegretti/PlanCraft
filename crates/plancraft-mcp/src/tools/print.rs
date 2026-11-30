@@ -12,7 +12,7 @@ use crate::args::*;
 const PAPERS: [&str; 5] = ["letter", "legal", "tabloid", "a4", "a3"];
 const ORIENTATIONS: [&str; 2] = ["landscape", "portrait"];
 const LEGENDS: [&str; 3] = ["every_page", "legend_page", "none"];
-const VIEWS: [&str; 6] = ["gantt", "tracking", "baselines", "table", "network", "board"];
+const VIEWS: [&str; 7] = ["gantt", "tracking", "baselines", "table", "network", "board", "critical_chain"];
 
 fn setup_props() -> serde_json::Map<String, Value> {
     let Value::Object(m) = json!({
@@ -20,7 +20,7 @@ fn setup_props() -> serde_json::Map<String, Value> {
         "orientation": string_enum("Page orientation.", &ORIENTATIONS),
         "margin_mm": number("Margin on every side in millimetres (0-50)."),
         "scale_percent": integer("Print at this percentage of normal size (25-400)."),
-        "pages_wide": integer("Spread the timescale over this many pages across (1-20); 0 = as zoomed on screen. For export_pdf of the Network Diagram or Task Board it sets their size instead (drawing_pages_wide)."),
+        "pages_wide": integer("Spread the timescale over this many pages across (1-20); 0 = as zoomed on screen. For export_pdf of the Network Diagram or Task Board it sets their size instead (drawing_pages_wide); the Critical Chain report always fits the page width."),
         "drawing_pages_wide": integer("Fit the Network Diagram and the Task Board to this many pages across (1-20); 0 = actual size. Saved apart from the Gantt timescale."),
         "repeat_columns": integer("Repeat the first N table columns on pages to the right."),
         "legend": string_enum("Where the bar legend prints.", &LEGENDS),
@@ -40,7 +40,7 @@ pub fn tools() -> Vec<Tool> {
         (
             "view",
             string_enum(
-                "What to print (default gantt): the Gantt chart, the Tracking Gantt (with Baseline), the Multiple Baselines Gantt (Baseline, Baseline1 and Baseline2 bars), the task table alone, the Network Diagram (every task as a box, with its links) or the Task Board (cards in their status columns). 'from' and 'to' don't apply to the Network Diagram and the Task Board.",
+                "What to print (default gantt): the Gantt chart, the Tracking Gantt (with Baseline), the Multiple Baselines Gantt (Baseline, Baseline1 and Baseline2 bars), the task table alone, the Network Diagram (every task as a box, with its links), the Task Board (cards in their status columns) or the Critical Chain report (the chain, the focused and committed finish, each buffer's status, the fever chart and the finish date odds; only while the plan has Critical Chain on). 'from' and 'to' don't apply to the Network Diagram, the Task Board and the Critical Chain report.",
                 &VIEWS,
             ),
         ),
@@ -195,8 +195,11 @@ fn export_pdf(ctx: &Ctx, a: &Args) -> ToolResult {
     }
     // Copy the plan, then lay out and write the PDF without holding the workspace (the app
     // stays responsive during a long export).
-    let drawing_view = view == "network" || view == "board";
+    let drawing_view = matches!(view.as_str(), "network" | "board" | "critical_chain");
     let (project, setup) = ctx.read(a, |doc| {
+        if view == "critical_chain" && doc.project.ccpm.is_none() {
+            return err("Critical Chain is off for this plan: turn it on with enable_critical_chain to print its report");
+        }
         let mut setup = doc.project.page_setup.clone();
         apply(&mut setup, a)?;
         // For a diagram, `pages_wide` is its size (unless `drawing_pages_wide` says otherwise).
@@ -248,6 +251,12 @@ fn export_pdf(ctx: &Ctx, a: &Args) -> ToolResult {
 /// card) on pages.
 fn drawing(p: &plancraft_core::model::Project, setup: &PageSetup, view: &str) -> print::Document {
     let pal = print::layout::Palette::default();
+    if view == "critical_chain" {
+        // With the finish date odds of the plan as it is (the Critical Chain window's runs and seed).
+        let sim = print::chain::simulation(p);
+        let as_of = p.status_date.unwrap_or_else(plancraft_core::dates::today);
+        return print::chain::document(p, setup, sim.as_ref(), as_of, plancraft_core::dates::now());
+    }
     let (items, width, height, title) = if view == "board" {
         let columns: Vec<print::board::BoardColumnPrint> = p
             .board()

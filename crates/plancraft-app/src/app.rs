@@ -739,7 +739,7 @@ impl PlanCraftApp {
     fn export_pdf(&mut self) {
         let Some(pending) = self.with_doc(|doc, st| {
             let view = crate::printing::PrintView::for_view(st.view);
-            let pages = crate::printing::document(&doc.project, st, view, &doc.project.page_setup, None, None);
+            let pages = crate::printing::document(&doc.project, st, view, &doc.project.page_setup, None, None, None);
             dialogs::print::PendingPdf {
                 bytes: plancraft_core::print::pdf::write(&pages),
                 name: format!("{} - {}.pdf", doc.project.name, view.label()),

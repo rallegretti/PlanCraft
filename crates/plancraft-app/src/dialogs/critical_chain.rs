@@ -169,23 +169,8 @@ impl CriticalChain {
     pub(crate) fn simulate(&mut self, doc: &Document) -> Result<(), String> {
         let sim = montecarlo::simulate(&doc.project, &SimSettings::default()).map_err(|e| e.to_string())?;
         // The dates to give odds for: the committed and focused finish in Critical Chain mode,
-        // else the planned finish.
-        let mut marks = Vec::new();
-        match ccpm::report(&doc.project) {
-            Some(r) => {
-                if let Some(c) = r.committed_finish {
-                    marks.push(("Committed finish", c.date()));
-                }
-                if let Some(f) = r.focused_finish {
-                    marks.push(("Focused finish", f.date()));
-                }
-            }
-            None => {
-                if let Some(f) = sim.planned_finish {
-                    marks.push(("Planned finish", f.date()));
-                }
-            }
-        }
+        // else the planned finish (as the printed report gives them).
+        let marks = plancraft_core::print::chain::odds_marks(&doc.project, &sim);
         self.odds = Some(Odds { revision: doc.revision, sim, marks });
         self.show_odds = true;
         Ok(())
@@ -496,7 +481,7 @@ fn has_progress(p: &Project) -> bool {
 /// A short name for a buffer: its kind, and what it protects.
 /// Whether some task has a range for the finish date simulation.
 fn has_ranges(p: &Project) -> bool {
-    p.tasks.iter().any(|t| montecarlo::spread(t) != Spread::Fixed)
+    plancraft_core::print::chain::has_ranges(p)
 }
 
 fn short_name(n: &str) -> String {

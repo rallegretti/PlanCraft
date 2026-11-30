@@ -203,6 +203,10 @@ proptest! {
             if doc.project.ccpm.is_some() {
                 let track = doc.try_edit("track", ChangeSource::User, |p| p.track_buffers(plancraft_core::dates::add_days(start(), 14).unwrap_or(start())));
                 prop_assert!(!matches!(track, Err(PlanError::Internal(_))), "{track:?}");
+                // Its Critical Chain report prints (junk buffer history included).
+                let p = &doc.project;
+                let out = plancraft_core::print::chain::document(p, &p.page_setup, None, start(), start().and_hms_opt(9, 0, 0).unwrap());
+                prop_assert!(!out.pages.is_empty() && plancraft_core::print::pdf::write(&out).starts_with(b"%PDF"));
             }
             let off = doc.try_edit("off", ChangeSource::User, |p| p.disable_critical_chain());
             prop_assert!(off.is_ok(), "{off:?}");
@@ -294,6 +298,12 @@ proptest! {
             prop_assert!(!out.pages.is_empty() && out.pages.len() <= plancraft_core::print::layout::MAX_PAGES);
             prop_assert!(plancraft_core::print::pdf::write(&out).starts_with(b"%PDF"));
         }
+        // And the Critical Chain report, with finish date odds (a short simulation).
+        let few = plancraft_core::montecarlo::SimSettings { runs: 50, ..Default::default() };
+        let sim = plancraft_core::montecarlo::simulate(p, &few).ok();
+        let out = plancraft_core::print::chain::document(p, &p.page_setup, sim.as_ref(), start(), start().and_hms_opt(9, 0, 0).unwrap());
+        prop_assert!(!out.pages.is_empty() && out.pages.len() <= plancraft_core::print::layout::MAX_PAGES);
+        prop_assert!(plancraft_core::print::pdf::write(&out).starts_with(b"%PDF"));
     }
 }
 

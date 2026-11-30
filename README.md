@@ -201,7 +201,7 @@ For teams that plan with Critical Chain, **Project ▸ Critical Chain** turns it
 
 ### Print and share
 
-Print any view with a live print preview, or save it as a **PDF**: the Gantt charts, task and resource tables, the Network Diagram and the Task Board. Choose the paper, orientation and scale, how many pages wide it spreads, and your own headers and footers.
+Print any view with a live print preview, or save it as a **PDF**: the Gantt charts, task and resource tables, the Network Diagram, the Task Board and, for a Critical Chain plan, a report of its buffers, fever chart and finish date odds. Choose the paper, orientation and scale, how many pages wide it spreads, and your own headers and footers.
 
 ![The Print window, here printing the Task Board](docs/images/print-preview.png)
 
