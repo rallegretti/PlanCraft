@@ -1,0 +1,5 @@
+# PlanCraft builds on the stable compiler everywhere (local checks and release builds). Some
+# dependencies switch on experimental code under nightly (curve25519-dalek's AVX-512 backend:
+# see RUSTSEC-2026-0620 in deny.toml), so this keeps every build host on stable.
+[toolchain]
+channel = "stable"

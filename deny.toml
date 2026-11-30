@@ -1,4 +1,4 @@
-# cargo-deny: licences, advisories, banned crates and sources (`cargo deny check`, run in CI).
+# cargo-deny: licences, advisories, banned crates and sources (`cargo deny check`, run by `cargo xtask ci`).
 [graph]
 all-features = false
 # The platforms PlanCraft ships for (dependencies of other platforms, e.g. Android, don't count).
@@ -16,6 +16,16 @@ targets = [
 # workspace's direct dependencies only.
 unmaintained = "workspace"
 yanked = "deny"
+# Each ignore says why PlanCraft is not affected and when to drop it.
+ignore = [
+    # curve25519-dalek 4.1.3 (snow, and plancraft-server's key check): the AVX-512 backend can
+    # miscompute Edwards/Ristretto scalar multiplication of an attacker-chosen point. Not affected:
+    # 4.1.3 only builds that backend on a nightly compiler, and rust-toolchain.toml pins stable.
+    # Besides, the key exchange is X25519 (x-only, unaffected), and the only Edwards multiplication
+    # is of the fixed base point when deriving a public key, never of a point anyone else chooses.
+    # Drop this once snow and plancraft-server both use curve25519-dalek >= 5.1.0.
+    { id = "RUSTSEC-2026-0620", reason = "stable compiler only; no attacker-chosen Edwards points; fix needs curve25519-dalek >= 5.1" },
+]
 
 [licenses]
 confidence-threshold = 0.9
