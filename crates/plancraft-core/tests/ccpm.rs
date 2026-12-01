@@ -1372,33 +1372,41 @@ fn phase_dates() -> [DateTime; 4] {
 
 fn phased(linked: bool) -> Phased {
     let mut p = Project::new("MedDev", d(2027, 1, 4));
+    let (phases, submission) = add_phases(&mut p, 1, linked);
+    recalculate(&mut p);
+    Phased { p, phases, submission }
+}
+
+/// The test plan's five phases at outline level `top` (their tasks one level below), each but the
+/// first held by a date, and the submission after the last: each phase's tasks and its review,
+/// and the submission.
+fn add_phases(p: &mut Project, top: u16, linked: bool) -> (Vec<Vec<TaskId>>, TaskId) {
     let mut phases = Vec::new();
     for (k, days) in PHASE_DAYS.iter().enumerate() {
         let summary = p.add_task(format!("Phase 2.{k}"), None);
-        let mut ids: Vec<TaskId> =
-            days.iter().enumerate().map(|(n, f)| task(&mut p, &format!("Task 2.{k}.{}", n + 1), *f, 2 * f)).collect();
-        ids.push(milestone(&mut p, &format!("Design Review 2.{k}")));
+        let mut ids: Vec<TaskId> = days.iter().enumerate().map(|(n, f)| task(p, &format!("Task 2.{k}.{}", n + 1), *f, 2 * f)).collect();
+        ids.push(milestone(p, &format!("Design Review 2.{k}")));
         for id in &ids {
-            p.task_mut(*id).unwrap().outline_level = 2;
+            p.task_mut(*id).unwrap().outline_level = top + 1;
         }
-        p.task_mut(summary).unwrap().outline_level = 1;
+        p.task_mut(summary).unwrap().outline_level = top;
         for w in ids.windows(2) {
-            fs(&mut p, w[0], w[1]);
+            fs(p, w[0], w[1]);
         }
         if let Some(date) = k.checked_sub(1).map(|i| phase_dates()[i]) {
             p.task_mut(ids[0]).unwrap().constraint = Constraint { kind: ConstraintKind::Snet, date: Some(date) };
         }
         phases.push(ids);
     }
-    let submission = milestone(&mut p, "510(k) Submission");
-    fs(&mut p, *phases[4].last().unwrap(), submission);
+    let submission = milestone(p, "510(k) Submission");
+    p.task_mut(submission).unwrap().outline_level = top;
+    fs(p, *phases[4].last().unwrap(), submission);
     if linked {
         for k in 0..4 {
-            fs(&mut p, *phases[k].last().unwrap(), phases[k + 1][0]);
+            fs(p, *phases[k].last().unwrap(), phases[k + 1][0]);
         }
     }
-    recalculate(&mut p);
-    Phased { p, phases, submission }
+    (phases, submission)
 }
 
 /// Buffers of a kind, in the order of their rows.
@@ -1591,6 +1599,41 @@ fn a_parallel_stream_of_the_same_phase_is_not_the_next_phase() {
     want.sort();
     assert_eq!(got, want);
     // Read back from Project XML, each buffer protects the same task.
+    let (back, _) = through_xml(&p);
+    assert_eq!(ccpm::report(&back), ccpm::report(&p));
+}
+
+#[test]
+fn another_project_in_the_same_file_is_not_the_next_phase() {
+    // Regression (issue 48's two projects in one file): project 1, linked from start to finish,
+    // took project 2's second phase (the first held by a date starting after it) as its next
+    // phase, so it got a phase buffer after its submission, flagged as running into that phase.
+    // A file is one project: project 1 is left unprotected, and project 2's phases, a level
+    // down under their project's summary, still get theirs.
+    let mut p = Project::new("MedDev", d(2027, 1, 4));
+    let one = p.add_task("Project 1", None);
+    let chain: Vec<TaskId> = [5, 10, 5].iter().enumerate().map(|(n, f)| task(&mut p, &format!("Task 1.{n}"), *f, 2 * f)).collect();
+    let submitted = milestone(&mut p, "510(k) Submission - Project 1");
+    let chain = [chain, vec![submitted]].concat();
+    for w in chain.windows(2) {
+        fs(&mut p, w[0], w[1]);
+    }
+    for id in &chain {
+        p.task_mut(*id).unwrap().outline_level = 2;
+    }
+    let two = p.add_task("Project 2", None);
+    p.task_mut(two).unwrap().outline_level = 1;
+    let (phases, submission) = add_phases(&mut p, 2, false);
+    assert_eq!(p.task(one).unwrap().outline_level, 1);
+    recalculate(&mut p);
+    let r = p.enable_critical_chain(exact()).unwrap();
+    assert!(r.overlaps.is_empty(), "{:?}", r.overlaps);
+    assert_eq!(r.dangling, vec![submitted], "project 1 has nothing to protect it in this file");
+    let want: Vec<(Vec<TaskId>, Option<TaskId>)> = (0..4).map(|k| (phases[k].clone(), Some(phases[k + 1][0]))).collect();
+    assert_eq!(phase_buffers(&p), want);
+    assert_eq!(r.critical_chain, [phases[4].clone(), vec![submission]].concat());
+    assert!(p.task(submitted).unwrap().sched.warnings.iter().all(|w| !w.contains("next phase")));
+    // Read back from Project XML, the same.
     let (back, _) = through_xml(&p);
     assert_eq!(ccpm::report(&back), ccpm::report(&p));
 }

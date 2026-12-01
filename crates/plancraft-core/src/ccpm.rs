@@ -26,8 +26,9 @@
 //! 5. gives a *phase buffer* to each chain that ends before a task held by a date (a Start No
 //!    Earlier Than or Must Start On date of its own, or a summary's Start No Earlier Than date,
 //!    with nothing driving it closely): phases planned on fixed dates rather than links. The
-//!    task is the one the chain is linked to, or else the next one held by a date below the
-//!    chain's end in the outline. The buffer goes right after the chain, at its full size, due
+//!    task is the one the chain is linked to, or else the start of the next phase on a date
+//!    after the chain's end in the outline (at its level, then its summary's, and so on up:
+//!    another project in the same file running alongside is not the next phase). The buffer goes right after the chain, at its full size, due
 //!    when that task starts, and moves nothing: a phase running into the next one's date shows
 //!    as an overlap ([`CcpmReport::overlaps`]);
 //! 6. reports the *focused finish* (the end of the critical chain) and the *committed finish*
@@ -443,6 +444,16 @@ pub fn takes_estimate(t: &Task) -> bool {
 /// The earliest start or latest finish among a row's leaves, with the leaf's row.
 type Extreme = Option<(DateTime, usize)>;
 
+/// The tasks held by a date, and the rows that start a phase on one ([`Graph::held`]).
+struct Held {
+    /// The rows of the tasks held by a date, in outline order.
+    rows: Vec<usize>,
+    /// Per row: the task held by a date that starts it (no task under it starts earlier).
+    starts: Vec<Option<usize>>,
+    /// Per row: the next row after it under the same summary that starts on a date.
+    next: Vec<Option<usize>>,
+}
+
 /// A plan's tasks as a graph: rows, parents, the leaves summaries stand for, and who shares
 /// which work resource.
 struct Graph<'a> {
@@ -728,19 +739,61 @@ impl<'a> Graph<'a> {
         held && self.driver(t).is_none()
     }
 
-    /// The rows of the tasks held by a date ([`Graph::held_by_date`]), in outline order.
-    fn held_rows(&self) -> Vec<usize> {
-        self.p.tasks.iter().enumerate().filter(|(_, t)| self.held_by_date(t)).map(|(i, _)| i).collect()
+    /// The tasks held by a date ([`Graph::held_by_date`]), and the rows that start a phase on one.
+    fn held(&self) -> Held {
+        let n = self.p.tasks.len();
+        let rows: Vec<usize> = self.p.tasks.iter().enumerate().filter(|(_, t)| self.held_by_date(t)).map(|(i, _)| i).collect();
+        let mut first_held: Vec<Extreme> = vec![None; n];
+        for r in &rows {
+            if let (Some(slot), Some(s)) = (first_held.get_mut(*r), self.p.tasks.get(*r).and_then(|t| t.sched.start)) {
+                *slot = Some((s, *r));
+            }
+        }
+        // Per row: the row after its subtree. Children come after their parent: one pass from
+        // the end carries both up.
+        let mut after: Vec<usize> = (0..n).map(|i| i.saturating_add(1)).collect();
+        for i in (0..n).rev() {
+            let Some(up) = self.parent.get(i).copied().flatten() else { continue };
+            let (mine, below) = (first_held.get(i).copied().flatten(), after.get(i).copied().unwrap_or(n));
+            if let (Some(c), Some(slot)) = (mine, first_held.get_mut(up))
+                && slot.is_none_or(|x| c < x)
+            {
+                *slot = Some(c);
+            }
+            if let Some(slot) = after.get_mut(up) {
+                *slot = (*slot).max(below);
+            }
+        }
+        // A row starts a phase on a date when a task held by a date starts it (as early as any
+        // of its tasks).
+        let starts: Vec<Option<usize>> = (0..n)
+            .map(|i| match (self.first_leaf.get(i).copied().flatten(), first_held.get(i).copied().flatten()) {
+                (Some((s, _)), Some((h, r))) if h == s => Some(r),
+                _ => None,
+            })
+            .collect();
+        let mut next: Vec<Option<usize>> = vec![None; n];
+        for i in (0..n).rev() {
+            let sibling = after.get(i).copied().filter(|s| self.parent.get(*s).is_some_and(|p| Some(p) == self.parent.get(i)));
+            let found =
+                sibling.and_then(|s| if starts.get(s).copied().flatten().is_some() { Some(s) } else { next.get(s).copied().flatten() });
+            if let Some(slot) = next.get_mut(i) {
+                *slot = found;
+            }
+        }
+        Held { rows, starts, next }
     }
 
-    /// The task held by a date (of `held`, in outline order) that the chain ending at `end`, and
-    /// starting at `from`, comes before: of those it is linked to (or a summary above it is),
-    /// the one starting first; else the first below it in the outline that starts later than
-    /// the chain does (one starting with it is a stream of the same phase). Never one of
-    /// `exclude`.
-    fn phase_target(&self, end: TaskId, from: Option<DateTime>, held: &[usize], exclude: &HashSet<TaskId>) -> Option<TaskId> {
+    /// The task held by a date that the chain ending at `end`, and starting at `from`, comes
+    /// before: of those it is linked to (or a summary above it is), the one starting first; else
+    /// the start of the next phase after it on a date: the first row after the chain's end at
+    /// its level (then after its summary at the summary's level, and so on up) that starts on
+    /// a date later than the chain does. One starting with it is a stream of the same phase,
+    /// or another project in the same file, not the next phase; the tasks inside a row are
+    /// never looked at on their own. Never one of `exclude`.
+    fn phase_target(&self, end: TaskId, from: Option<DateTime>, held: &Held, exclude: &HashSet<TaskId>) -> Option<TaskId> {
         let row = *self.index.get(&end)?;
-        let is_held = |r: usize| held.binary_search(&r).is_ok();
+        let is_held = |r: usize| held.rows.binary_search(&r).is_ok();
         let task_at = |r: usize| self.p.tasks.get(r).filter(|t| !exclude.contains(&t.id) && t.id != end);
         let linked = std::iter::once(row)
             .chain(self.ancestors(row))
@@ -757,13 +810,20 @@ impl<'a> Graph<'a> {
         if let Some(t) = linked {
             return Some(t.id);
         }
-        let below = held.partition_point(|r| *r <= row);
-        held.get(below..)
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|r| task_at(*r))
-            .find(|t| from.is_none_or(|f| t.sched.start.is_some_and(|s| s > f)))
-            .map(|t| t.id)
+        let mut at = Some(row);
+        while let Some(r) = at {
+            let mut next = held.next.get(r).copied().flatten();
+            while let Some(c) = next {
+                if let Some(t) = held.starts.get(c).copied().flatten().and_then(task_at)
+                    && from.is_none_or(|f| t.sched.start.is_some_and(|s| s > f))
+                {
+                    return Some(t.id);
+                }
+                next = held.next.get(c).copied().flatten();
+            }
+            at = self.parent.get(r).copied().flatten();
+        }
+        None
     }
 
     /// Whether the task in row `i` shares a work resource with another task (not in `moving`)
@@ -1240,9 +1300,9 @@ impl Project {
         let mut planned: Vec<Planned> = Vec::new();
         {
             let g = Graph::new(self);
-            let held = g.held_rows();
+            let held = g.held();
             // With nothing held by a date there is nothing to do (and no chains to walk).
-            let ends: Vec<TaskId> = if held.is_empty() { Vec::new() } else { phase_ends(&g, &held, end) };
+            let ends: Vec<TaskId> = if held.rows.is_empty() { Vec::new() } else { phase_ends(&g, &held.rows, end) };
             let mut covered: HashSet<TaskId> = chain.iter().copied().collect();
             covered.extend(feeding.iter().flat_map(|(_, fc)| fc.iter().copied()));
             covered.extend(self.tasks.iter().filter_map(|t| t.buffer.as_ref()).flat_map(|b| b.chain.iter().copied()));
@@ -1749,7 +1809,7 @@ impl Project {
             // Phase buffers last, as when the mode was turned on: each protects the task held by a
             // date its chain comes before, and its chain stops where another buffer's starts.
             if !phases.is_empty() {
-                let held = g.held_rows();
+                let held = g.held();
                 let mut taken: HashSet<TaskId> = details.values().flat_map(|(c, _)| c.iter().copied()).collect();
                 for (id, after) in phases {
                     let chain_ids = match after {
