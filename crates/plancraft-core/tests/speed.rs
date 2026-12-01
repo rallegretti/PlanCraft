@@ -708,3 +708,29 @@ fn critical_chain_with_thousands_of_chains_leading_nowhere_is_fast() {
     eprintln!("Critical Chain on, {N} chains leading nowhere: {took:?} (limit {limit:?})");
     assert!(took < limit, "took {took:?}; the limit is {limit:?}");
 }
+
+/// Regression: tens of thousands of unlinked tasks all held by one date each looked for a next
+/// phase through every row after it (each starting with it, so none was), quadratic: 13 s at
+/// the task limit.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "a timing test: `cargo xtask ci` runs it in release")]
+fn critical_chain_with_thousands_of_tasks_on_one_date_is_fast() {
+    let _serial = timed();
+    const N: usize = 20_000;
+    let mut p = Project::new("Chain", plancraft_core::dates::ymd(2026, 10, 19).unwrap());
+    let ids = flat_tasks(&mut p, N);
+    let date = plancraft_core::dates::ymd(2026, 10, 19).unwrap().and_hms_opt(8, 0, 0).unwrap();
+    for id in &ids {
+        p.set_duration(*id, 480, false).unwrap();
+        p.set_chain_estimates(*id, Some(240), Some(480)).unwrap();
+        p.task_mut(*id).unwrap().constraint = Constraint { kind: ConstraintKind::Snet, date: Some(date) };
+    }
+    recalculate(&mut p);
+    let t = Instant::now();
+    let r = p.enable_critical_chain(plancraft_core::ccpm::CcpmSettings { level: false, ..Default::default() }).unwrap();
+    let took = t.elapsed();
+    assert!(r.dangling.len() + 1 >= N, "{}", r.dangling.len());
+    let limit = if cfg!(debug_assertions) { Duration::from_secs(30) } else { Duration::from_millis(1500) };
+    eprintln!("Critical Chain on, {N} tasks on one date: {took:?} (limit {limit:?})");
+    assert!(took < limit, "took {took:?}; the limit is {limit:?}");
+}

@@ -1608,8 +1608,10 @@ fn another_project_in_the_same_file_is_not_the_next_phase() {
     // Regression (issue 48's two projects in one file): project 1, linked from start to finish,
     // took project 2's second phase (the first held by a date starting after it) as its next
     // phase, so it got a phase buffer after its submission, flagged as running into that phase.
-    // A file is one project: project 1 is left unprotected, and project 2's phases, a level
-    // down under their project's summary, still get theirs.
+    // Project 2 starts on a date with it, so it runs alongside, not after. A file is one
+    // project: project 1 is left unprotected (its warning says so), and project 2's phases, a
+    // level down under their project's summary, still get theirs. (Had project 2 no date where
+    // it starts, its second phase would look like the next phase: the outline can't tell.)
     let mut p = Project::new("MedDev", d(2027, 1, 4));
     let one = p.add_task("Project 1", None);
     let chain: Vec<TaskId> = [5, 10, 5].iter().enumerate().map(|(n, f)| task(&mut p, &format!("Task 1.{n}"), *f, 2 * f)).collect();
@@ -1624,6 +1626,7 @@ fn another_project_in_the_same_file_is_not_the_next_phase() {
     let two = p.add_task("Project 2", None);
     p.task_mut(two).unwrap().outline_level = 1;
     let (phases, submission) = add_phases(&mut p, 2, false);
+    hold(&mut p, phases[0][0], ConstraintKind::Snet, dt(2027, 1, 4, 8));
     assert_eq!(p.task(one).unwrap().outline_level, 1);
     recalculate(&mut p);
     let r = p.enable_critical_chain(exact()).unwrap();
@@ -1632,8 +1635,108 @@ fn another_project_in_the_same_file_is_not_the_next_phase() {
     let want: Vec<(Vec<TaskId>, Option<TaskId>)> = (0..4).map(|k| (phases[k].clone(), Some(phases[k + 1][0]))).collect();
     assert_eq!(phase_buffers(&p), want);
     assert_eq!(r.critical_chain, [phases[4].clone(), vec![submission]].concat());
-    assert!(p.task(submitted).unwrap().sched.warnings.iter().all(|w| !w.contains("next phase")));
+    let warnings = &p.task(submitted).unwrap().sched.warnings;
+    assert!(warnings.iter().all(|w| !w.contains("next phase")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w == ccpm::DANGLING && w.contains("file of its own")), "{warnings:?}");
     // Read back from Project XML, the same.
+    let (back, _) = through_xml(&p);
+    assert_eq!(ccpm::report(&back), ccpm::report(&p));
+}
+
+#[test]
+fn undated_work_in_the_next_phase_does_not_hide_it() {
+    // Regression (review of the rule above): phase 2 starts on its date (C), but some of its work
+    // starts earlier: prep work linked from phase 1, a task already under way, or a manually
+    // scheduled one. Phase 2 was passed over (its first task held no date), so phase 1 got no
+    // buffer, or one protecting a later phase.
+    for how in ["prep", "started", "manual"] {
+        let mut p = project();
+        let one = p.add_task("Phase 1", None);
+        let a = task(&mut p, "A", 4, 8);
+        let b = task(&mut p, "B", 2, 4);
+        let two = p.add_task("Phase 2", None);
+        let early = task(&mut p, "Early", 2, 4);
+        let c = task(&mut p, "C", 2, 4);
+        let dd = task(&mut p, "D", 2, 4);
+        let three = p.add_task("Phase 3", None);
+        let e = task(&mut p, "E", 2, 4);
+        for (id, level) in [(one, 1), (a, 2), (b, 2), (two, 1), (early, 2), (c, 2), (dd, 2), (three, 1), (e, 2)] {
+            p.task_mut(id).unwrap().outline_level = level;
+        }
+        fs(&mut p, a, b);
+        fs(&mut p, c, dd);
+        fs(&mut p, early, dd);
+        hold(&mut p, c, ConstraintKind::Snet, dt(2026, 11, 16, 8));
+        hold(&mut p, e, ConstraintKind::Snet, dt(2026, 12, 14, 8));
+        match how {
+            "prep" => fs(&mut p, a, early),
+            "started" => p.set_percent_complete(early, 50).unwrap(),
+            _ => p.set_schedule_mode(&[early], ScheduleMode::Manual).unwrap(),
+        }
+        recalculate(&mut p);
+        assert!(start(&p, early) < start(&p, c), "{how}: the early work starts first");
+        let r = p.enable_critical_chain(CcpmSettings::default()).unwrap();
+        let after_b = phase_buffers(&p).into_iter().find(|(chain, _)| chain.last() == Some(&b));
+        assert_eq!(after_b.map(|(_, to)| to), Some(Some(c)), "{how}: {r:?}");
+        assert!(!r.dangling.contains(&b), "{how}");
+        let (back, _) = through_xml(&p);
+        assert_eq!(ccpm::report(&back), ccpm::report(&p), "{how}");
+    }
+}
+
+#[test]
+fn a_chain_deep_in_a_phase_finds_the_next_phase_two_levels_up() {
+    // Phase 1 › Stream › A → B, then Phase 2 starting on its date: B climbs past its stream and
+    // its phase to find it.
+    let mut p = project();
+    let one = p.add_task("Phase 1", None);
+    let stream = p.add_task("Stream", None);
+    let a = task(&mut p, "A", 4, 8);
+    let b = task(&mut p, "B", 2, 4);
+    let two = p.add_task("Phase 2", None);
+    let c = task(&mut p, "C", 2, 4);
+    let z = task(&mut p, "Z", 2, 4);
+    for (id, level) in [(one, 1), (stream, 2), (a, 3), (b, 3), (two, 1), (c, 2), (z, 2)] {
+        p.task_mut(id).unwrap().outline_level = level;
+    }
+    fs(&mut p, a, b);
+    fs(&mut p, c, z);
+    hold(&mut p, c, ConstraintKind::Snet, dt(2026, 11, 16, 8));
+    recalculate(&mut p);
+    let r = p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    assert!(r.dangling.is_empty() && r.overlaps.is_empty(), "{r:?}");
+    assert_eq!(phase_buffers(&p), vec![(vec![a, b], Some(c))]);
+    let (back, _) = through_xml(&p);
+    assert_eq!(ccpm::report(&back), ccpm::report(&p));
+}
+
+#[test]
+fn buffers_placed_at_the_same_row_keep_their_levels() {
+    // Regression (found by the outline sweep): B's buffer goes after its whole phase, at the top
+    // level (a summary above B has links), and C's right after C, the phase's last task: the same
+    // row. C's went in below B's, one level deeper, so B's buffer became a summary of C's (and
+    // Project XML read it back as an ordinary task).
+    let mut p = project();
+    let q = task(&mut p, "Q", 2, 4);
+    let phase = p.add_task("Phase 1", None);
+    let a = task(&mut p, "A", 2, 4);
+    let sub = p.add_task("Linked", None);
+    let b = task(&mut p, "B", 2, 4);
+    let c = task(&mut p, "C", 2, 4);
+    let held = task(&mut p, "H", 4, 8);
+    for (id, level) in [(q, 1), (phase, 1), (a, 2), (sub, 2), (b, 3), (c, 2), (held, 1)] {
+        p.task_mut(id).unwrap().outline_level = level;
+    }
+    fs(&mut p, q, sub);
+    hold(&mut p, held, ConstraintKind::Snet, dt(2026, 12, 7, 8));
+    recalculate(&mut p);
+    let r = p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    let mut after: Vec<TaskId> = phase_buffers(&p).into_iter().filter_map(|(chain, _)| chain.last().copied()).collect();
+    after.sort();
+    let mut want = vec![a, b, c];
+    want.sort();
+    assert_eq!(after, want, "{r:?}");
+    assert!(p.tasks.iter().all(|t| t.buffer.is_none() || !t.sched.is_summary), "a buffer has subtasks");
     let (back, _) = through_xml(&p);
     assert_eq!(ccpm::report(&back), ccpm::report(&p));
 }

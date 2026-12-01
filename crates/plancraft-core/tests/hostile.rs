@@ -1253,6 +1253,72 @@ fn hostile_splits_in_a_file_are_clamped_on_open() {
 proptest! {
     #![proptest_config(ProptestConfig { cases: cases(256), ..ProptestConfig::default() })]
 
+    /// Critical Chain works out any outline with tasks held by dates (several top-level
+    /// summaries, levels climbing back several at once, links anywhere, dates on, after or
+    /// before where tasks start):
+    /// it never fails, a phase buffer protects a task that is no buffer and leads to nothing,
+    /// and Project XML reads the buffers back as they were made.
+    #[test]
+    fn critical_chain_finds_phases_in_any_outline(
+        levels in prop::collection::vec(1u16..6, 1..30),
+        links in prop::collection::vec((0usize..30, 0usize..30), 0..30),
+        held in prop::collection::vec((0usize..30, 0u8..4), 0..8),
+    ) {
+        use plancraft_core::ccpm::{BufferKind, CcpmSettings};
+        let mut p = Project::new("Phases", start());
+        let ids: Vec<TaskId> = levels.iter().enumerate().map(|(i, _)| p.add_task(format!("T{i}"), None)).collect();
+        // An outline as the app makes one (each row at most one level below the row above),
+        // which Project XML carries as it is.
+        let mut above = 0u16;
+        for (t, &lvl) in p.tasks.iter_mut().zip(&levels) {
+            t.outline_level = lvl.min(above + 1);
+            above = t.outline_level;
+        }
+        let n = ids.len();
+        for (i, id) in ids.iter().enumerate() {
+            let days = i64::try_from(i % 4).unwrap() + 1;
+            let _ = p.set_duration(*id, 480 * days, false);
+        }
+        for &(a, b) in &links {
+            let _ = p.link(ids[a % n].into(), ids[b % n], LinkType::FS, Lag::None);
+        }
+        recalculate(&mut p);
+        p.fill_chain_estimates(50);
+        for &(i, how) in &held {
+            let Some(t) = p.task_mut(ids[i % n]) else { continue };
+            let Some(at) = t.sched.start else { continue };
+            // Start No Earlier Than where it starts, a week later or earlier, or Must Start On.
+            let moved = |days: i64| plancraft_core::dates::add_days(at.date(), days).map(|d| d.to_datetime(at.time()));
+            let (kind, date) = match how {
+                0 => (ConstraintKind::Snet, Some(at)),
+                1 => (ConstraintKind::Snet, moved(7)),
+                2 => (ConstraintKind::Snet, moved(-7)),
+                _ => (ConstraintKind::Mso, Some(at)),
+            };
+            t.constraint = Constraint { kind, date };
+        }
+        recalculate(&mut p);
+        let scheduled = p.tasks.iter().any(|t| t.active && !t.sched.is_summary && t.sched.start.is_some());
+        let r = p.enable_critical_chain(CcpmSettings::default());
+        prop_assert!(r.is_ok() || !scheduled, "{r:?}");
+        let Ok(r) = r else { return Ok(()) };
+        prop_assert!(!p.tasks.iter().any(|t| t.buffer.is_some() && t.sched.is_summary), "a buffer has subtasks");
+        for b in r.buffers.iter().filter(|b| b.kind == BufferKind::Phase) {
+            let protected = b.protects.and_then(|id| p.task(id));
+            prop_assert!(!b.chain.is_empty() && protected.is_some_and(|t| t.buffer.is_none() && !t.sched.is_summary), "{b:?}");
+            prop_assert!(!p.tasks.iter().any(|t| t.predecessors.iter().any(|d| d.predecessor.local() == Some(b.id))));
+        }
+        prop_assert!(plancraft_core::ccpm::report(&p).as_ref() == Some(&r), "the report reads back as enable gave it");
+        let (xml, _) = plancraft_core::mspdi::to_xml(&p);
+        let back = plancraft_core::mspdi::from_xml(&xml, "Phases");
+        prop_assert!(back.is_ok(), "{back:?}");
+        if let Ok((back, _)) = back {
+            let (mine, theirs) = (plancraft_core::ccpm::report(&p), plancraft_core::ccpm::report(&back));
+            let kinds = |r: &Option<plancraft_core::ccpm::CcpmReport>| r.as_ref().map(|r| r.buffers.iter().map(|b| b.kind).collect::<Vec<_>>());
+            prop_assert_eq!(kinds(&mine), kinds(&theirs));
+        }
+    }
+
     /// The Network Diagram lays out any outline and any links, cycles from a damaged file
     /// included: one box per shown task, no two in one place, every task right of its
     /// predecessors when there is no cycle, and a line for every link.
