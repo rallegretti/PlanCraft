@@ -346,13 +346,22 @@ pub fn indicators(
 /// holds and whether it had to be shorter.
 pub fn buffer_text(p: &Project, t: &Task, b: &plancraft_core::ccpm::Buffer) -> String {
     let mut text = format!("{}: {}", b.kind.label(), p.format_duration(t.duration, false));
-    if let Some(name) = b.protects.and_then(|id| p.task(id)).map(|x| x.name.as_str()) {
-        text += &format!(" before '{name}'");
+    let protected = b.protects.and_then(|id| p.task(id));
+    if let Some(x) = protected {
+        text += &format!(" before '{}'", x.name);
+        if b.kind == plancraft_core::ccpm::BufferKind::Phase {
+            text += ", held by a date";
+        }
     }
     let n = b.chain.len();
     text += &format!("\nHolds the safety of {n} task{} ({})", if n == 1 { "" } else { "s" }, b.method.label());
     if b.shortened_by > 0 {
         text += &format!("\n{} shorter than its chain calls for: there is no more room", p.format_duration(b.shortened_by, false));
+    }
+    if let (plancraft_core::ccpm::BufferKind::Phase, Some(x)) = (b.kind, protected.filter(|x| x.buffer.is_none()))
+        && matches!((t.sched.finish, x.sched.start), (Some(f), Some(s)) if f > s)
+    {
+        text += &format!("\nRuns past the start of '{}': the phase runs into the next one", x.name);
     }
     text
 }

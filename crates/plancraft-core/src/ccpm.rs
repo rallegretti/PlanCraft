@@ -23,7 +23,14 @@
 //!    and is due when the chain task starts, so it never pushes the critical chain; the end of
 //!    its feeding chain then runs as late as possible, up to a task with other successors or one
 //!    sharing a resource with a task it would run into;
-//! 5. reports the *focused finish* (the end of the critical chain) and the *committed finish*
+//! 5. gives a *phase buffer* to each chain that ends before a task held by a date (a Start No
+//!    Earlier Than or Must Start On date of its own, or a summary's Start No Earlier Than date,
+//!    with nothing driving it closely): phases planned on fixed dates rather than links. The
+//!    task is the one the chain is linked to, or else the next one held by a date below the
+//!    chain's end in the outline. The buffer goes right after the chain, at its full size, due
+//!    when that task starts, and moves nothing: a phase running into the next one's date shows
+//!    as an overlap ([`CcpmReport::overlaps`]);
+//! 6. reports the *focused finish* (the end of the critical chain) and the *committed finish*
 //!    (the end of the project buffer).
 //!
 //! Buffers are task rows with a duration, no work and no resources ([`crate::model::Task::buffer`]),
@@ -43,6 +50,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::calendar::WorkCal;
 use crate::dates::{Date, DateTime, add_minutes};
 use crate::duration::{Lag, Minutes};
 use crate::ids::{AssignmentId, ResourceId, TaskId};
@@ -130,14 +138,20 @@ pub enum BufferKind {
     Feeding,
     /// Before a milestone on the critical chain.
     Milestone,
+    /// After a chain that ends before a task held by a date (a phase starting on its own
+    /// Start No Earlier Than date): due when that task starts, and linked to nothing after it.
+    Phase,
 }
 
 impl BufferKind {
+    pub const ALL: [BufferKind; 4] = [BufferKind::Project, BufferKind::Feeding, BufferKind::Milestone, BufferKind::Phase];
+
     pub fn label(self) -> &'static str {
         match self {
             BufferKind::Project => "Project buffer",
             BufferKind::Feeding => "Feeding buffer",
             BufferKind::Milestone => "Milestone buffer",
+            BufferKind::Phase => "Phase buffer",
         }
     }
 }
@@ -151,7 +165,8 @@ pub struct Buffer {
     /// The chain's tasks, first to last.
     #[serde(default)]
     pub chain: Vec<TaskId>,
-    /// The task it comes before (none for a project buffer at the end of the plan).
+    /// The task it comes before (none for a project buffer at the end of the plan); for a phase
+    /// buffer, the task held by a date that starts after its chain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protects: Option<TaskId>,
     /// How much shorter it is than its chain calls for, in working minutes: a feeding buffer
@@ -374,6 +389,9 @@ pub struct CcpmReport {
     pub focused_finish: Option<DateTime>,
     /// The end of the project buffer: the date to commit to.
     pub committed_finish: Option<DateTime>,
+    /// Phase buffers running past the start of the task they protect: that task is held by its
+    /// date and does not move, so the phase (with its buffer) runs into it.
+    pub overlaps: Vec<TaskId>,
 }
 
 /// A buffer's size, in working minutes, for a chain of tasks with these focused durations and
@@ -441,6 +459,23 @@ struct Graph<'a> {
     by_start: HashMap<ResourceId, Vec<(DateTime, usize)>>,
     /// Per row: the rows whose links or memberships name it.
     successors: Vec<Vec<usize>>,
+    /// The project calendar (built once: it caches working time per month and year).
+    cal: WorkCal<'a>,
+}
+
+/// The ends of the chains that may come before a task held by a date (rows `held`): those
+/// linked into one, then those leading nowhere (not to `end`, the critical chain's last task).
+fn phase_ends(g: &Graph, held: &[usize], end: TaskId) -> Vec<TaskId> {
+    let linked = held.iter().flat_map(|si| {
+        g.links_into(*si)
+            .into_iter()
+            .filter_map(|d| d.predecessor.local())
+            .filter_map(|pid| g.leaf(pid, false))
+            .filter(|e| in_chains(e))
+            .map(|e| e.id)
+            .collect::<Vec<_>>()
+    });
+    linked.chain(g.dangling(end)).collect()
 }
 
 impl<'a> Graph<'a> {
@@ -513,7 +548,7 @@ impl<'a> Graph<'a> {
                 }
             }
         }
-        Graph { p, index, parent, first_leaf, last_leaf, resources, by_finish, by_start, successors }
+        Graph { p, index, parent, first_leaf, last_leaf, resources, by_finish, by_start, successors, cal: project_calendar(p) }
     }
 
     fn task(&self, id: TaskId) -> Option<&'a Task> {
@@ -673,6 +708,62 @@ impl<'a> Graph<'a> {
             .filter(|(i, t)| in_chains(t) && !led.contains(i) && !self.has_successor(*i))
             .map(|(_, t)| t.id)
             .collect()
+    }
+
+    /// Whether `t` starts where a date holds it: a Start No Earlier Than or Must Start On date of
+    /// its own, or a summary's Start No Earlier Than date above it, with no working time between
+    /// the date and its start and nothing driving it closely (a link or a shared resource sets
+    /// its start otherwise).
+    fn held_by_date(&self, t: &Task) -> bool {
+        let (Some(start), Some(&row)) = (t.sched.start, self.index.get(&t.id)) else { return false };
+        if !in_chains(t) || t.mode != ScheduleMode::Auto {
+            return false;
+        }
+        let own = Some(t.constraint).filter(|c| matches!(c.kind, ConstraintKind::Snet | ConstraintKind::Mso));
+        let above =
+            self.ancestors(row).filter_map(|a| self.p.tasks.get(a)).map(|a| a.constraint).filter(|c| c.kind == ConstraintKind::Snet);
+        // No working time between the date and the start: the first working minute from the
+        // date is the start (a bounded scan, however far back the date is).
+        let held = own.into_iter().chain(above).filter_map(|c| c.date).any(|d| d <= start && self.cal.snap_forward(d) >= start);
+        held && self.driver(t).is_none()
+    }
+
+    /// The rows of the tasks held by a date ([`Graph::held_by_date`]), in outline order.
+    fn held_rows(&self) -> Vec<usize> {
+        self.p.tasks.iter().enumerate().filter(|(_, t)| self.held_by_date(t)).map(|(i, _)| i).collect()
+    }
+
+    /// The task held by a date (of `held`, in outline order) that the chain ending at `end`, and
+    /// starting at `from`, comes before: of those it is linked to (or a summary above it is),
+    /// the one starting first; else the first below it in the outline that starts later than
+    /// the chain does (one starting with it is a stream of the same phase). Never one of
+    /// `exclude`.
+    fn phase_target(&self, end: TaskId, from: Option<DateTime>, held: &[usize], exclude: &HashSet<TaskId>) -> Option<TaskId> {
+        let row = *self.index.get(&end)?;
+        let is_held = |r: usize| held.binary_search(&r).is_ok();
+        let task_at = |r: usize| self.p.tasks.get(r).filter(|t| !exclude.contains(&t.id) && t.id != end);
+        let linked = std::iter::once(row)
+            .chain(self.ancestors(row))
+            .filter_map(|r| self.successors.get(r))
+            .flatten()
+            .filter_map(|s| match self.p.tasks.get(*s) {
+                Some(t) if t.sched.is_summary => self.first_leaf.get(*s).copied().flatten().map(|(_, leaf)| leaf),
+                Some(_) => Some(*s),
+                None => None,
+            })
+            .filter(|r| is_held(*r))
+            .filter_map(task_at)
+            .min_by_key(|t| (t.sched.start, t.id));
+        if let Some(t) = linked {
+            return Some(t.id);
+        }
+        let below = held.partition_point(|r| *r <= row);
+        held.get(below..)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|r| task_at(*r))
+            .find(|t| from.is_none_or(|f| t.sched.start.is_some_and(|s| s > f)))
+            .map(|t| t.id)
     }
 
     /// Whether the task in row `i` shares a work resource with another task (not in `moving`)
@@ -901,6 +992,11 @@ impl Project {
             let mut feeding: Vec<(TaskId, Vec<TaskId>)> = Vec::new();
             for c in &chain {
                 let Some(row) = g.index.get(c).copied() else { continue };
+                // Chains linked into a task held by a date are phases before it: they get phase
+                // buffers (step 6), not feeding ones.
+                if g.task(*c).is_some_and(|t| g.held_by_date(t)) {
+                    continue;
+                }
                 for d in g.links_into(row) {
                     let TaskRef::Local(pid) = d.predecessor else { continue };
                     let Some(feeder) = g.leaf(pid, false).filter(|f| in_chains(f) && !on_chain.contains(&f.id)) else { continue };
@@ -1136,7 +1232,65 @@ impl Project {
             }
         }
 
-        // 6. What turning it off puts back, and where the plan stands.
+        // 6. Phase buffers: each chain ending before a task held by a date (linked to it, or
+        //    leading nowhere above it in the outline) gets a buffer right after it, at its full
+        //    size and due when that task starts. Nothing moves: a phase running into the next
+        //    one's date is an overlap to see, not a date to push.
+        index = self.tasks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+        let mut planned: Vec<Planned> = Vec::new();
+        {
+            let g = Graph::new(self);
+            let held = g.held_rows();
+            // With nothing held by a date there is nothing to do (and no chains to walk).
+            let ends: Vec<TaskId> = if held.is_empty() { Vec::new() } else { phase_ends(&g, &held, end) };
+            let mut covered: HashSet<TaskId> = chain.iter().copied().collect();
+            covered.extend(feeding.iter().flat_map(|(_, fc)| fc.iter().copied()));
+            covered.extend(self.tasks.iter().filter_map(|t| t.buffer.as_ref()).flat_map(|b| b.chain.iter().copied()));
+            let mut seen: HashSet<TaskId> = HashSet::new();
+            // Tasks on chains already walked that got no buffer, with where their chain starts:
+            // a later chain sharing them stops there instead of walking them again.
+            let mut walked: HashMap<TaskId, Option<DateTime>> = HashMap::new();
+            for e in ends {
+                if covered.contains(&e) || !seen.insert(e) {
+                    continue;
+                }
+                let (mut pc, _) = g.chain_to(e, &|id| covered.contains(&id) || walked.contains_key(&id));
+                let head = pc.first().and_then(|id| g.task(*id));
+                let joined = head.and_then(|t| g.driver(t)).and_then(|(d, _)| walked.get(&d).copied());
+                let from = joined.unwrap_or_else(|| head.and_then(|t| t.sched.start));
+                let mut own: HashSet<TaskId> = pc.iter().copied().collect();
+                let mut target = g.phase_target(e, from, &held, &own);
+                if target.is_some() && joined.is_some() {
+                    // It shares tasks with a chain walked before: take the whole chain.
+                    pc = g.chain_to(e, &|id| covered.contains(&id)).0;
+                    own = pc.iter().copied().collect();
+                    target = g.phase_target(e, from, &held, &own);
+                }
+                let size = match target {
+                    Some(_) => sized(self, &index, &pc),
+                    None => 0,
+                };
+                let Some(target) = target.filter(|_| size > 0) else {
+                    walked.extend(pc.iter().map(|id| (*id, from)));
+                    continue;
+                };
+                covered.extend(pc.iter().copied());
+                planned.push(Planned {
+                    kind: BufferKind::Phase,
+                    size,
+                    chain: pc,
+                    after: e,
+                    protects: Some(target),
+                    before: None,
+                    shortened_by: 0,
+                    due: None,
+                });
+            }
+        }
+        self.add_buffers(planned, settings.method)?;
+        recalculate(self);
+
+        // 7. What turning it off puts back, and where the plan stands.
         let mut saved = saved;
         index = self.tasks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
         for s in &mut saved {
@@ -1266,7 +1420,9 @@ impl Project {
                 Some(p) if b.kind != BufferKind::Project => format!("{} ({})", b.kind.label(), p.name),
                 _ => b.kind.label().to_string(),
             };
-            let before_protected = b.kind != BufferKind::Feeding && b.protects.is_some();
+            // Project and milestone buffers go in front of what they protect; feeding and phase
+            // buffers after their chain.
+            let before_protected = matches!(b.kind, BufferKind::Project | BufferKind::Milestone) && b.protects.is_some();
             let anchor = if before_protected { b.protects } else { Some(b.after) };
             let (row, level) = match anchor.and_then(|a| g.index.get(&a).copied()) {
                 Some(i) => {
@@ -1312,7 +1468,7 @@ impl Project {
         let mut protecting: HashMap<TaskId, TaskId> = HashMap::new();
         for (row, _, t, before) in rows {
             let id = t.id;
-            if let Some(b) = t.buffer.as_ref().filter(|b| b.kind != BufferKind::Feeding)
+            if let Some(b) = t.buffer.as_ref().filter(|b| matches!(b.kind, BufferKind::Project | BufferKind::Milestone))
                 && let Some(p) = b.protects
             {
                 protecting.insert(p, id);
@@ -1565,9 +1721,14 @@ impl Project {
                 out
             };
             let mut details: HashMap<TaskId, (Vec<TaskId>, Option<TaskId>)> = HashMap::new();
+            let mut phases: Vec<(TaskId, Option<TaskId>)> = Vec::new();
             for (i, after, _) in &ends {
                 let Some(t) = self.tasks.get(*i) else { continue };
                 let kind = kind_of(*i);
+                if kind == Some(BufferKind::Phase) {
+                    phases.push((t.id, *after));
+                    continue;
+                }
                 let chain_ids = match (*after, kind) {
                     (None, _) => Vec::new(),
                     (Some(a), Some(BufferKind::Feeding)) if on_critical.contains(&a) => vec![a],
@@ -1584,6 +1745,23 @@ impl Project {
                     },
                 };
                 details.insert(t.id, (chain_ids, protects.get(&t.id).copied().flatten()));
+            }
+            // Phase buffers last, as when the mode was turned on: each protects the task held by a
+            // date its chain comes before, and its chain stops where another buffer's starts.
+            if !phases.is_empty() {
+                let held = g.held_rows();
+                let mut taken: HashSet<TaskId> = details.values().flat_map(|(c, _)| c.iter().copied()).collect();
+                for (id, after) in phases {
+                    let chain_ids = match after {
+                        Some(a) => walk(a, &|x| on_critical.contains(&x) || is_buffer(x) || taken.contains(&x), &mut budget),
+                        None => Vec::new(),
+                    };
+                    let from = chain_ids.first().and_then(|x| g.task(*x)).and_then(|t| t.sched.start);
+                    let own: HashSet<TaskId> = chain_ids.iter().copied().collect();
+                    let target = after.and_then(|a| g.phase_target(a, from, &held, &own));
+                    taken.extend(chain_ids.iter().copied());
+                    details.insert(id, (chain_ids, target));
+                }
             }
             let dangling = critical.last().map(|end| g.dangling(*end)).unwrap_or_default();
             (critical, dangling, details)
@@ -1836,6 +2014,7 @@ pub fn report(p: &Project) -> Option<CcpmReport> {
             (f, f)
         }
     };
+    let overlaps: Vec<TaskId> = phase_overruns(p).into_iter().map(|(b, _)| b).collect();
     Some(CcpmReport {
         critical_chain: c.critical_chain.clone(),
         buffers,
@@ -1843,8 +2022,29 @@ pub fn report(p: &Project) -> Option<CcpmReport> {
         pushed: c.pushed.clone(),
         focused_finish,
         committed_finish,
+        overlaps,
     })
 }
 
 /// The warning a dangling task gets (shown with the plan's scheduling problems).
 pub const DANGLING: &str = "Critical Chain: its chain joins neither the critical chain nor a buffer, so no buffer protects it. Link it to a later task, then work out the buffers again.";
+
+/// The phase buffers finishing after the task held by a date they come before starts (running
+/// into the next phase), with when that task starts. Worked out from the dates as they are now,
+/// so moving the next phase's date or the phase shows at once. A buffer protecting something
+/// other than a task of its own (a buffer or a summary, in a hand-edited file) never counts.
+pub(crate) fn phase_overruns(p: &Project) -> Vec<(TaskId, DateTime)> {
+    let phase = |t: &Task| t.buffer.as_ref().filter(|b| b.kind == BufferKind::Phase).and_then(|b| b.protects);
+    if !p.tasks.iter().any(|t| phase(t).is_some()) {
+        return Vec::new();
+    }
+    let starts: HashMap<TaskId, DateTime> =
+        p.tasks.iter().filter(|t| t.buffer.is_none() && !t.sched.is_summary).filter_map(|t| t.sched.start.map(|s| (t.id, s))).collect();
+    p.tasks
+        .iter()
+        .filter_map(|t| {
+            let next = *starts.get(&phase(t)?)?;
+            (t.sched.finish? > next).then_some((t.id, next))
+        })
+        .collect()
+}

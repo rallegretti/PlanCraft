@@ -93,7 +93,7 @@ pub fn plan_field_name(alias: &str, kind: CustomFieldKind) -> String {
 /// A buffer kind from its text in the file ("Feeding buffer", or just "Feeding").
 pub fn buffer_kind_of(text: &str) -> Option<BufferKind> {
     let t = text.trim().to_ascii_lowercase();
-    [BufferKind::Project, BufferKind::Feeding, BufferKind::Milestone].into_iter().find(|k| {
+    BufferKind::ALL.into_iter().find(|k| {
         let label = k.label().to_ascii_lowercase();
         t == label || label.split(' ').next().is_some_and(|first| t == first)
     })
@@ -123,10 +123,11 @@ mod tests {
             let other = if f.kind() == CustomFieldKind::Text { CustomFieldKind::Number } else { CustomFieldKind::Text };
             assert_eq!(ChainField::of(f.name(), other), None);
         }
-        for k in [BufferKind::Project, BufferKind::Feeding, BufferKind::Milestone] {
+        for k in BufferKind::ALL {
             assert_eq!(buffer_kind_of(k.label()), Some(k));
         }
         assert_eq!(buffer_kind_of(" feeding "), Some(BufferKind::Feeding));
+        assert_eq!(buffer_kind_of("Phase"), Some(BufferKind::Phase));
         assert_eq!(buffer_kind_of("buffer"), None);
         let s = CcpmSettings { percent: 30, milestone_buffers: true, ..CcpmSettings::default() };
         assert_eq!(settings_of(&settings_text(&s)), Some(s));

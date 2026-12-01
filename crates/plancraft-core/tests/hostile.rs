@@ -156,6 +156,7 @@ proptest! {
         Just(serde_json::json!("+262143-12-31T23:59:59")),
         Just(serde_json::json!("-262143-01-01")),
         Just(serde_json::json!("24:00-23:00")),
+        Just(serde_json::json!("phase")),
         Just(serde_json::json!([])),
         Just(serde_json::json!({})),
         "\\PC{0,12}".prop_map(serde_json::Value::from),
@@ -172,7 +173,10 @@ proptest! {
             for (id, d) in leaves {
                 p.set_chain_estimates(id, Some(d / 2), Some(d)).unwrap();
             }
-            p.enable_critical_chain(plancraft_core::ccpm::CcpmSettings { milestone_buffers: true, ..Default::default() }).unwrap();
+            static PHASE: std::sync::OnceLock<Option<TaskId>> = std::sync::OnceLock::new();
+            hold_a_phase(&mut p, &PHASE, |p| {
+                p.enable_critical_chain(plancraft_core::ccpm::CcpmSettings { milestone_buffers: true, ..Default::default() }).unwrap();
+            });
             // Buffer status tracked twice: the fever chart's history.
             p.track_buffers(start()).unwrap();
             p.track_buffers(plancraft_core::dates::add_days(start(), 7).unwrap()).unwrap();
@@ -402,8 +406,9 @@ proptest! {
         milestone_buffers in any::<bool>(),
         level in any::<bool>(),
         whole_days in any::<bool>(),
+        held in prop::collection::vec(any::<prop::sample::Index>(), 0..4),
     ) {
-        use plancraft_core::ccpm::{BufferMethod, CcpmSettings};
+        use plancraft_core::ccpm::{BufferKind, BufferMethod, CcpmSettings};
         let mut doc = Document::new(1, demo_project(start()), None);
         for op in ops {
             let _ = doc.try_edit("junk", ChangeSource::Agent, |p| apply(p, &op));
@@ -420,6 +425,20 @@ proptest! {
             Ok::<(), PlanError>(())
         });
         prop_assert!(estimated.is_ok(), "{estimated:?}");
+        // Some tasks held by a Start No Earlier Than date where they start (phases on fixed
+        // dates, which get phase buffers).
+        let leaves: Vec<TaskId> = doc.project.tasks.iter().filter(|t| !t.sched.is_summary && t.sched.start.is_some()).map(|t| t.id).collect();
+        if !leaves.is_empty() {
+            let chosen: Vec<TaskId> = held.iter().map(|i| leaves[i.index(leaves.len())]).collect();
+            let dated = doc.try_edit("dates", ChangeSource::Agent, |p| {
+                for id in &chosen {
+                    let Some(t) = p.task_mut(*id) else { continue };
+                    t.constraint = Constraint { kind: ConstraintKind::Snet, date: t.sched.start };
+                }
+                Ok::<(), PlanError>(())
+            });
+            prop_assert!(dated.is_ok(), "{dated:?}");
+        }
         // Everything a task and an assignment hold (the schedule aside, but for the dates).
         let shape = |p: &Project| -> Vec<String> {
             p.tasks
@@ -445,6 +464,24 @@ proptest! {
                 let joins = b.protects.and_then(|id| doc.project.task(id)).and_then(|t| t.sched.start);
                 prop_assert!(finish <= joins, "a feeding buffer runs into the critical chain");
             }
+            // A phase buffer holds a chain, protects a task (not a buffer), and leads to nothing.
+            for b in r.buffers.iter().filter(|b| b.kind == BufferKind::Phase) {
+                let protected = b.protects.and_then(|id| doc.project.task(id));
+                prop_assert!(!b.chain.is_empty() && protected.is_some_and(|t| t.buffer.is_none()), "{b:?}");
+                prop_assert!(!doc.project.tasks.iter().any(|t| t.predecessors.iter().any(|d| d.predecessor.local() == Some(b.id))));
+            }
+            let again = plancraft_core::ccpm::report(&doc.project);
+            prop_assert!(again.as_ref() == Some(r), "the report reads back as enable gave it");
+            // The odds and the printed report work with whatever buffers it made.
+            check_simulation(&doc.project)?;
+            let printed = plancraft_core::print::chain::document(
+                &doc.project,
+                &doc.project.page_setup,
+                None,
+                start(),
+                start().and_hms_opt(9, 0, 0).unwrap(),
+            );
+            prop_assert!(!printed.pages.is_empty());
             let mut copy = doc.project.clone();
             prop_assert!(limits::sanitize(&mut copy).is_empty(), "Critical Chain left values out of range");
             let off = doc.try_edit("off", ChangeSource::Agent, |p| p.disable_critical_chain());
@@ -1345,9 +1382,38 @@ fn mspdi_sample() -> String {
     p.save_plan(PlanSlot::Scheduled, PlanSlot::Interim(1), &Scope::default()).unwrap();
     // Critical Chain data too: estimates, buffers of every kind, where they were planned.
     p.fill_chain_estimates(50);
-    p.enable_critical_chain(plancraft_core::ccpm::CcpmSettings { milestone_buffers: true, ..Default::default() }).unwrap();
+    static PHASE: std::sync::OnceLock<Option<TaskId>> = std::sync::OnceLock::new();
+    hold_a_phase(&mut p, &PHASE, |p| {
+        p.enable_critical_chain(plancraft_core::ccpm::CcpmSettings { milestone_buffers: true, ..Default::default() }).unwrap();
+    });
     p.track_buffers(plancraft_core::dates::add_days(start(), 10).unwrap()).unwrap();
     plancraft_core::mspdi::to_xml(&p).0
+}
+
+/// Holds a task of `p` by a Start No Earlier Than date where it starts, one that gives a phase
+/// buffer once `on` turns Critical Chain on (which it then does), so the sweeps' plans hold every
+/// kind of buffer. The choice is remembered in `chosen`: each plan is built the same way.
+fn hold_a_phase(p: &mut Project, chosen: &std::sync::OnceLock<Option<TaskId>>, on: impl Fn(&mut Project)) {
+    let at_start = |p: &mut Project, id: TaskId| {
+        let t = p.task_mut(id).unwrap();
+        t.constraint = Constraint { kind: ConstraintKind::Snet, date: t.sched.start };
+        recalculate(p);
+    };
+    let has_phase =
+        |p: &Project| p.tasks.iter().any(|t| t.buffer.as_ref().is_some_and(|b| b.kind == plancraft_core::ccpm::BufferKind::Phase));
+    let pick = *chosen.get_or_init(|| {
+        let leaves: Vec<TaskId> = p.tasks.iter().filter(|t| !t.sched.is_summary && t.sched.start.is_some()).map(|t| t.id).collect();
+        leaves.into_iter().find(|id| {
+            let mut q = p.clone();
+            at_start(&mut q, *id);
+            on(&mut q);
+            has_phase(&q)
+        })
+    });
+    let id = pick.expect("a task of the demo plan holds a phase");
+    at_start(p, id);
+    on(p);
+    assert!(has_phase(p), "the plan holds a phase buffer");
 }
 
 thread_local! {
@@ -1428,6 +1494,8 @@ proptest! {
         Just("25:61:61".to_string()),
         Just(String::new()),
         Just("Feeding buffer".to_string()),
+        Just("Phase buffer".to_string()),
+        Just("phase".to_string()),
         Just("{\"percent\": 65535, \"min_buffer\": -9223372036854775808}".to_string()),
         Just("{\"method\": \"bogus\"}".to_string()),
         "\\PC{0,12}",

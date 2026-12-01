@@ -465,6 +465,20 @@ fn status(ui: &mut egui::Ui, p: &Project, r: &CcpmReport) {
             ui.label(milestone.to_string());
             ui.end_row();
         }
+        let phase = r.buffers.iter().filter(|b| b.kind == BufferKind::Phase).count();
+        if phase > 0 {
+            ui.label("Phase buffers:").on_hover_text("After each phase that ends before a task held by a date (Start No Earlier Than or Must Start On, its own or its summary's)");
+            ui.label(phase.to_string());
+            ui.end_row();
+        }
+        if !r.overlaps.is_empty() {
+            ui.label("Into next phase:");
+            ui.colored_label(theme::pal().ERROR, plancraft_core::print::chain::overlap_text(p, &r.overlaps)).on_hover_text(
+                "These phases, with their buffers, run past the start of the next phase, which is held by its date. \
+                 Move that date, link the phases, or win the time back in the phase.",
+            );
+            ui.end_row();
+        }
         if !r.dangling.is_empty() {
             ui.label("Not protected:");
             ui.colored_label(theme::pal().ERROR, format!("{} (lead to neither the chain nor a buffer)", chain_text(p, &r.dangling)));
@@ -711,6 +725,9 @@ fn summary(p: &Project, r: &CcpmReport) -> String {
     if !r.dangling.is_empty() {
         msg += &format!(". {} not protected", r.dangling.len());
     }
+    if !r.overlaps.is_empty() {
+        msg += &format!(". {} running into the next phase", r.overlaps.len());
+    }
     msg
 }
 
@@ -835,6 +852,42 @@ mod tests {
         let odds = w.odds.as_ref().unwrap();
         assert_eq!(odds.marks.iter().map(|(l, _)| *l).collect::<Vec<_>>(), ["Committed finish", "Focused finish"]);
         assert!(odds.sim.chance_by(r.committed_finish.unwrap().date()) > odds.sim.chance_by(r.focused_finish.unwrap().date()));
+    }
+
+    #[test]
+    fn a_phase_running_into_the_next_ones_date_is_reported() {
+        // Phase A (8 days, 4 focused), then phase B held by a date two days after A's focused
+        // finish: A's 2-day phase buffer runs past it.
+        let start = plancraft_core::dates::ymd(2026, 10, 19).unwrap();
+        let mut doc = Document::new(1, Project::new("Phases", start), None);
+        doc.edit("Phases", |p| {
+            let a = p.add_task("A", None);
+            p.set_duration(a, 8 * 480, false).unwrap();
+            let b = p.add_task("B", None);
+            p.set_duration(b, 4 * 480, false).unwrap();
+            let date = {
+                use plancraft_core::dates::prelude::*;
+                plancraft_core::dates::ymd(2026, 10, 26).unwrap().and_hms_opt(8, 0, 0)
+            };
+            p.task_mut(b).unwrap().constraint = Constraint { kind: ConstraintKind::Snet, date };
+        })
+        .unwrap();
+        CriticalChain::new(&doc.project).turn_on(&mut doc, &mut UiState::default(), true).unwrap();
+        let r = ccpm::report(&doc.project).unwrap();
+        let phase: Vec<_> = r.buffers.iter().filter(|b| b.kind == BufferKind::Phase).collect();
+        assert_eq!((phase.len(), phase[0].size, r.overlaps.clone()), (1, 2 * 480, vec![phase[0].id]));
+        assert!(summary(&doc.project, &r).ends_with(". 1 running into the next phase"), "{}", summary(&doc.project, &r));
+        assert_eq!(plancraft_core::print::chain::overlap_text(&doc.project, &r.overlaps), "1 buffer: Phase buffer (B)");
+        let row = doc.project.task(phase[0].id).unwrap();
+        let text = crate::columns::buffer_text(&doc.project, row, row.buffer.as_ref().unwrap());
+        assert!(text.starts_with("Phase buffer: 2 days before 'B', held by a date"), "{text}");
+        assert!(text.ends_with("Runs past the start of 'B': the phase runs into the next one"), "{text}");
+        // Regression: a long name of the next phase is shortened, not the buffer's "(…)"; and a
+        // renamed phase shows by its new name.
+        let b = r.overlaps.first().and_then(|id| doc.project.task(*id)).and_then(|t| t.buffer.as_ref()).and_then(|b| b.protects).unwrap();
+        doc.project.task_mut(b).unwrap().name = "Design verification and validation".into();
+        let text = plancraft_core::print::chain::overlap_text(&doc.project, &r.overlaps);
+        assert_eq!(text, "1 buffer: Phase buffer (Design verification and valid…)");
     }
 
     #[test]

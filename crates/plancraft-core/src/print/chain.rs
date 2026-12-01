@@ -86,6 +86,25 @@ fn chain_text(p: &Project, ids: &[TaskId]) -> String {
     }
 }
 
+/// The phase buffers running past the start of the task held by a date after them ("2 buffers:
+/// Phase buffer (Task 2.1.1) … Phase buffer (Task 2.3.1)").
+pub fn overlap_text(p: &Project, ids: &[TaskId]) -> String {
+    // "Phase buffer (Design review)": the kind and the task it protects, as named now.
+    let name = |id: Option<&TaskId>| {
+        let b = id.and_then(|id| p.task(*id)).and_then(|t| t.buffer.as_ref());
+        match (b, b.and_then(|b| b.protects).and_then(|id| p.task(id))) {
+            (Some(b), Some(t)) => format!("{} ({})", b.kind.label(), short(&t.name, 30)),
+            (Some(b), None) => b.kind.label().to_string(),
+            (None, _) => "?".to_string(),
+        }
+    };
+    match ids.len() {
+        0 => "none".into(),
+        1 => format!("1 buffer: {}", name(ids.first())),
+        n => format!("{n} buffers: {} … {}", name(ids.first()), name(ids.last())),
+    }
+}
+
 /// A buffer's name: its kind, and what it protects.
 fn buffer_name(p: &Project, s: &BufferStatus) -> String {
     match (s.kind, s.protects.and_then(|id| p.task(id))) {
@@ -211,6 +230,13 @@ fn blocks(p: &Project, sim: Option<&Simulation>, as_of: Date, pal: &Palette) -> 
         let milestone = r.buffers.iter().filter(|b| b.kind == BufferKind::Milestone).count();
         if milestone > 0 {
             y = field(o, y, "Milestone buffers:", &milestone.to_string(), pal.text, pal);
+        }
+        let phase = r.buffers.iter().filter(|b| b.kind == BufferKind::Phase).count();
+        if phase > 0 {
+            y = field(o, y, "Phase buffers:", &phase.to_string(), pal.text, pal);
+        }
+        if !r.overlaps.is_empty() {
+            y = field(o, y, "Into next phase:", &overlap_text(p, &r.overlaps), pal.error, pal);
         }
         if !r.dangling.is_empty() {
             let text = format!("{} (lead to neither the chain nor a buffer)", chain_text(p, &r.dangling));

@@ -637,3 +637,74 @@ fn a_shared_edit_on_2000_tasks_is_fast() {
     eprintln!("shared edit (2,000 tasks): best of 5 = {t:?}");
     assert!(t < Duration::from_millis(400), "a shared edit on 2,000 tasks took {t:?}");
 }
+
+/// Regression: finding the phases held by dates built a fresh calendar for every task and
+/// counted the working time from each date to the task's start, so a summary dated long ago
+/// over thousands of tasks took 13 s to turn Critical Chain on (and to read it back from
+/// Project XML).
+#[test]
+#[cfg_attr(debug_assertions, ignore = "a timing test: `cargo xtask ci` runs it in release")]
+fn critical_chain_under_a_summary_dated_long_ago_is_fast() {
+    let _serial = timed();
+    let mut p = Project::new("Chain", plancraft_core::dates::ymd(2026, 10, 19).unwrap());
+    let top = p.add_task("Everything", None);
+    let ids = flat_tasks(&mut p, 5_000);
+    for id in &ids {
+        p.task_mut(*id).unwrap().outline_level = 2;
+        p.set_duration(*id, 120, false).unwrap();
+        p.set_chain_estimates(*id, Some(60), Some(120)).unwrap();
+    }
+    for w in ids.windows(2) {
+        p.link(w[0].into(), w[1], LinkType::FS, Lag::None).unwrap();
+    }
+    let long_ago = plancraft_core::dates::ymd(1900, 1, 1).unwrap().and_hms_opt(8, 0, 0).unwrap();
+    p.task_mut(top).unwrap().constraint = Constraint { kind: ConstraintKind::Snet, date: Some(long_ago) };
+    recalculate(&mut p);
+    let t = Instant::now();
+    p.enable_critical_chain(plancraft_core::ccpm::CcpmSettings { level: false, ..Default::default() }).unwrap();
+    let (xml, _) = plancraft_core::mspdi::to_xml(&p);
+    let (back, _) = plancraft_core::mspdi::from_xml(&xml, "Chain").unwrap();
+    let took = t.elapsed();
+    assert!(back.ccpm.is_some());
+    let limit = if cfg!(debug_assertions) { Duration::from_secs(30) } else { Duration::from_secs(2) };
+    eprintln!("Critical Chain on and read back, 5,000 tasks under a summary dated 1900: {took:?} (limit {limit:?})");
+    assert!(took < limit, "took {took:?}; the limit is {limit:?}");
+}
+
+/// Regression: every chain leading nowhere was walked back in full looking for a phase after
+/// it, so thousands of short chains branching off one long one took quadratic time.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "a timing test: `cargo xtask ci` runs it in release")]
+fn critical_chain_with_thousands_of_chains_leading_nowhere_is_fast() {
+    let _serial = timed();
+    const N: usize = 6_000;
+    let mut p = Project::new("Chain", plancraft_core::dates::ymd(2026, 10, 19).unwrap());
+    // A task held by a date at the top (so phases are looked for), then the long critical task.
+    let held = p.add_task("Held", None);
+    p.set_duration(held, 480, false).unwrap();
+    let date = plancraft_core::dates::ymd(2026, 10, 20).unwrap().and_hms_opt(8, 0, 0).unwrap();
+    p.task_mut(held).unwrap().constraint = Constraint { kind: ConstraintKind::Snet, date: Some(date) };
+    let z = p.add_task("Long", None);
+    p.set_duration(z, 480 * 2_000, false).unwrap();
+    // A chain of N one-hour tasks, each with a one-hour task branching off it, leading nowhere.
+    let spine = flat_tasks(&mut p, N);
+    let leaves = flat_tasks(&mut p, N);
+    for (i, (s, l)) in spine.iter().zip(&leaves).enumerate() {
+        for id in [s, l] {
+            p.set_duration(*id, 60, false).unwrap();
+            p.set_chain_estimates(*id, Some(30), Some(60)).unwrap();
+        }
+        p.link((*s).into(), *l, LinkType::FS, Lag::None).unwrap();
+        if let Some(next) = spine.get(i + 1) {
+            p.link((*s).into(), *next, LinkType::FS, Lag::None).unwrap();
+        }
+    }
+    recalculate(&mut p);
+    let t = Instant::now();
+    let r = p.enable_critical_chain(plancraft_core::ccpm::CcpmSettings { level: false, ..Default::default() }).unwrap();
+    let took = t.elapsed();
+    assert!(r.dangling.len() >= N, "{}", r.dangling.len());
+    let limit = if cfg!(debug_assertions) { Duration::from_secs(30) } else { Duration::from_millis(1500) };
+    eprintln!("Critical Chain on, {N} chains leading nowhere: {took:?} (limit {limit:?})");
+    assert!(took < limit, "took {took:?}; the limit is {limit:?}");
+}

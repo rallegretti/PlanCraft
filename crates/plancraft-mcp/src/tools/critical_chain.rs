@@ -52,7 +52,7 @@ pub fn tools() -> Vec<Tool> {
         Tool::new(
             "enable_critical_chain",
             "Turn on Critical Chain",
-            "Turn Critical Chain mode on, or work it out again when it is on (after estimates or the plan changed; the buffers' tracking history starts afresh): tasks go on their focused estimates, resources are leveled (unless level is false), the resource-aware critical chain is found, and each chain's safety is pooled into buffer rows: a project buffer before the finish, feeding buffers where other chains join the critical chain (each only as big as the room in front of it), and optionally milestone buffers. Settings left out keep their current values (or the defaults: cut and paste, whole days, leveled). Undoable. Returns the critical chain, the buffers, the focused finish (aggressive date) and the committed finish (end of the project buffer, the date to promise).",
+            "Turn Critical Chain mode on, or work it out again when it is on (after estimates or the plan changed; the buffers' tracking history starts afresh): tasks go on their focused estimates, resources are leveled (unless level is false), the resource-aware critical chain is found, and each chain's safety is pooled into buffer rows: a project buffer before the finish, feeding buffers where other chains join the critical chain (each only as big as the room in front of it), phase buffers after chains that end before a task held by a date (a Start No Earlier Than or Must Start On date of its own, or its summary's Start No Earlier Than date) (a phase on a fixed date; the buffer moves nothing, and overlaps lists those running past that date), and optionally milestone buffers. Settings left out keep their current values (or the defaults: cut and paste, whole days, leveled). Undoable. Returns the critical chain, the buffers, the focused finish (aggressive date) and the committed finish (end of the project buffer, the date to promise).",
             schema(
                 json!({
                     "method": string_enum("How buffers are sized: 'cut_and_paste' (half the chain's safety), 'root_square_error' (square root of the sum of squared safeties, smaller for long chains) or 'percent' (a share of the chain's focused length).", &METHODS),
@@ -77,7 +77,7 @@ pub fn tools() -> Vec<Tool> {
         Tool::new(
             "get_critical_chain",
             "Get Critical Chain status",
-            "Where a plan in Critical Chain mode stands: its settings, the critical chain, each buffer (kind, size, the chain whose safety it holds, what it protects), dangling chains no buffer protects, the focused and committed finish, and each buffer's status: how much of its chain is done and how much of the buffer the chain has used, in fever chart zones (green on track, yellow watch, red act). With history true, also each buffer's recorded points (the fever chart's trail). Says enabled: false when the mode is off.",
+            "Where a plan in Critical Chain mode stands: its settings, the critical chain, each buffer (kind: project, feeding, milestone or phase; size, the chain whose safety it holds, what it protects), dangling chains no buffer protects, overlaps (phase buffers running past the start of the next phase, which is held by its date), the focused and committed finish, and each buffer's status: how much of its chain is done and how much of the buffer the chain has used, in fever chart zones (green on track, yellow watch, red act). With history true, also each buffer's recorded points (the fever chart's trail). Says enabled: false when the mode is off.",
             schema(json!({ "history": boolean("Include each buffer's recorded status points (default false).") }), &[]),
             get_critical_chain,
         )
@@ -163,6 +163,7 @@ fn report_json(p: &Project) -> Value {
         "critical_chain": r.critical_chain.iter().map(|id| brief(p, *id)).collect::<Vec<_>>(),
         "buffers": buffers,
         "dangling": r.dangling.iter().map(|id| brief(p, *id)).collect::<Vec<_>>(),
+        "overlaps": r.overlaps.iter().map(|id| brief(p, *id)).collect::<Vec<_>>(),
         "focused_finish": fmt_dt(r.focused_finish),
         "committed_finish": fmt_dt(r.committed_finish),
         "project_finish": fmt_dt(p.sched.finish),
@@ -294,8 +295,15 @@ fn enable_critical_chain(ctx: &Ctx, a: &Args) -> ToolResult {
         },
         |doc, r| {
             let mut v = report_json(&doc.project);
+            let mut warnings: Vec<&str> = Vec::new();
             if !r.dangling.is_empty() {
-                set(&mut v, "warning", json!("Some chains join neither the critical chain nor a buffer (dangling), so no buffer protects them: link them to a later task, then run enable_critical_chain again."));
+                warnings.push("Some chains join neither the critical chain nor a buffer (dangling), so no buffer protects them: link them to a later task, then run enable_critical_chain again.");
+            }
+            if !r.overlaps.is_empty() {
+                warnings.push("Some phase buffers (overlaps) run past the start of the next phase, which is held by its date and does not move: move that date, link the phases, or shorten the phase.");
+            }
+            if !warnings.is_empty() {
+                set(&mut v, "warning", json!(warnings.join(" ")));
             }
             Ok(v)
         },
