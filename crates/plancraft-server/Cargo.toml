@@ -26,8 +26,8 @@ gethostname = "1.1"
 unicode-normalization = "0.1"
 # Stops cleanly on Ctrl+C and on the termination signal a service manager sends.
 ctrlc = { version = "3.5", features = ["termination"] }
-# Checks that a key file's public key belongs to its private key (already used by snow).
-curve25519-dalek = { version = "4.1", default-features = false }
+# Checks that a key file's public key belongs to its private key (the version snow uses).
+curve25519-dalek = { version = "5.1", default-features = false }
 # Socket options the standard library lacks, for PlanCraft's own mDNS (`mdns.rs`: sharing the
 # port with the system's responder, choosing the network to send on). Pure Rust.
 socket2 = { version = "0.6", features = ["all"] }
