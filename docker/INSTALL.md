@@ -136,7 +136,7 @@ docker run --rm -v plancraft-plans:/plans -v plancraft-config:/config -v plancra
 
 ## Using folders instead of volumes
 
-To keep the data in folders you choose, replace each volume with a folder path (for example `-v /srv/plancraft/plans:/plans`). The containers run as user 1000, so the folders must belong to it: `sudo chown -R 1000:1000 /srv/plancraft`. On Fedora, RHEL and other SELinux systems, add `:Z` to each folder mount (`/srv/plancraft/plans:/plans:Z`).
+To keep the data in folders you choose, replace each volume with a folder path (for example `-v /srv/plancraft/plans:/plans`). The containers run as user 1000, so the folders must belong to it: `sudo chown -R 1000:1000 /srv/plancraft`. On Fedora, RHEL and other SELinux systems, add `:z` (lowercase) to each folder mount (`/srv/plancraft/plans:/plans:z`). Lowercase matters: the plans and config folders are shared by both containers, and uppercase `:Z` would label each folder for one container only, locking the other out.
 
 ## Security notes
 
@@ -151,7 +151,7 @@ To keep the data in folders you choose, replace each volume with a folder path (
 | `port is already allocated` | Something else uses the port (Portainer uses 9443). Change `STATUS_PORT` or `SERVER_PORT`. |
 | Status page "can't be reached" | Use `https://`, not `http://`. |
 | Server log: `nobody can sign in yet` | The config volume has no users and the first-start admin wasn't created. Add one with `docker exec -it plancraft plancraft-server user add admin --role admin --config /config`. |
-| `Permission denied` in a log | Folders instead of volumes: `chown -R 1000:1000` them, and add `:Z` on SELinux systems. |
+| `Permission denied` in a log | Folders instead of volumes: `chown -R 1000:1000` them, and add `:z` (lowercase) on SELinux systems. |
 | Portainer re-pull fails | You built the images yourself (`plancraft-server:local`); re-pull only works for the ghcr.io images. |
 
 Logs: `docker logs plancraft` and `docker logs plancraft-status` (or `docker compose logs`).
