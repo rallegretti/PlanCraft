@@ -121,6 +121,30 @@ fn linking_a_2000_task_chain_is_fast() {
     assert!(took < limit, "linking 2,000 tasks took {took:?}; the limit is {limit:?}");
 }
 
+/// Regression (issue 65): Select All, then Link, on a long plan of phases. Each link gathered the
+/// whole outline and every link again to check for a loop, so 20,000 rows took about 15 s.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "a timing test: `cargo xtask ci` runs it in release")]
+fn linking_every_row_of_a_long_plan_is_fast() {
+    let _serial = timed();
+    const N: usize = 20_000;
+    let mut p = Project::new("Phases", plancraft_core::dates::ymd(2026, 10, 19).unwrap());
+    let ids = flat_tasks(&mut p, N);
+    // A phase every 20 rows: its first row becomes a summary of the next 19.
+    for (i, id) in ids.iter().enumerate() {
+        if i % 20 != 0 {
+            p.task_mut(*id).unwrap().outline_level = 2;
+        }
+    }
+    let t = Instant::now();
+    let left_out = p.link_chain(&ids).unwrap();
+    let took = t.elapsed();
+    assert_eq!(left_out.len(), N / 20, "every phase is left out");
+    let limit = if cfg!(debug_assertions) { Duration::from_secs(20) } else { Duration::from_millis(500) };
+    eprintln!("linking all {N} rows: {took:?} (limit {limit:?})");
+    assert!(took < limit, "linking {N} rows took {took:?}; the limit is {limit:?}");
+}
+
 /// Regression: working time between two dates was counted one day at a time, so one date far in
 /// the future (a typo such as 2062, or the 2299 limit) made every recalculation take seconds.
 #[test]

@@ -203,6 +203,29 @@ fn match_by_name<I: Copy + PartialEq>(items: impl Iterator<Item = (I, String)> +
     items.clone().find(|(i, n)| *i == id && same(n)).or_else(|| items.into_iter().find(|(_, n)| same(n))).map(|(i, _)| i)
 }
 
+/// What Link Tasks says about the summaries it left out of the chain (selected together with
+/// their own tasks): "Linked the tasks in order, leaving out the summaries 'Phase 1' and 'Phase 2' …".
+fn left_out_note(p: &Project, left_out: &[TaskId]) -> Option<String> {
+    const SHOWN: usize = 3;
+    let rows: HashMap<TaskId, usize> = p.tasks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+    let found: Vec<usize> = left_out.iter().filter_map(|id| rows.get(id).copied()).collect();
+    // Long names shortened; a summary without a name goes by its row.
+    let label = |i: usize| match p.tasks.get(i).map(|t| t.name.trim()) {
+        Some(n) if !n.is_empty() && n.chars().count() > 60 => format!("'{}…'", n.chars().take(59).collect::<String>()),
+        Some(n) if !n.is_empty() => format!("'{n}'"),
+        _ => format!("row {}", i + 1),
+    };
+    let first: Vec<String> = found.iter().take(SHOWN).map(|&i| label(i)).collect();
+    let list = match (first.as_slice(), found.len().saturating_sub(SHOWN)) {
+        ([], _) => return None,
+        ([one], 0) => one.clone(),
+        ([init @ .., last], 0) => format!("{} and {last}", init.join(", ")),
+        (shown, more) => format!("{} and {more} more", shown.join(", ")),
+    };
+    let what = if found.len() == 1 { "the summary" } else { "the summaries" };
+    Some(format!("Linked the tasks in order, leaving out {what} {list}: a summary can't be linked to its own tasks."))
+}
+
 /// Names for a paste note: 'A', 'B'.
 fn quoted(names: std::collections::BTreeSet<String>) -> String {
     names.into_iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(", ")
@@ -1422,8 +1445,14 @@ impl PlanCraftApp {
             }
             Command::LinkSelected => {
                 if sel.len() >= 2 {
-                    let r = doc.try_edit("Link Tasks", ChangeSource::User, |p| p.link_chain(&sel));
-                    report(st, r);
+                    match doc.try_edit("Link Tasks", ChangeSource::User, |p| p.link_chain(&sel)) {
+                        Ok(left_out) => {
+                            if let Some(note) = left_out_note(&doc.project, &left_out) {
+                                st.toast(ToastKind::Info, note);
+                            }
+                        }
+                        Err(e) => st.toast(ToastKind::Warning, e.to_string()),
+                    }
                 } else {
                     st.toast(ToastKind::Info, "Select two or more tasks to link them in order.");
                 }
@@ -3480,6 +3509,74 @@ mod ui_tests {
         let mut h = Harness::builder().with_size(vec2(1440.0, 900.0)).build_eframe(move |cc| PlanCraftApp::new(cc, shared));
         h.run_steps(3);
         h
+    }
+
+    /// Issue 65: Link on whole phases (summaries selected with their tasks) links the tasks one
+    /// after another and says which summaries it left out.
+    #[test]
+    fn linking_whole_phases_links_their_tasks_and_says_so() {
+        let mut h = harness();
+        let ctx = h.ctx.clone();
+        let all: Vec<TaskId> = {
+            let mut ws = h.state().ws.lock().unwrap();
+            let doc = ws.active_doc_mut().unwrap();
+            doc.edit_msg("phases", |p| {
+                let ids: Vec<TaskId> = p.tasks.iter().map(|t| t.id).collect();
+                p.delete_tasks(&ids).map_err(|e| e.to_string())?;
+                for phase in ["Design", "Build"] {
+                    let s = p.add_task(phase, None);
+                    while p.task(s).is_some_and(|t| t.outline_level > 1) {
+                        p.outdent(s).map_err(|e| e.to_string())?;
+                    }
+                    for k in 1..=2 {
+                        let t = p.add_task(format!("{phase} {k}"), None);
+                        if k == 1 {
+                            p.indent(t).map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+            doc.project.tasks.iter().map(|t| t.id).collect()
+        };
+        h.state_mut().st.sel.tasks = all.iter().copied().collect();
+        h.state_mut().exec(&ctx, Command::LinkSelected);
+        h.run_steps(2);
+        let links: Vec<(String, String)> = {
+            let ws = h.state().ws.lock().unwrap();
+            let p = &ws.active_doc().unwrap().project;
+            let name = |id: TaskId| p.task(id).map(|t| t.name.clone()).unwrap_or_default();
+            p.tasks
+                .iter()
+                .flat_map(|t| t.predecessors.iter().filter_map(|d| d.predecessor.local()).map(|d| (name(d), t.name.clone())))
+                .collect()
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(links, vec![pair("Design 1", "Design 2"), pair("Design 2", "Build 1"), pair("Build 1", "Build 2")]);
+        let note = "Linked the tasks in order, leaving out the summaries 'Design' and 'Build': a summary can't be linked to its own tasks.";
+        assert!(
+            h.state().st.toasts.iter().any(|t| t.text == note),
+            "{:?}",
+            h.state().st.toasts.iter().map(|t| &t.text).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn the_link_note_names_up_to_three_summaries() {
+        let mut p = Project::new("Notes", plancraft_core::dates::ymd(2026, 10, 19).unwrap());
+        let ids: Vec<TaskId> = ["A", "B", "C", "D", "E"].iter().map(|n| p.add_task(*n, None)).collect();
+        let note = |k: usize| left_out_note(&p, ids.get(..k).unwrap());
+        assert_eq!(note(0), None);
+        assert_eq!(note(1).unwrap(), "Linked the tasks in order, leaving out the summary 'A': a summary can't be linked to its own tasks.");
+        assert!(note(3).unwrap().contains("leaving out the summaries 'A', 'B' and 'C':"));
+        assert!(note(4).unwrap().contains("leaving out the summaries 'A', 'B', 'C' and 1 more:"));
+        assert!(note(5).unwrap().contains("leaving out the summaries 'A', 'B', 'C' and 2 more:"));
+        // A long name is shortened; a summary without a name goes by its row.
+        p.task_mut(ids[0]).unwrap().name = "x".repeat(200);
+        p.task_mut(ids[1]).unwrap().name = "  ".into();
+        let long = format!("'{}…'", "x".repeat(59));
+        assert!(left_out_note(&p, &ids[..2]).unwrap().contains(&format!("the summaries {long} and row 2:")));
     }
 
     /// File › Export CSV opens a window listing the table's columns; with none ticked it cannot

@@ -504,89 +504,62 @@ impl Project {
     /// apply to all of its subtasks).
     ///
     /// The successor lists and the outline (parents, subtree ends) are built once per call, so the
-    /// search is linear in tasks plus links.
+    /// search is linear in tasks plus links. To ask many times, build a [`Reach`] once.
     pub(crate) fn reaches(&self, from: TaskId, to: TaskId) -> bool {
+        let mut reach = Reach::new(self);
+        match (reach.row(from), reach.row(to)) {
+            (Some(f), Some(t)) => reach.reaches(f, t),
+            _ => false,
+        }
+    }
+
+    /// The parent of each row and where its subtree ends (exclusive), from one pass over levels.
+    fn outline(&self) -> (Vec<Option<usize>>, Vec<usize>) {
         let n = self.tasks.len();
-        let index: HashMap<TaskId, usize> = self.tasks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
-        let (Some(&from_i), Some(&to_i)) = (index.get(&from), index.get(&to)) else {
-            return false;
-        };
-        // Parent of each row and the end of its subtree (exclusive), from one pass over levels.
         let mut parent = vec![None; n];
         let mut end = vec![n; n];
-        let mut stack: Vec<usize> = Vec::new();
+        let mut open: Vec<(usize, u16)> = Vec::new();
         for (i, t) in self.tasks.iter().enumerate() {
-            while let Some(&top) = stack.last() {
-                if self.tasks.get(top).is_some_and(|s| s.outline_level >= t.outline_level) {
-                    if let Some(e) = end.get_mut(top) {
-                        *e = i;
-                    }
-                    stack.pop();
-                } else {
+            while let Some(&(j, level)) = open.last() {
+                if level < t.outline_level {
                     break;
                 }
+                if let Some(e) = end.get_mut(j) {
+                    *e = i;
+                }
+                open.pop();
             }
             if let Some(slot) = parent.get_mut(i) {
-                *slot = stack.last().copied();
+                *slot = open.last().map(|&(j, _)| j);
             }
-            stack.push(i);
+            open.push((i, t.outline_level));
         }
-        // Successors of each row (as predecessor index -> successor indices).
-        let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for (si, t) in self.tasks.iter().enumerate() {
-            for pid in t.predecessors.iter().map(|d| d.predecessor).chain(t.members.iter().copied()).filter_map(|r| r.local()) {
-                if let Some(list) = index.get(&pid).and_then(|&pi| succs.get_mut(pi)) {
-                    list.push(si);
-                }
-            }
-        }
-        let subtree = |i: usize| i..end.get(i).copied().unwrap_or(i.saturating_add(1));
-        // `to` is in the group of `i` when it is `i`, inside `i`'s subtree, or one of its ancestors.
-        let in_group = |i: usize| subtree(i).contains(&to_i) || subtree(to_i).contains(&i);
-
-        let mut visited = vec![false; n];
-        // Rows whose successors were already queued (groups overlap; each row is expanded once).
-        let mut expanded = vec![false; n];
-        let mut queue = vec![from_i];
-        while let Some(cur) = queue.pop() {
-            match visited.get_mut(cur) {
-                Some(v) if !*v => *v = true,
-                _ => continue,
-            }
-            if cur != from_i && in_group(cur) {
-                return true;
-            }
-            let ancestors = std::iter::successors(parent.get(cur).copied().flatten(), |&a| parent.get(a).copied().flatten());
-            for g in subtree(cur).chain(ancestors) {
-                match expanded.get_mut(g) {
-                    Some(e) if !*e => *e = true,
-                    _ => continue,
-                }
-                for &s in succs.get(g).map(Vec::as_slice).unwrap_or_default() {
-                    if s == to_i {
-                        return true;
-                    }
-                    queue.push(s);
-                }
-            }
-        }
-        false
+        (parent, end)
     }
 
     /// Adds (or updates) a dependency `pred -> succ`.
     pub fn link(&mut self, pred: TaskRef, succ: TaskId, kind: LinkType, lag: Lag) -> PlanResult<()> {
-        let si = self.require_task(succ)?;
+        let mut reach = Reach::new(self);
+        self.link_with(&mut reach, pred, succ, kind, lag)
+    }
+
+    /// [`Project::link`] with the outline and links already gathered in `reach` (built from this
+    /// plan; links change, the outline doesn't), which learns the link added.
+    fn link_with(&mut self, reach: &mut Reach, pred: TaskRef, succ: TaskId, kind: LinkType, lag: Lag) -> PlanResult<()> {
+        let si = reach.row(succ).ok_or(PlanError::TaskNotFound(succ))?;
         if !self.finish_link_allowed(si, kind) {
             return invalid(SUMMARY_FINISH_LINK);
         }
+        let mut from = None;
         if let TaskRef::Local(pid) = pred {
-            let pi = self.require_task(pid)?;
-            if pid == succ || self.descendants_range(pi).contains(&si) || self.descendants_range(si).contains(&pi) {
+            let pi = reach.row(pid).ok_or(PlanError::TaskNotFound(pid))?;
+            if reach.related(pi, si) {
                 return Err(PlanError::SelfLink);
             }
-            if self.reaches(succ, pid) {
+            if reach.reaches(si, pi) {
                 return Err(PlanError::CircularDependency);
             }
+            from = Some(pi);
         } else if let TaskRef::External { project, .. } = pred
             && self.external(project).is_none()
         {
@@ -600,18 +573,52 @@ impl Project {
             return invalid(format!("a task can have at most {MAX_LINKS_PER_TASK} predecessors"));
         } else {
             t.predecessors.push(Dependency { predecessor: pred, kind, lag });
+            if let Some(pi) = from {
+                reach.add(pi, si);
+            }
         }
         Ok(())
     }
 
     /// Links the tasks in order with Finish-to-Start links (like "Link the selected tasks").
-    pub fn link_chain(&mut self, ids: &[TaskId]) -> PlanResult<()> {
-        for w in ids.windows(2) {
+    /// A summary listed together with any of its own subtasks is left out (a summary can't be
+    /// linked to its own tasks), so selecting whole phases links their tasks one after another;
+    /// returns the summaries left out. Refused when two or more tasks are given but fewer than two
+    /// are left to link.
+    pub fn link_chain(&mut self, ids: &[TaskId]) -> PlanResult<Vec<TaskId>> {
+        let (chain, left_out) = self.chain_order(ids);
+        if ids.len() >= 2 && chain.len() < 2 {
+            return Err(PlanError::SelfLink);
+        }
+        // The outline and links gathered once for the whole chain (Select All, then Link).
+        let mut reach = Reach::new(self);
+        for w in chain.windows(2) {
             if let [a, b] = w {
-                self.link(TaskRef::Local(*a), *b, LinkType::FS, Lag::None)?;
+                self.link_with(&mut reach, TaskRef::Local(*a), *b, LinkType::FS, Lag::None)?;
             }
         }
-        Ok(())
+        Ok(left_out)
+    }
+
+    /// Splits tasks to link in order into those to link (in the same order) and the summaries
+    /// left out (each once) because one of their own subtasks is listed too. Unknown ids are
+    /// kept, so linking reports them.
+    pub fn chain_order(&self, ids: &[TaskId]) -> (Vec<TaskId>, Vec<TaskId>) {
+        let index: HashMap<TaskId, usize> = self.tasks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+        let mut listed: Vec<usize> = ids.iter().filter_map(|id| index.get(id).copied()).collect();
+        listed.sort_unstable();
+        listed.dedup();
+        let (_, end) = self.outline();
+        let holds_listed = |i: usize| {
+            let stop = end.get(i).copied().unwrap_or(i);
+            let after = listed.partition_point(|&k| k <= i);
+            listed.get(after).is_some_and(|&k| k < stop)
+        };
+        let (chain, mut left_out): (Vec<TaskId>, Vec<TaskId>) =
+            ids.iter().copied().partition(|id| index.get(id).is_none_or(|&i| !holds_listed(i)));
+        let mut seen = HashSet::new();
+        left_out.retain(|id| seen.insert(*id));
+        (chain, left_out)
     }
 
     /// Removes the dependency `pred -> succ`. Returns whether a link was removed.
@@ -1716,4 +1723,93 @@ fn percent_of(part: Minutes, whole: Minutes) -> u8 {
     }
     let pct = part.saturating_mul(100).saturating_add(whole / 2) / whole.max(1);
     u8::try_from(pct.clamp(1, 99)).unwrap_or(99)
+}
+
+/// The outline (parents, subtree ends) and successor links of a plan, gathered once to answer
+/// many "would this link close a loop" questions while links are added: Link Tasks on a long
+/// selection asks once per pair. Rows are indices into the plan it was built from, whose outline
+/// must not change while it is used.
+pub(crate) struct Reach {
+    index: HashMap<TaskId, usize>,
+    parent: Vec<Option<usize>>,
+    end: Vec<usize>,
+    /// Successors of each row (milestone members count as successors of their tasks).
+    succs: Vec<Vec<usize>>,
+    /// Search marks: a row is marked in the current search when its mark equals `epoch`.
+    visited: Vec<u32>,
+    expanded: Vec<u32>,
+    epoch: u32,
+}
+
+impl Reach {
+    pub(crate) fn new(p: &Project) -> Reach {
+        let n = p.tasks.len();
+        let index: HashMap<TaskId, usize> = p.tasks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+        let (parent, end) = p.outline();
+        let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (si, t) in p.tasks.iter().enumerate() {
+            for pid in t.predecessors.iter().map(|d| d.predecessor).chain(t.members.iter().copied()).filter_map(|r| r.local()) {
+                if let Some(list) = index.get(&pid).and_then(|&pi| succs.get_mut(pi)) {
+                    list.push(si);
+                }
+            }
+        }
+        Reach { index, parent, end, succs, visited: vec![0; n], expanded: vec![0; n], epoch: 0 }
+    }
+
+    pub(crate) fn row(&self, id: TaskId) -> Option<usize> {
+        self.index.get(&id).copied()
+    }
+
+    /// Whether row `j` is row `i`, inside its subtree, or one of its ancestors.
+    fn related(&self, i: usize, j: usize) -> bool {
+        let subtree = |k: usize| k..self.end.get(k).copied().unwrap_or(k.saturating_add(1));
+        subtree(i).contains(&j) || subtree(j).contains(&i)
+    }
+
+    /// A link from row `from` to row `to` was added.
+    fn add(&mut self, from: usize, to: usize) {
+        if let Some(list) = self.succs.get_mut(from) {
+            list.push(to);
+        }
+    }
+
+    /// Whether row `to` (or its group: its subtree and ancestors) is reachable from row `from`.
+    pub(crate) fn reaches(&mut self, from: usize, to: usize) -> bool {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.visited.iter_mut().chain(self.expanded.iter_mut()).for_each(|m| *m = 0);
+            self.epoch = 1;
+        }
+        let epoch = self.epoch;
+        let Reach { parent, end, succs, visited, expanded, .. } = &mut *self;
+        let subtree = |i: usize| i..end.get(i).copied().unwrap_or(i.saturating_add(1));
+        // `to` is in the group of `i` when it is `i`, inside `i`'s subtree, or one of its ancestors.
+        let in_group = |i: usize| subtree(i).contains(&to) || subtree(to).contains(&i);
+        let mut queue = vec![from];
+        while let Some(cur) = queue.pop() {
+            match visited.get_mut(cur) {
+                Some(v) if *v != epoch => *v = epoch,
+                _ => continue,
+            }
+            if cur != from && in_group(cur) {
+                return true;
+            }
+            let ancestors = std::iter::successors(parent.get(cur).copied().flatten(), |&a| parent.get(a).copied().flatten());
+            // Rows whose successors were already queued are skipped (groups overlap).
+            for g in subtree(cur).chain(ancestors) {
+                match expanded.get_mut(g) {
+                    Some(e) if *e != epoch => *e = epoch,
+                    _ => continue,
+                }
+                for &s in succs.get(g).map(Vec::as_slice).unwrap_or_default() {
+                    if s == to {
+                        return true;
+                    }
+                    queue.push(s);
+                }
+            }
+        }
+        false
+    }
 }

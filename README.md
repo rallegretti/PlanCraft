@@ -240,7 +240,7 @@ Started your plan in a spreadsheet? Open it with **File ▸ Open** (or **File �
 1. **Try the sample.** On the Start Page, choose **Sample project** to explore a ready-made product launch with milestones, a team and some progress.
 2. **Start your own.** Choose **Blank project**, then type task names into the task list. Press **Insert** to add a task above the selected one.
 3. **Organize.** Select tasks and press **Alt+Shift+→** to indent them under a summary task.
-4. **Link.** Select tasks in order and press **Ctrl+F2**, or drag one bar onto another in the chart.
+4. **Link.** Select tasks in order and press **Ctrl+F2**, or drag one bar onto another in the chart. Selecting whole phases, summaries included, links their tasks one after another (a summary is never linked to its own tasks).
 5. **Assign people.** Type names into the *Resource Names* column; new names are added to your team automatically. You can also use **Resource ▸ Assign Resources**.
 6. **Add milestones.** Use **Task ▸ Milestone**, then open it (double-click) to set its deliverable and the tasks that make it up.
 7. **Track progress.** Use the % complete buttons or **On Track** on the Task toolbar, log hours in the **Timesheet** view, or use **Project ▸ Update Project** to update everything as of the status date.

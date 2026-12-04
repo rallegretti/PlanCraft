@@ -122,6 +122,105 @@ fn summaries_roll_up_and_pass_links_to_children() {
     assert_eq!(p.link(s1.into(), a, LinkType::FS, Lag::None), Err(PlanError::SelfLink));
 }
 
+/// Phases of two-day tasks, every row in table order: Phase 1 (A, B), Phase 2 (C, with a
+/// sub-phase holding D), Phase 3 (E).
+fn phases(p: &mut Project) -> Vec<TaskId> {
+    let mut rows = vec![];
+    for (phase, tasks) in [("Phase 1", &["A", "B"][..]), ("Phase 2", &["C", "Sub", "D"][..]), ("Phase 3", &["E"][..])] {
+        let s = p.add_task(phase, None);
+        while p.task(s).unwrap().outline_level > 1 {
+            p.outdent(s).unwrap();
+        }
+        rows.push(s);
+        for name in tasks {
+            let t = task(p, name, 2);
+            let level = if *name == "D" { 3 } else { 2 };
+            while p.task(t).unwrap().outline_level < level {
+                p.indent(t).unwrap();
+            }
+            while p.task(t).unwrap().outline_level > level {
+                p.outdent(t).unwrap();
+            }
+            rows.push(t);
+        }
+    }
+    recalculate(p);
+    rows
+}
+
+fn preds(p: &Project, id: TaskId) -> Vec<TaskId> {
+    p.task(id).unwrap().predecessors.iter().filter_map(|d| d.predecessor.local()).collect()
+}
+
+/// Issue 65: selecting whole phases (summaries and their tasks, from the first row to the last)
+/// and pressing Link used to be refused as a whole, because each phase was linked to its own
+/// first task. The summaries are left out and the tasks linked one after another.
+#[test]
+fn linking_whole_phases_links_their_tasks_in_order() {
+    let mut p = project();
+    let rows = phases(&mut p);
+    let id = |n: &str| p.tasks.iter().find(|t| t.name == n).unwrap().id;
+    let [p1, a, b, p2, c, sub, dd, p3, e] =
+        [id("Phase 1"), id("A"), id("B"), id("Phase 2"), id("C"), id("Sub"), id("D"), id("Phase 3"), id("E")];
+    assert_eq!(rows, vec![p1, a, b, p2, c, sub, dd, p3, e]);
+    let mut doc = plancraft_core::workspace::Document::new(1, p, None);
+    let left_out = doc.try_edit("Link Tasks", plancraft_core::workspace::ChangeSource::User, |p| p.link_chain(&rows)).unwrap();
+    assert_eq!(left_out, vec![p1, p2, sub, p3]);
+    let p = &doc.project;
+    assert_eq!([preds(p, a), preds(p, b), preds(p, c), preds(p, dd), preds(p, e)], [vec![], vec![a], vec![b], vec![c], vec![dd]]);
+    assert!([p1, p2, sub, p3].iter().all(|s| preds(p, *s).is_empty()), "no summary is linked");
+    // Five two-day tasks one after another: Mon 19 Oct to Fri 30 Oct.
+    assert_eq!((start(p, e), finish(p, e)), (dt(2026, 10, 29, 8), dt(2026, 10, 30, 17)));
+    assert_eq!((start(p, p2), finish(p, p2)), (dt(2026, 10, 23, 8), dt(2026, 10, 28, 17)));
+    // One Undo takes it all back.
+    assert!(doc.try_undo_as(plancraft_core::workspace::ChangeSource::User).unwrap());
+    assert!(doc.project.tasks.iter().all(|t| t.predecessors.is_empty()));
+}
+
+#[test]
+fn linking_summaries_without_their_tasks_still_links_the_summaries() {
+    let mut p = project();
+    phases(&mut p);
+    let id = |n: &str| p.tasks.iter().find(|t| t.name == n).unwrap().id;
+    let (p1, a, b, p2, p3) = (id("Phase 1"), id("A"), id("B"), id("Phase 2"), id("Phase 3"));
+    // Summaries on their own: linked as before.
+    assert_eq!(p.link_chain(&[p1, p2, p3]).unwrap(), vec![]);
+    assert_eq!((preds(&p, p2), preds(&p, p3)), (vec![p1], vec![p2]));
+    p.unlink_tasks(&[p1, p2, p3]);
+    // Phase 1 with its tasks, Phase 2 without: B is linked to Phase 2.
+    assert_eq!(p.link_chain(&[p1, a, b, p2]).unwrap(), vec![p1]);
+    assert_eq!((preds(&p, b), preds(&p, p2)), (vec![a], vec![b]));
+}
+
+/// Agents may list tasks in any order and more than once: the order given is kept, and a
+/// summary left out is named once.
+#[test]
+fn linking_tasks_out_of_order_keeps_their_order() {
+    let mut p = project();
+    phases(&mut p);
+    let id = |n: &str| p.tasks.iter().find(|t| t.name == n).unwrap().id;
+    let (p1, a, b) = (id("Phase 1"), id("A"), id("B"));
+    assert_eq!(p.chain_order(&[b, a, p1]), (vec![b, a], vec![p1]));
+    assert_eq!(p.chain_order(&[p1, a, p1, b]), (vec![a, b], vec![p1]));
+    assert_eq!(p.link_chain(&[b, a, p1]).unwrap(), vec![p1]);
+    assert_eq!((preds(&p, a), preds(&p, b)), (vec![b], vec![]));
+}
+
+#[test]
+fn linking_a_summary_to_its_only_selected_task_is_refused() {
+    let mut p = project();
+    phases(&mut p);
+    let id = |n: &str| p.tasks.iter().find(|t| t.name == n).unwrap().id;
+    let (p1, a) = (id("Phase 1"), id("A"));
+    assert_eq!(p.link_chain(&[p1, a]), Err(PlanError::SelfLink));
+    assert!(p.tasks.iter().all(|t| t.predecessors.is_empty()));
+    // One task or none: nothing to link, nothing refused.
+    assert_eq!(p.link_chain(&[a]), Ok(vec![]));
+    assert_eq!(p.link_chain(&[]), Ok(vec![]));
+    // An unknown task is still reported.
+    assert_eq!(p.link_chain(&[a, TaskId(9999)]).map_err(|e| matches!(e, PlanError::TaskNotFound(_))), Err(true));
+}
+
 #[test]
 fn cycles_are_rejected_and_reported() {
     let mut p = project();

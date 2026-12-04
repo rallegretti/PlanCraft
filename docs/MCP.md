@@ -272,7 +272,7 @@ does.
 |---|---|---|
 | `link_tasks` | lag, **predecessor**, **successor**, type | Create (or update) a dependency predecessor → successor with a type (FS/SS/FF/SF) and optional lag/lead. Circular dependencies are rejected. |
 | `unlink_tasks` | predecessor, successor, tasks | Remove the dependency predecessor → successor, or with 'tasks' remove all links among the given tasks (a single task: all of its links). |
-| `link_chain` | lag, **tasks**, type | Link the tasks in the given order (each one a predecessor of the next), like Microsoft Project's 'Link Tasks'. |
+| `link_chain` | lag, **tasks**, type | Link the tasks in the given order (each one a predecessor of the next), like Microsoft Project's 'Link Tasks'. A summary listed together with any of its own subtasks is left out (listed in 'left_out_summaries'), so listing whole phases links their tasks one after another. |
 | `list_dependencies` *(read-only)* | task | List dependency links (all, or those of one task) with predecessor/successor ids, names, rows, type and lag. External predecessors are included. |
 | `add_external_project` | **path** | Register another .plancraft document so its tasks can be used as predecessors or milestone members (cross-project dependencies). Save the current document first so a relative path can be stored. |
 | `remove_external_project` | **external_project** | Remove an external project and every link/milestone membership that references its tasks. |

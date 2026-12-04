@@ -607,6 +607,7 @@ enum Op {
     Delete(usize),
     Link(usize, usize, usize, i64),
     Unlink(usize),
+    LinkChain(Vec<usize>),
     Duration(usize, i64),
     Percent(usize, u8),
     Assign(usize, usize, f64, Option<i64>),
@@ -659,6 +660,68 @@ enum Op {
     TrackBuffers(i64),
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig { cases: cases(64), ..ProptestConfig::default() })]
+
+    /// Link Tasks on any selection of any outline, in any order (the app selects in table order;
+    /// agents list tasks as they like): the summaries left out are exactly those with one of
+    /// their own subtasks selected, the rest are linked one after another in the order given,
+    /// nothing is linked to its own summary, and a summary left out gains no link. Refused only
+    /// when two or more tasks are given and fewer than two are left.
+    #[test]
+    fn link_tasks_leaves_out_summaries_of_selected_tasks(
+        ops in prop::collection::vec(edit_op(), 0..30),
+        picks in (0.02f64..0.98).prop_flat_map(|w| prop::collection::vec(prop::bool::weighted(w), 40)),
+        turn in any::<usize>(),
+        reverse in any::<bool>(),
+    ) {
+        let mut doc = Document::new(1, demo_project(start()), None);
+        for op in ops {
+            let _ = doc.try_edit("junk", ChangeSource::Agent, |p| apply(p, &op));
+        }
+        let p = &doc.project.clone();
+        let rows: Vec<usize> = (0..p.tasks.len()).filter(|i| picks.get(i % picks.len()).copied().unwrap_or(false)).collect();
+        let mut sel: Vec<TaskId> = rows.iter().map(|&i| p.tasks[i].id).collect();
+        if !sel.is_empty() {
+            let k = turn % sel.len();
+            sel.rotate_left(k);
+        }
+        if reverse {
+            sel.reverse();
+        }
+        let holds = |id: TaskId| {
+            let i = p.task_index(id).unwrap();
+            rows.iter().any(|&k| p.descendants_range(i).contains(&k))
+        };
+        let want_out: Vec<TaskId> = sel.iter().copied().filter(|&id| holds(id)).collect();
+        let want_in: Vec<TaskId> = sel.iter().copied().filter(|&id| !holds(id)).collect();
+        prop_assert_eq!(p.chain_order(&sel), (want_in.clone(), want_out.clone()));
+        let before = p.summary_self_links();
+        let out_links: Vec<_> = want_out.iter().map(|id| p.task(*id).unwrap().predecessors.clone()).collect();
+        let r = doc.try_edit("Link Tasks", ChangeSource::User, |p| p.link_chain(&sel));
+        match r {
+            Ok(left_out) => {
+                prop_assert!(sel.len() < 2 || want_in.len() >= 2, "linked with fewer than two tasks left");
+                prop_assert_eq!(&left_out, &want_out);
+                for w in want_in.windows(2) {
+                    let succ = doc.project.task(w[1]).unwrap();
+                    prop_assert!(succ.predecessors.iter().any(|d| d.predecessor == TaskRef::Local(w[0])), "{:?} not linked to {:?}", w[1], w[0]);
+                }
+                let after: Vec<_> = want_out.iter().map(|id| doc.project.task(*id).unwrap().predecessors.clone()).collect();
+                prop_assert_eq!(after, out_links, "a summary left out gained a link");
+            }
+            Err(PlanError::SelfLink) => prop_assert!(sel.len() >= 2 && want_in.len() < 2),
+            // A link refused for another reason (a loop with the links there, too many
+            // predecessors) rolls the whole edit back.
+            Err(e) => {
+                prop_assert!(!matches!(e, PlanError::Internal(_)), "{e:?}");
+                prop_assert!(doc.project.tasks.iter().zip(&p.tasks).all(|(a, b)| a.predecessors == b.predecessors));
+            }
+        }
+        prop_assert!(doc.project.summary_self_links().is_subset(&before));
+    }
+}
+
 fn edit_op() -> impl Strategy<Value = Op> {
     let i = || 0usize..40;
     let big = || prop_oneof![any::<i64>(), -10_000i64..10_000, Just(MAX_MINUTES), Just(MAX_MINUTES + 1), Just(i64::MIN)];
@@ -674,6 +737,7 @@ fn edit_op() -> impl Strategy<Value = Op> {
         i().prop_map(Op::Delete),
         (i(), i(), 0usize..4, big()).prop_map(|(a, b, k, l)| Op::Link(a, b, k, l)),
         i().prop_map(Op::Unlink),
+        proptest::collection::vec(i(), 0..8).prop_map(Op::LinkChain),
         (i(), big()).prop_map(|(a, d)| Op::Duration(a, d)),
         (i(), any::<u8>()).prop_map(|(a, p)| Op::Percent(a, p)),
         (i(), 0usize..12, units(), prop::option::of(big())).prop_map(|(a, r, u, w)| Op::Assign(a, r, u, w)),
@@ -810,6 +874,10 @@ fn apply(p: &mut Project, op: &Op) -> PlanResult<()> {
         }
         Op::Link(a, b, k, lag) => p.link(task_at(p, a).into(), task_at(p, b), LinkType::ALL[k], Lag::Working(lag))?,
         Op::Unlink(i) => p.unlink_tasks(&[task_at(p, i)]),
+        Op::LinkChain(is) => {
+            let ids: Vec<TaskId> = is.iter().map(|i| task_at(p, *i)).collect();
+            p.link_chain(&ids)?;
+        }
         Op::Duration(i, d) => p.set_duration(task_at(p, i), d, false)?,
         Op::Percent(i, pct) => p.set_percent_complete(task_at(p, i), pct)?,
         Op::Assign(i, r, u, w) => {
