@@ -605,13 +605,51 @@ impl Project {
     }
 
     /// Links the tasks in order with Finish-to-Start links (like "Link the selected tasks").
-    pub fn link_chain(&mut self, ids: &[TaskId]) -> PlanResult<()> {
-        for w in ids.windows(2) {
+    /// A summary listed together with any of its own subtasks is left out (a summary can't be
+    /// linked to its own tasks), so selecting whole phases links their tasks one after another;
+    /// returns the summaries left out. Refused when fewer than two tasks remain.
+    pub fn link_chain(&mut self, ids: &[TaskId]) -> PlanResult<Vec<TaskId>> {
+        let (chain, left_out) = self.chain_order(ids);
+        if ids.len() >= 2 && chain.len() < 2 {
+            return Err(PlanError::SelfLink);
+        }
+        for w in chain.windows(2) {
             if let [a, b] = w {
                 self.link(TaskRef::Local(*a), *b, LinkType::FS, Lag::None)?;
             }
         }
-        Ok(())
+        Ok(left_out)
+    }
+
+    /// Splits tasks to link in order into those to link (in the same order) and the summaries
+    /// left out because one of their own subtasks is listed too. Unknown ids are kept, so linking
+    /// reports them.
+    pub fn chain_order(&self, ids: &[TaskId]) -> (Vec<TaskId>, Vec<TaskId>) {
+        let index: HashMap<TaskId, usize> = self.tasks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+        let mut listed: Vec<usize> = ids.iter().filter_map(|id| index.get(id).copied()).collect();
+        listed.sort_unstable();
+        listed.dedup();
+        // Where each row's subtree ends (exclusive), in one pass.
+        let mut end = vec![self.tasks.len(); self.tasks.len()];
+        let mut open: Vec<(usize, u16)> = Vec::new();
+        for (i, t) in self.tasks.iter().enumerate() {
+            while let Some(&(j, level)) = open.last() {
+                if level < t.outline_level {
+                    break;
+                }
+                if let Some(e) = end.get_mut(j) {
+                    *e = i;
+                }
+                open.pop();
+            }
+            open.push((i, t.outline_level));
+        }
+        let holds_listed = |i: usize| {
+            let stop = end.get(i).copied().unwrap_or(i);
+            let after = listed.partition_point(|&k| k <= i);
+            listed.get(after).is_some_and(|&k| k < stop)
+        };
+        ids.iter().copied().partition(|id| index.get(id).is_none_or(|&i| !holds_listed(i)))
     }
 
     /// Removes the dependency `pred -> succ`. Returns whether a link was removed.

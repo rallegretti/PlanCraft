@@ -49,7 +49,7 @@ pub fn tools() -> Vec<Tool> {
         Tool::new(
             "link_chain",
             "Link tasks in sequence",
-            "Link the tasks in the given order (each one a predecessor of the next), like Microsoft Project's 'Link Tasks'.",
+            "Link the tasks in the given order (each one a predecessor of the next), like Microsoft Project's 'Link Tasks'. A summary listed together with any of its own subtasks is left out (listed in 'left_out_summaries'), so listing whole phases links their tasks one after another.",
             schema(
                 json!({
                     "tasks": task_refs("Tasks in order (at least two)."),
@@ -186,16 +186,27 @@ fn link_chain(ctx: &Ctx, a: &Args) -> ToolResult {
             }
             let kind = parse_link_type(a.get("type"))?;
             let lag = parse_lag_value(p, a.get("lag"), "lag")?;
+            // A summary listed with its own subtasks is left out, as in the app.
+            let (ids, left_out) = p.chain_order(&ids);
+            if ids.len() < 2 {
+                return err("fewer than two tasks are left to link: a summary can't be linked to its own subtasks");
+            }
             for pair in ids.windows(2) {
                 if let [pred, succ] = pair {
-                    p.link(TaskRef::Local(*pred), *succ, kind, lag).map_err(|e| ToolError(format!("linking {} → {}: {e}", pred.0, succ.0)))?;
+                    p.link(TaskRef::Local(*pred), *succ, kind, lag)
+                        .map_err(|e| ToolError(format!("linking {} → {}: {e}", pred.0, succ.0)))?;
                 }
             }
-            Ok(ids)
+            Ok((ids, left_out))
         },
-        |doc, ids| {
+        |doc, (ids, left_out)| {
             let p = &doc.project;
-            Ok(json!({ "links": ids.len() - 1, "tasks": ids.iter().filter_map(|id| p.task_index(*id)).map(|i| views::task_row(p, i)).collect::<Vec<_>>() }))
+            let rows = |ids: &[TaskId]| ids.iter().filter_map(|id| p.task_index(*id)).map(|i| views::task_row(p, i)).collect::<Vec<_>>();
+            let mut v = json!({ "links": ids.len().saturating_sub(1), "tasks": rows(&ids) });
+            if !left_out.is_empty() {
+                set(&mut v, "left_out_summaries", json!(rows(&left_out)));
+            }
+            Ok(v)
         },
     )
 }

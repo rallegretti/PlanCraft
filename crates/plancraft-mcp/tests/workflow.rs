@@ -336,6 +336,10 @@ fn full_project_workflow() {
     let c_id = created_id(&chain, "Docs C");
     c.call("link_chain", json!({ "tasks": [b_id, c_id], "lag": "1d" }));
     assert_eq!(c.call("get_task", json!({ "task": c_id }))["predecessor_links"][0]["lag"]["text"], "+1 day");
+    // A summary listed with its own subtasks is left out (issue 65), and said so.
+    let linked = c.call("link_chain", json!({ "tasks": [a_id, b_id, c_id], "lag": "1d" }));
+    assert_eq!((linked["links"].as_u64(), linked["left_out_summaries"][0]["name"].as_str()), (Some(1), Some("Docs A")));
+    assert!(c.call_err("link_chain", json!({ "tasks": [a_id, b_id] })).contains("fewer than two tasks"));
     let del = c.call("delete_tasks", json!({ "tasks": [a_id] }));
     assert_eq!(del["deleted"].as_array().unwrap().len(), 3);
 
