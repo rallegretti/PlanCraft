@@ -1,0 +1,9 @@
+# Builds the images from this checkout instead of pulling them. From the repository root:
+#   docker compose -f docker/compose.yaml -f docker/compose.build.yaml up -d --build
+services:
+  plancraft:
+    image: plancraft-server:local
+    build: { context: .., dockerfile: docker/Dockerfile, target: server }
+  status:
+    image: plancraft-status:local
+    build: { context: .., dockerfile: docker/Dockerfile, target: status }

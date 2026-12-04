@@ -1,0 +1,231 @@
+{% extends "base.html" %}
+{% block bar %}
+<div class="who">
+  <span>{{ me.name }} <span class="chip">{{ me.role }}</span></span>
+  <form method="post" action="/logout"><button class="ghost">Sign out</button></form>
+</div>
+<script>
+function togglePw(btn) {
+  const input = btn.previousElementSibling, show = input.type === "password";
+  input.type = show ? "text" : "password";
+  btn.textContent = show ? "Hide" : "Show";
+  btn.setAttribute("aria-label", show ? "Hide password" : "Show password");
+}
+// Keep the page current: poll every 5 seconds while it's visible. Open-on-server badges, sizes,
+// save times and the server status update in place. When plans, library files or users are
+// added or removed, reload, unless something is being typed or a form is open, in which case
+// show a Refresh bar instead so nothing typed is lost.
+const shape = s => JSON.stringify([s.plans.map(p => p.key), s.library, s.users, s.log_size]);
+let firstShape = null;
+function busy() {
+  if (document.querySelector("tr.manage:not([hidden]), details.add[open]")) return true;
+  return [...document.querySelectorAll("input:not([type=hidden]):not([type=checkbox]), select")]
+    .some(i => i === document.activeElement || (i.type !== "select-one" && i.value) );
+}
+async function poll() {
+  if (document.hidden) return;
+  try {
+    const r = await fetch("/api/state", {cache: "no-store", redirect: "manual"});
+    if (r.type === "opaqueredirect" || r.status === 303 || r.status === 401) { location.reload(); return; }
+    if (!r.ok) return;
+    const s = await r.json();
+    document.getElementById("server-pill").innerHTML = s.up
+      ? '<span class="pill ok">Running</span>' : '<span class="pill bad">Not answering</span>';
+    for (const p of s.plans) {
+      const row = document.querySelector(`tr[data-plan="${CSS.escape(p.key)}"]`);
+      if (!row) continue;
+      row.querySelector(".open-pill").hidden = !p.open;
+      row.querySelector(".size").textContent = p.size;
+      row.querySelector(".saved").textContent = p.saved;
+    }
+    const now = shape(s);
+    if (firstShape === null) firstShape = now;
+    else if (now !== firstShape) {
+      if (busy()) document.getElementById("changed").hidden = false;
+      else location.reload();
+    }
+  } catch (e) { /* server restarting: try again next time */ }
+}
+poll();
+setInterval(poll, 5000);
+document.addEventListener("visibilitychange", poll);
+function toggleRow(id) { const r = document.getElementById(id); r.hidden = !r.hidden; }
+// Open the row or panel a message came back to.
+if (location.hash === "#users" && document.querySelector(".note.bad")) document.querySelector("details.add")?.setAttribute("open", "");
+</script>
+{% endblock %}
+{% block body %}
+<p id="changed" class="note info" hidden>Plans, files or users changed on the server. <button type="button" class="link" onclick="location.reload()">Refresh</button> <span class="weak">(this page updates by itself when you're not typing in it)</span></p>
+{% if msg %}<p class="note ok">{{ msg }}</p>{% endif %}
+{% if err %}<p class="note bad">{{ err }}</p>{% endif %}
+
+<section class="card">
+  <h2>Server</h2>
+  <div class="facts">
+    <div><span class="label">Status</span>
+      <span id="server-pill">{% if up %}<span class="pill ok">Running</span>{% else %}<span class="pill bad">Not answering</span>{% endif %}</span></div>
+    <div><span class="label">Version</span>{{ status.version or "unknown" }}</div>
+    <div><span class="label">Port</span>{{ server_addr.split(":")[-1] }}</div>
+    <div class="wide"><span class="label">Key fingerprint</span><code>{{ status.fingerprint or "unknown" }}</code>
+      <span class="weak">Check this matches the first time PlanCraft connects.</span></div>
+  </div>
+</section>
+
+<section class="card" id="plans">
+  <h2>Plans <span class="count">{{ plans|length }}</span></h2>
+  {% if plans %}
+  <table>
+    <thead><tr><th>Plan</th><th>Your access</th><th>Size</th><th>Last saved</th><th></th></tr></thead>
+    <tbody>
+    {% for p in plans %}
+      <tr data-plan="{{ p.key }}">
+        <td>{{ p.key }}
+          <span class="pill info open-pill" {% if not p.open %}hidden{% endif %}>Open on the server</span></td>
+        <td>{{ p.role }}</td><td class="num size">{{ p.size }}</td><td class="num saved">{{ p.saved }}</td>
+        <td class="act"><a href="/plans/{{ p.key|urlencode }}">Download copy</a></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <p class="weak">To edit, use File &gt; Open from Server in PlanCraft. Every change is kept safe on the server the moment it's made and written into the plan file within a minute, so a downloaded copy can be up to a minute behind. It isn't linked to the server.</p>
+  {% else %}<p class="weak">No plans you can see yet.</p>{% endif %}
+  {% if can_add_plans %}
+  <form method="post" action="/plans" enctype="multipart/form-data" class="upload">
+    <input type="file" name="file" accept=".plancraft" required>
+    <button class="primary">Add plan to server</button>
+    <span class="weak">A .plancraft file, up to {{ max_plan_mb }} MB. It can't replace a plan already on the server. After adding it, close your own copy and work from the server's.</span>
+  </form>
+  {% endif %}
+</section>
+
+<section class="card" id="library">
+  <h2>Library <span class="count">{{ library|length }}</span></h2>
+  <p class="weak">Shared reference files: resource lists, spreadsheets, Microsoft Project files. Kept apart from the plans the server edits.</p>
+  {% if library %}
+  <table>
+    <thead><tr><th>File</th><th>Size</th><th>Uploaded</th><th></th></tr></thead>
+    <tbody>
+    {% for f in library %}
+      <tr>
+        <td>{{ f.name }}</td><td class="num">{{ f.size }}</td><td class="num">{{ f.saved }}</td>
+        <td class="act"><a href="/library/{{ f.name|urlencode }}">Download</a>
+          {% if is_admin %}
+          <form method="post" action="/library/{{ f.name|urlencode }}/delete" onsubmit="return confirm('Delete {{ f.name|e }}?')">
+            <button class="link bad">Delete</button></form>
+          {% endif %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<p class="weak">Nothing in the library yet.</p>{% endif %}
+  {% if is_admin %}
+  <form method="post" action="/library" enctype="multipart/form-data" class="upload">
+    <input type="file" name="file" required>
+    <label class="inline"><input type="checkbox" name="replace" value="true"> Replace if it exists</label>
+    <button class="primary">Upload</button>
+    <span class="weak">Up to {{ max_mb }} MB. {{ allowed }}</span>
+  </form>
+  {% endif %}
+</section>
+
+{% macro pw(name, label, auto="new-password", req=True) -%}
+<label>{{ label }}
+  <span class="pw"><input type="password" name="{{ name }}" autocomplete="{{ auto }}" {% if req %}required{% endif %}{% if auto == "new-password" %} minlength="{{ min_pw }}"{% endif %}>
+  <button type="button" class="show" aria-label="Show password" onclick="togglePw(this)">Show</button></span>
+</label>
+{%- endmacro %}
+
+<section class="card" id="users">
+  <h2>Users <span class="count">{{ users|length }}</span></h2>
+  <table>
+    <thead><tr><th>Name</th><th>Role</th>{% if is_admin %}<th>Per-plan access</th><th></th>{% endif %}</tr></thead>
+    <tbody>
+    {% for u in users %}
+      <tr><td>{{ u.name }}{% if u.name == me.name %} <span class="weak">(you)</span>{% endif %}</td><td><span class="chip">{{ u.role }}</span></td>
+        {% if is_admin %}<td>{% for plan, role in u.plans.items() %}<span class="weak">{{ plan }}: {{ role }}</span>{% if not loop.last %}, {% endif %}{% else %}<span class="weak">same everywhere</span>{% endfor %}</td>
+        <td class="act"><button type="button" class="link" onclick="toggleRow('m-{{ loop.index }}')">Manage</button></td>{% endif %}</tr>
+      {% if is_admin %}
+      <tr id="m-{{ loop.index }}" class="manage" hidden><td colspan="4">
+        <div class="forms">
+          <form method="post" action="/users/{{ u.name|urlencode }}/role" class="stack">
+            <h3>Role</h3>
+            <label>Role <select name="role">{% for r in roles %}<option {% if r == u.role %}selected{% endif %}>{{ r }}</option>{% endfor %}<option value="none">none (plan only)</option></select></label>
+            <label>For one plan only <select name="plan"><option value="">All plans</option>{% for p in plans %}<option>{{ p.key }}</option>{% endfor %}</select></label>
+            {{ pw("confirm_password", "Your password", "current-password") }}
+            <button class="primary">Change role</button>
+          </form>
+          <form method="post" action="/users/{{ u.name|urlencode }}/password" class="stack">
+            <h3>Reset password</h3>
+            {{ pw("new", "New password") }}
+            {{ pw("again", "New password again") }}
+            {{ pw("confirm_password", "Your password", "current-password") }}
+            <button class="primary">Reset password</button>
+          </form>
+          {% if u.name != me.name %}
+          <form method="post" action="/users/{{ u.name|urlencode }}/remove" class="stack" onsubmit="return confirm('Remove {{ u.name|e }}? They lose access to every plan.')">
+            <h3>Remove</h3>
+            <p class="weak">They can't sign in to the server or this page afterwards. Their edits stay in the plans.</p>
+            {{ pw("confirm_password", "Your password", "current-password") }}
+            <button class="danger">Remove {{ u.name }}</button>
+          </form>
+          {% endif %}
+        </div>
+      </td></tr>
+      {% endif %}
+    {% endfor %}
+    </tbody>
+  </table>
+  {% if is_admin %}
+  <details class="add">
+    <summary>Add a user</summary>
+    <form method="post" action="/users" class="forms">
+      <div class="stack">
+        <label>Name <input name="name" required maxlength="40" pattern="[A-Za-z0-9][A-Za-z0-9._\-]*" autocomplete="off"></label>
+        <label>Role <select name="role">{% for r in roles %}<option {% if r == "viewer" %}selected{% endif %}>{{ r }}</option>{% endfor %}</select></label>
+      </div>
+      <div class="stack">
+        {{ pw("new", "Their password") }}
+        {{ pw("again", "Their password again") }}
+      </div>
+      <div class="stack">
+        {{ pw("confirm_password", "Your password", "current-password") }}
+        <button class="primary">Add user</button>
+      </div>
+    </form>
+  </details>
+  {% endif %}
+</section>
+
+<section class="card" id="account">
+  <h2>My password</h2>
+  <form method="post" action="/account/password" class="forms">
+    <div class="stack">{{ pw("current", "Current password", "current-password") }}</div>
+    <div class="stack">{{ pw("new", "New password") }}{{ pw("again", "New password again") }}</div>
+    <div class="stack"><span class="weak">At least {{ min_pw }} characters. This is your PlanCraft Server password too.</span>
+      <button class="primary">Change my password</button></div>
+  </form>
+</section>
+
+{% if is_admin %}
+<section class="card">
+  <h2>Activity
+    {% if failed_signins %}<span class="pill bad">{{ failed_signins }} failed sign-in{{ "s" if failed_signins != 1 }}</span>{% endif %}</h2>
+  {% if log %}<pre class="log">{% for line in log %}{{ line }}
+{% endfor %}</pre>{% else %}<p class="weak">No server log yet.</p>{% endif %}
+  <h3>Account changes from this page</h3>
+  {% if audit %}<pre class="log">{% for line in audit %}{{ line }}
+{% endfor %}</pre>{% else %}<p class="weak">None yet.</p>{% endif %}
+</section>
+{% endif %}
+<script>
+function togglePw(btn) {
+  const input = btn.previousElementSibling, show = input.type === "password";
+  input.type = show ? "text" : "password";
+  btn.textContent = show ? "Hide" : "Show";
+  btn.setAttribute("aria-label", show ? "Hide password" : "Show password");
+}
+function toggleRow(id) { const r = document.getElementById(id); r.hidden = !r.hidden; }
+// Open the row or panel a message came back to.
+if (location.hash === "#users" && document.querySelector(".note.bad")) document.querySelector("details.add")?.setAttribute("open", "");
+</script>
+{% endblock %}

@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block body %}
+<section class="card narrow">
+  <h1>Sign in</h1>
+  <p class="weak">Use your PlanCraft Server name and password.</p>
+  {% if error %}<p class="note bad">{{ error }}</p>{% endif %}
+  <form method="post" action="/login" class="stack">
+    <label>Name <input name="name" autocomplete="username" required autofocus></label>
+    <label>Password <span class="pw"><input name="password" type="password" autocomplete="current-password" required>
+      <button type="button" class="show" aria-label="Show password" onclick="togglePw(this)">Show</button></span></label>
+    <button class="primary">Sign in</button>
+  </form>
+</section>
+<script>
+function togglePw(btn) {
+  const input = btn.previousElementSibling, show = input.type === "password";
+  input.type = show ? "text" : "password";
+  btn.textContent = show ? "Hide" : "Show";
+}
+</script>
+{% endblock %}

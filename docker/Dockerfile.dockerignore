@@ -1,0 +1,12 @@
+# Used by `docker build -f docker/Dockerfile` (BuildKit reads <Dockerfile>.dockerignore).
+# Keeps the build context to the sources the server build needs.
+.git
+target
+target-*
+dist
+.claude
+**/*.plancraft
+**/*.plancraft.bak
+**/__pycache__
+docker/compose*.yaml
+docker/*.md
