@@ -207,15 +207,22 @@ fn match_by_name<I: Copy + PartialEq>(items: impl Iterator<Item = (I, String)> +
 /// their own tasks): "Linked the tasks in order, leaving out the summaries 'Phase 1' and 'Phase 2' …".
 fn left_out_note(p: &Project, left_out: &[TaskId]) -> Option<String> {
     const SHOWN: usize = 3;
-    let names: Vec<String> = left_out.iter().filter_map(|id| p.task(*id)).map(|t| format!("'{}'", t.name)).collect();
-    let (first, rest) = (names.iter().take(SHOWN).cloned().collect::<Vec<_>>(), names.len().saturating_sub(SHOWN));
-    let list = match (first.as_slice(), rest) {
+    let rows: HashMap<TaskId, usize> = p.tasks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+    let found: Vec<usize> = left_out.iter().filter_map(|id| rows.get(id).copied()).collect();
+    // Long names shortened; a summary without a name goes by its row.
+    let label = |i: usize| match p.tasks.get(i).map(|t| t.name.trim()) {
+        Some(n) if !n.is_empty() && n.chars().count() > 60 => format!("'{}…'", n.chars().take(59).collect::<String>()),
+        Some(n) if !n.is_empty() => format!("'{n}'"),
+        _ => format!("row {}", i + 1),
+    };
+    let first: Vec<String> = found.iter().take(SHOWN).map(|&i| label(i)).collect();
+    let list = match (first.as_slice(), found.len().saturating_sub(SHOWN)) {
         ([], _) => return None,
         ([one], 0) => one.clone(),
         ([init @ .., last], 0) => format!("{} and {last}", init.join(", ")),
         (shown, more) => format!("{} and {more} more", shown.join(", ")),
     };
-    let what = if names.len() == 1 { "the summary" } else { "the summaries" };
+    let what = if found.len() == 1 { "the summary" } else { "the summaries" };
     Some(format!("Linked the tasks in order, leaving out {what} {list}: a summary can't be linked to its own tasks."))
 }
 
@@ -3563,7 +3570,13 @@ mod ui_tests {
         assert_eq!(note(0), None);
         assert_eq!(note(1).unwrap(), "Linked the tasks in order, leaving out the summary 'A': a summary can't be linked to its own tasks.");
         assert!(note(3).unwrap().contains("leaving out the summaries 'A', 'B' and 'C':"));
+        assert!(note(4).unwrap().contains("leaving out the summaries 'A', 'B', 'C' and 1 more:"));
         assert!(note(5).unwrap().contains("leaving out the summaries 'A', 'B', 'C' and 2 more:"));
+        // A long name is shortened; a summary without a name goes by its row.
+        p.task_mut(ids[0]).unwrap().name = "x".repeat(200);
+        p.task_mut(ids[1]).unwrap().name = "  ".into();
+        let long = format!("'{}…'", "x".repeat(59));
+        assert!(left_out_note(&p, &ids[..2]).unwrap().contains(&format!("the summaries {long} and row 2:")));
     }
 
     /// File › Export CSV opens a window listing the table's columns; with none ticked it cannot

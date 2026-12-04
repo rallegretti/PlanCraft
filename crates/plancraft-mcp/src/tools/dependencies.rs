@@ -189,7 +189,7 @@ fn link_chain(ctx: &Ctx, a: &Args) -> ToolResult {
             // A summary listed with its own subtasks is left out, as in the app.
             let (ids, left_out) = p.chain_order(&ids);
             if ids.len() < 2 {
-                return err("fewer than two tasks are left to link: a summary can't be linked to its own subtasks");
+                return err("fewer than two tasks are left to link: a summary can't be linked to its own tasks");
             }
             for pair in ids.windows(2) {
                 if let [pred, succ] = pair {

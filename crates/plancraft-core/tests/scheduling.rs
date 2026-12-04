@@ -192,6 +192,20 @@ fn linking_summaries_without_their_tasks_still_links_the_summaries() {
     assert_eq!((preds(&p, b), preds(&p, p2)), (vec![a], vec![b]));
 }
 
+/// Agents may list tasks in any order and more than once: the order given is kept, and a
+/// summary left out is named once.
+#[test]
+fn linking_tasks_out_of_order_keeps_their_order() {
+    let mut p = project();
+    phases(&mut p);
+    let id = |n: &str| p.tasks.iter().find(|t| t.name == n).unwrap().id;
+    let (p1, a, b) = (id("Phase 1"), id("A"), id("B"));
+    assert_eq!(p.chain_order(&[b, a, p1]), (vec![b, a], vec![p1]));
+    assert_eq!(p.chain_order(&[p1, a, p1, b]), (vec![a, b], vec![p1]));
+    assert_eq!(p.link_chain(&[b, a, p1]).unwrap(), vec![p1]);
+    assert_eq!((preds(&p, a), preds(&p, b)), (vec![b], vec![]));
+}
+
 #[test]
 fn linking_a_summary_to_its_only_selected_task_is_refused() {
     let mut p = project();
