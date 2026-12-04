@@ -219,6 +219,15 @@ Open a Microsoft Project XML file (`.xml`) to import it, and use **File ▸ Expo
 
 Started your plan in a spreadsheet? Open it with **File ▸ Open** (or **File ▸ Import Excel or CSV…**): Excel (`.xlsx`) and CSV files work; save an older `.xls` or a LibreOffice `.ods` file as `.xlsx` or CSV first. PlanCraft shows the first rows and guesses what each column holds from its heading (task name, duration, start, finish, predecessors, people, % complete, outline level or WBS, milestone, notes); change any guess before you import. Your list becomes a new plan with its links, people and progress, and PlanCraft tells you about anything it couldn't read.
 
+To add rows to a plan that's already open, copy them in Excel, LibreOffice Calc or Google Sheets and press **Ctrl+V** in the Gantt Chart (or another view with the task table). They're pasted as new tasks above the selected row (at the end when nothing is selected):
+
+- **Columns:** with a heading row (a "Name" or "Task Name" heading, say), the columns are matched by their headings, as an import does. Without one, they're read in the order of the table's columns from Task Name on, so a single column of names becomes a task per line. Cells in columns a paste can't fill (such as Work or Cost) are left out, and the note after the paste says so.
+- **Links:** predecessors refer to an ID column when the rows have one; without it, to the pasted rows counted from 1. Links to rows you didn't copy are left out.
+- **Dates:** a start date later than the schedule would give becomes a Start No Earlier Than constraint, as in an import. Dates like 03/04/2027 are read day first or month first from the other dates when they tell (a day above 12, or dots as in 03.04.2027), and otherwise in your computer's regional order; the note says which.
+- **People** the plan doesn't have yet are added as resources, and one Undo takes the paste back.
+
+**Ctrl+C** works the other way: the selected tasks paste into a spreadsheet as a table with a heading row, the ID, the outline level (when the tasks have more than one), the shown table's columns, and dates a spreadsheet reads as dates. Pasting PlanCraft's own copy back into PlanCraft pastes the full tasks, with their links, assignments and fields; pasted into a text box, it gives the task names.
+
 ### Work across projects
 
 - Make a task in one project depend on a task in another project file. When the other project slips, yours picks up the new dates the next time you open it or refresh links.
@@ -254,6 +263,7 @@ Started your plan in a spreadsheet? Open it with **File ▸ Open** (or **File �
 | `F2`, or just start typing | Edit the selected cell |
 | `Alt+Shift+→` / `Alt+Shift+←` | Indent / outdent |
 | `Alt+Shift+↑` / `Alt+Shift+↓` | Move a task up / down (or drag its row number) |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy, cut and paste tasks; in a view with the task table, Ctrl+V also pastes rows copied from a spreadsheet as new tasks |
 | `Ctrl+D` | Fill down: copy the top selected cell into the selected cells below it |
 | `Ctrl+F` / `Ctrl+H` | Find / replace (on a Mac, Cmd+Option+F replaces: Cmd+H hides the app) |
 | `F5` | Go to a task ID or a date |

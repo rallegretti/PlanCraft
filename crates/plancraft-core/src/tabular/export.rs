@@ -199,9 +199,13 @@ const HEADINGS: &str =
 /// `@`, or a tab or line break, also after leading spaces, and the full-width forms) gets an
 /// apostrophe in front, so it stays text.
 fn quote(v: &str) -> String {
+    format!("\"{}\"", guard(v).replace('"', "\"\""))
+}
+
+/// A cell with an apostrophe in front when a spreadsheet would run it as a formula (see `quote`).
+pub(super) fn guard(v: &str) -> String {
     let risky = v.starts_with(['\t', '\r', '\n']) || v.trim_start().starts_with(['=', '+', '-', '@', '＝', '＋', '－', '＠']);
-    let guarded = if risky { format!("'{v}") } else { v.to_string() };
-    format!("\"{}\"", guarded.replace('"', "\"\""))
+    if risky { format!("'{v}") } else { v.to_string() }
 }
 
 fn iso(dt: Option<DateTime>) -> String {
