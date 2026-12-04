@@ -6,3 +6,5 @@ python-multipart==0.0.32
 itsdangerous==2.2.0
 argon2-cffi==25.1.0
 cryptography==50.0.1
+# FastAPI 0.165 breaks with opentelemetry-api 1.46 (get_logger signature changed); pin until FastAPI catches up.
+opentelemetry-api==1.45.0
