@@ -1897,6 +1897,81 @@ proptest! {
     }
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig { cases: cases(256), ..ProptestConfig::default() })]
+
+    /// Pasted text (cells, tabs, quotes and any line endings), with or without headings, read
+    /// with any table columns and built against a real plan: no panic, and what is built is in
+    /// range and schedules.
+    #[test]
+    fn pasted_cells_never_panic_paste_from_a_spreadsheet(
+        rows in prop::collection::vec(prop::collection::vec(sheet_cell(), 0..7), 0..16),
+        headings in prop::option::of(prop::collection::vec(prop::sample::select(vec![
+            "Task Name", "Name", "Duration", "Start", "Finish", "Predecessors", "Resource Names", "ID", "Outline Level", "WBS", "Notes", "Work", "",
+        ]), 1..7)),
+        positional in prop::collection::vec(field(), 0..8),
+        crlf in any::<bool>(),
+    ) {
+        use plancraft_core::tabular;
+        count_panics();
+        let before = panics();
+        let end = if crlf { "\r\n" } else { "\n" };
+        let mut text: String = headings.map(|h| h.join("\t") + end).unwrap_or_default();
+        text.extend(rows.iter().map(|r| r.join("\t") + end));
+        let like = demo_project(start());
+        let read = tabular::read_pasted(&text, &positional);
+        prop_assert_eq!(panics(), before, "reading the pasted text panicked");
+        if let Ok(pasted) = read {
+            prop_assert!(pasted.options.columns.contains(&Some(tabular::Field::Name)) || pasted.headed);
+            if let Ok((mut p, _)) = tabular::build_like(&pasted.grid, &pasted.options, &like) {
+                prop_assert!(limits::check_counts(&p).is_ok());
+                let mut copy = p.clone();
+                prop_assert!(limits::sanitize(&mut copy).is_empty(), "values out of range after a paste");
+                prop_assert!(plancraft_core::schedule::try_recalculate(&mut p).is_ok());
+                prop_assert_eq!(p.start, like.start, "rows keep the plan's start");
+            }
+            prop_assert_eq!(panics(), before, "building the pasted rows panicked");
+        }
+    }
+
+    /// Rows written for the clipboard read back cell for cell (rows without text, and empty
+    /// cells at the end of a row, aside).
+    #[test]
+    fn rows_copied_for_a_spreadsheet_read_back(
+        rows in prop::collection::vec(prop::collection::vec(prop_oneof![sheet_cell(), "[\t\n\r\" ]{0,4}[a-z=+-]{0,3}"], 1..6), 1..12),
+    ) {
+        use plancraft_core::tabular;
+        // A cell that starts with an apostrophe before a formula character is read as guarded;
+        // PlanCraft's own CSV export makes the same choice.
+        prop_assume!(rows.iter().flatten().all(|c| !c.starts_with('\'')));
+        let text = tabular::to_tsv(&rows);
+        let mut expected: Vec<Vec<String>> = rows.clone();
+        for r in &mut expected {
+            while r.last().is_some_and(|c| c.trim().is_empty()) {
+                r.pop();
+            }
+        }
+        expected.retain(|r| !r.is_empty());
+        let read = tabular::read_pasted(&text, &[Some(tabular::Field::Name)]);
+        match read {
+            Ok(pasted) => {
+                let mut got = pasted.grid.rows.clone();
+                if pasted.headed {
+                    got.insert(0, pasted.grid.headers.clone());
+                    // Headings are trimmed.
+                    if let Some(first) = expected.first_mut() {
+                        for c in first.iter_mut() {
+                            *c = c.trim().to_string();
+                        }
+                    }
+                }
+                prop_assert_eq!(got, expected, "{:?}", text);
+            }
+            Err(_) => prop_assert!(expected.is_empty() || expected.len() == 1, "{:?}", text),
+        }
+    }
+}
+
 /// Regressions and edge cases for the spreadsheet import.
 #[test]
 fn hostile_spreadsheets_are_bounded() {

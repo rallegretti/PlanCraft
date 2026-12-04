@@ -397,7 +397,7 @@ fn toolbar(ui: &mut Ui, st: &mut UiState, info: &MenuInfo, settings: &AppSetting
             sep(ui);
             b(ui, "✂", None, "Cut (Ctrl+X)", sel, Command::Cut);
             b(ui, "📋", None, "Copy (Ctrl+C)", sel, Command::Copy);
-            b(ui, "📥", None, "Paste (Ctrl+V)", doc && !st.clipboard.is_empty(), Command::Paste);
+            b(ui, "📥", None, "Paste (Ctrl+V): tasks, or rows copied from a spreadsheet", doc, Command::Paste);
         }
         MenuTab::Resource => {
             b(ui, "👥", Some("Assign Resources"), "Assign resources to the selected tasks", sel, Command::AssignResources);

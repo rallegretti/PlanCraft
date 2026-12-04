@@ -31,7 +31,18 @@ impl Notes {
 
 /// Builds the plan (recalculated) and notes on what could not be read or was left out.
 pub fn build(grid: &Grid, options: &ImportOptions) -> Result<(Project, Vec<String>), String> {
-    let (mut p, mut notes) = crate::guard::catch("importing a spreadsheet", || build_plan(grid, options))
+    build_with(grid, options, None)
+}
+
+/// Builds rows to paste into `like`: read and scheduled with its settings, calendars, start and
+/// status date, so durations, dates and the constraints a start date becomes mean there what they
+/// mean in the built plan.
+pub fn build_like(grid: &Grid, options: &ImportOptions, like: &Project) -> Result<(Project, Vec<String>), String> {
+    build_with(grid, options, Some(like))
+}
+
+fn build_with(grid: &Grid, options: &ImportOptions, like: Option<&Project>) -> Result<(Project, Vec<String>), String> {
+    let (mut p, mut notes) = crate::guard::catch("importing a spreadsheet", || build_plan(grid, options, like))
         .map_err(|p| format!("PlanCraft hit an internal error importing the file ({})", p.message))??;
     // Like opening a plan file: whatever the rows produced is brought into range. A date clamped
     // to the last allowed day can still move past it (an actual start set to that day's 8:00).
@@ -43,7 +54,7 @@ pub fn build(grid: &Grid, options: &ImportOptions) -> Result<(Project, Vec<Strin
     Ok((p, notes))
 }
 
-fn build_plan(grid: &Grid, options: &ImportOptions) -> Result<(Project, Vec<String>), String> {
+fn build_plan(grid: &Grid, options: &ImportOptions, like: Option<&Project>) -> Result<(Project, Vec<String>), String> {
     let col = |f: Field| options.columns.iter().position(|c| *c == Some(f));
     let name_col = col(Field::Name).ok_or("choose the column that holds the task names")?;
     let get = |r: usize, f: Field| col(f).map(|c| grid.cell(r, c).trim()).filter(|s| !s.is_empty());
@@ -62,6 +73,14 @@ fn build_plan(grid: &Grid, options: &ImportOptions) -> Result<(Project, Vec<Stri
 
     let name = options.name.trim();
     let mut p = Project::new(if name.is_empty() { "Imported plan" } else { name }, crate::dates::today());
+    if let Some(like) = like {
+        p.settings = like.settings.clone();
+        p.calendars = like.calendars.clone();
+        p.calendar = like.calendar;
+        p.ids.calendar = like.ids.calendar;
+        p.start = like.start;
+        p.status_date = like.status_date;
+    }
     let order = options.date_order;
     let read_dates = |field: Field, finish: bool, notes: &mut Notes| -> Vec<Option<DateTime>> {
         rows.iter()
@@ -78,9 +97,12 @@ fn build_plan(grid: &Grid, options: &ImportOptions) -> Result<(Project, Vec<Stri
     let starts = read_dates(Field::Start, false, &mut notes);
     let finishes = read_dates(Field::Finish, true, &mut notes);
 
-    // The plan starts on the earliest date in the file (today when it has none).
+    // The plan starts on the earliest date in the file (today when it has none); rows to paste
+    // keep the start of the plan they go into.
     let first = starts.iter().chain(finishes.iter()).flatten().min().map(|d| d.date());
-    if let Some(day) = first {
+    if let Some(day) = first
+        && like.is_none()
+    {
         p.start = WorkCal::single(p.base_calendar()).day_start(limits::clamp_date(day));
     }
 

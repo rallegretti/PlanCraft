@@ -16,6 +16,7 @@
 mod build;
 mod csv;
 mod export;
+mod paste;
 mod workbook;
 
 use std::io::Read as _;
@@ -26,8 +27,9 @@ use serde::{Deserialize, Serialize};
 use crate::io::{FileError, FileResult};
 use crate::limits::{MAX_FILE_BYTES, MAX_NOTES_CHARS, MAX_TASKS};
 
-pub use build::build;
+pub use build::{build, build_like};
 pub use export::{CsvTable, table_columns, table_to_csv, table_to_csv_columns, table_to_csv_kept, to_csv};
+pub use paste::{Pasted, read_pasted, to_tsv};
 
 /// File extensions read as CSV text.
 pub const TEXT_EXTENSIONS: [&str; 3] = ["csv", "tsv", "txt"];

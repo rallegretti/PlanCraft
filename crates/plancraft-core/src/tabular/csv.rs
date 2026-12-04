@@ -53,6 +53,11 @@ fn separator(text: &str) -> (char, &str) {
 /// Reads CSV text into a grid: the first row with any text holds the column headings.
 pub fn read(text: &str, limits: &mut Limits) -> Grid {
     let (sep, body) = separator(text);
+    Grid::from_rows(rows(body, sep, limits))
+}
+
+/// Reads text with a known separator into rows (rows without any text left out).
+pub(super) fn rows(body: &str, sep: char, limits: &mut Limits) -> Vec<Vec<String>> {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut row: Vec<String> = Vec::new();
     let mut cell = String::new();
@@ -128,7 +133,7 @@ pub fn read(text: &str, limits: &mut Limits) -> Grid {
     if !full && end_cell(&mut row, &mut cell, limits) {
         end_row(&mut rows, &mut row, limits);
     }
-    Grid::from_rows(rows)
+    rows
 }
 
 /// A cell PlanCraft's own export guarded against running as a formula (an apostrophe in front of

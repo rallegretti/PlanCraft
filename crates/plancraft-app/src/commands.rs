@@ -70,7 +70,11 @@ pub enum Command {
     ScrollToTask,
     Cut,
     Copy,
+    /// Asks the system for the clipboard's text, which arrives as [`Command::PasteText`].
     Paste,
+    /// Pastes the clipboard's text: the tasks PlanCraft copied when it is their copy, otherwise
+    /// rows from a spreadsheet (or lines of text), as new tasks.
+    PasteText(String),
     /// Copy the top selected cell's value into the selected cells below it (Ctrl+D).
     FillDown,
     /// The Find window (`true`: with Replace).

@@ -61,6 +61,9 @@ pub struct PlanCraftApp {
     refresh_links: Option<u64>,
     /// What the last Copy or Cut noted about its plan besides the tasks (`UiState::clipboard`).
     clip_source: Option<ClipSource>,
+    /// The text the last Copy or Cut put on the system clipboard: pasting that text back pastes
+    /// the copied tasks themselves (`UiState::clipboard`), anything else is pasted as rows.
+    clip_text: Option<String>,
     /// Changes to the open plans' files on disk, found by a background thread.
     disk: crate::disk_watch::DiskWatch,
     /// Plans whose file changed on disk in a way that needs the user (unsaved changes, a file
@@ -255,7 +258,8 @@ fn paste_tasks(p: &mut Project, clip: &[Task], source: Option<&ClipSource>, at: 
     // a link between a summary and its own subtask, a finish link into a summary).
     let mut links: Vec<(TaskId, Vec<Dependency>, Vec<TaskRef>)> = Vec::new();
 
-    for (k, (t, id)) in clip.iter().zip(&ids).enumerate() {
+    let mut pasted = Vec::with_capacity(clip.len());
+    for (t, id) in clip.iter().zip(&ids) {
         let mut nt = t.clone();
         nt.id = *id;
         // A pasted Critical Chain buffer is an ordinary task: buffers belong to the mode, which
@@ -323,8 +327,10 @@ fn paste_tasks(p: &mut Project, clip: &[Task], source: Option<&ClipSource>, at: 
             })
             .collect();
         nt.outline_level = target_level.saturating_add(t.outline_level.saturating_sub(base));
-        p.tasks.insert(at.saturating_add(k).min(p.tasks.len()), nt);
+        pasted.push(nt);
     }
+    // In one go: a row at a time moves every task below the paste once per pasted row.
+    p.tasks.splice(at..at, pasted);
     p.normalize_outline();
     let mut lost_links = false;
     for (id, deps, members) in links {
@@ -369,6 +375,126 @@ fn paste_tasks(p: &mut Project, clip: &[Task], source: Option<&ClipSource>, at: 
         notes.push("Links to projects this plan is not linked with were left out.".to_string());
     }
     (ids, notes)
+}
+
+/// Whether text from the clipboard is the text PlanCraft put there (systems may change its line
+/// endings or drop the last one).
+fn same_clipboard_text(ours: &str, pasted: &str) -> bool {
+    let norm = |t: &str| t.replace("\r\n", "\n").trim_end_matches(['\n', '\r']).to_string();
+    norm(ours) == norm(pasted)
+}
+
+/// Copied rows as a table for spreadsheets: a heading row, then a row per task, with the row's ID,
+/// its outline level (when the rows have more than one) and the shown table's columns (without
+/// the indicators and the mode). Dates are written as `2026-11-16`, which spreadsheets read as
+/// dates. Pasting it back into a plan reads the rows by their headings.
+fn copy_table(p: &Project, table: crate::columns::TaskTable, rows: &[usize]) -> String {
+    use crate::columns::TaskCol;
+    use crate::fields::Field;
+    let shown: Vec<Field> = crate::fields::table_fields(p, table)
+        .into_iter()
+        .filter(|f| !matches!(f, Field::Builtin(TaskCol::Indicators | TaskCol::Mode)))
+        .collect();
+    let levels: Vec<u16> = rows.iter().filter_map(|&i| p.tasks.get(i)).map(|t| t.outline_level).collect();
+    let top = levels.iter().copied().min().unwrap_or(1);
+    let outline = levels.iter().any(|&l| l != top);
+    let mut heading = vec!["ID".to_string()];
+    if outline {
+        heading.push("Outline Level".to_string());
+    }
+    heading.extend(shown.iter().map(|f| f.title(p)));
+    let none = |_: TaskId| false;
+    let ctx = crate::columns::CellCtx { overallocated: &none, others_on: None };
+    // A date column's cell edits as `2026-11-16`: that form, which spreadsheets take as a date.
+    let iso = |t: &str| {
+        let b = t.as_bytes();
+        b.len() == 10 && b.get(4) == Some(&b'-') && b.get(7) == Some(&b'-') && t.chars().filter(char::is_ascii_digit).count() == 8
+    };
+    let mut table_rows = vec![heading];
+    for &i in rows {
+        let Some(t) = p.tasks.get(i) else { continue };
+        let mut row = vec![i.saturating_add(1).to_string()];
+        if outline {
+            row.push(t.outline_level.saturating_sub(top).saturating_add(1).to_string());
+        }
+        for f in &shown {
+            let cell = f.cell(p, i, &ctx);
+            row.push(cell.edit_text.filter(|e| iso(e)).unwrap_or(cell.text));
+        }
+        table_rows.push(row);
+    }
+    plancraft_core::tabular::to_tsv(&table_rows)
+}
+
+/// What the columns of pasted rows without headings hold: the shown table's columns from Task
+/// Name on, as far as a paste can fill them (`None` for the others).
+fn paste_columns(p: &Project, table: crate::columns::TaskTable) -> Vec<Option<plancraft_core::tabular::Field>> {
+    use crate::columns::TaskCol;
+    use plancraft_core::tabular::Field as F;
+    let shown = crate::fields::table_fields(p, table);
+    let from = shown.iter().position(|f| *f == crate::fields::Field::Builtin(TaskCol::Name)).unwrap_or(0);
+    shown
+        .iter()
+        .skip(from)
+        .map(|f| match f {
+            crate::fields::Field::Builtin(c) => match c {
+                TaskCol::Name => Some(F::Name),
+                TaskCol::Wbs => Some(F::Wbs),
+                TaskCol::Duration => Some(F::Duration),
+                TaskCol::Start => Some(F::Start),
+                TaskCol::Finish => Some(F::Finish),
+                TaskCol::Predecessors => Some(F::Predecessors),
+                TaskCol::Resources => Some(F::Resources),
+                TaskCol::PercentComplete => Some(F::PercentComplete),
+                TaskCol::Notes => Some(F::Notes),
+                _ => None,
+            },
+            crate::fields::Field::Custom(_) => None,
+        })
+        .collect()
+}
+
+/// Pastes rows from a spreadsheet before row `at` as new tasks: read as an import reads them
+/// (with this plan's calendar and settings), then pasted like copied tasks. Links among the rows
+/// are kept; resources this plan lacks are added. Returns the new tasks and the note to show.
+fn paste_rows(p: &mut Project, pasted: &plancraft_core::tabular::Pasted, at: usize) -> PlanResult<(Vec<TaskId>, String)> {
+    use std::collections::BTreeSet;
+    let (built, mut notes) = plancraft_core::tabular::build_like(&pasted.grid, &pasted.options, p).map_err(PlanError::Invalid)?;
+    notes.splice(0..0, pasted.notes.iter().cloned());
+    let mut added = BTreeSet::new();
+    for r in &built.resources {
+        let key = r.name.to_lowercase();
+        if p.resources.iter().any(|x| x.kind == r.kind && x.name.to_lowercase() == key) {
+            continue;
+        }
+        let id = p.add_resource(r.name.clone());
+        if let Some(new) = p.resources.iter_mut().find(|x| x.id == id) {
+            *new = Resource { id, ..r.clone() };
+        }
+        added.insert(r.name.clone());
+    }
+    let source = ClipSource::capture(&built, &built.tasks);
+    let (ids, more) = paste_tasks(p, &built.tasks, Some(&source), at);
+    let mut text = match ids.len() {
+        1 => "Pasted 1 task.".to_string(),
+        n => format!("Pasted {n} tasks."),
+    };
+    if !added.is_empty() {
+        let what = if added.len() == 1 { "resource" } else { "resources" };
+        text.push_str(&format!(" Added the {what} {}.", quoted(added)));
+    }
+    for n in notes {
+        let mut c = n.chars();
+        if let Some(first) = c.next() {
+            let stop = if n.ends_with('.') { "" } else { "." };
+            text.push_str(&format!(" {}{}{stop}", first.to_uppercase(), c.as_str()));
+        }
+    }
+    for n in more {
+        text.push(' ');
+        text.push_str(&n);
+    }
+    Ok((ids, text))
 }
 
 /// Whether two paths name the same file (also through a different spelling or a link).
@@ -482,6 +608,7 @@ impl PlanCraftApp {
             close_after_save: None,
             refresh_links: None,
             clip_source: None,
+            clip_text: None,
             disk: Default::default(),
             disk_bars: HashMap::new(),
             disk_action: None,
@@ -599,14 +726,14 @@ impl PlanCraftApp {
         }
         // The desktop backend turns Ctrl+C/X/V into clipboard events rather than key presses, so
         // outside a text field they are task clipboard commands. (Paste only arrives when the
-        // system clipboard holds text; Copy and Cut put the task names there for that reason.)
+        // system clipboard holds text; Copy and Cut put the copied rows there as a table.)
         if !typing && !covered {
             ctx.input_mut(|i| {
                 i.events.retain(|e| {
                     let c = match e {
                         egui::Event::Copy => Command::Copy,
                         egui::Event::Cut => Command::Cut,
-                        egui::Event::Paste(_) => Command::Paste,
+                        egui::Event::Paste(text) => Command::PasteText(text.clone()),
                         _ => return true,
                     };
                     out.push(c);
@@ -1608,15 +1735,20 @@ impl PlanCraftApp {
             Command::Copy | Command::Cut => {
                 if !sel.is_empty() {
                     let mut copied = Vec::new();
+                    let mut rows = Vec::new();
                     for (i, t) in doc.project.tasks.iter().enumerate() {
                         let inside = sel.contains(&t.id) || has_selected_ancestor(&doc.project, i, &sel);
                         if inside {
                             copied.push(t.clone());
+                            rows.push(i);
                         }
                     }
-                    // Task names on the system clipboard, so they paste into other programs and
-                    // so the backend reports the next Ctrl+V as a paste.
-                    ctx.copy_text(copied.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join("\n"));
+                    // The rows as a table on the system clipboard, so they paste into
+                    // spreadsheets and other programs, and so the backend reports the next
+                    // Ctrl+V as a paste.
+                    let text = copy_table(&doc.project, st.table, &rows);
+                    ctx.copy_text(text.clone());
+                    self.clip_text = Some(text);
                     self.clip_source = Some(ClipSource::capture(&doc.project, &copied));
                     st.clipboard = copied;
                     if cmd == Command::Cut {
@@ -1626,8 +1758,24 @@ impl PlanCraftApp {
                     }
                 }
             }
-            Command::Paste => {
-                if !st.clipboard.is_empty() {
+            // The clipboard's text comes back as `PasteText` (when it holds any).
+            Command::Paste => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
+            Command::PasteText(text) => {
+                let ours = self.clip_text.as_deref().is_some_and(|c| same_clipboard_text(c, &text));
+                if !ours || st.clipboard.is_empty() {
+                    let at = first_sel_index.unwrap_or(doc.project.tasks.len());
+                    let pasted = match plancraft_core::tabular::read_pasted(&text, &paste_columns(&doc.project, st.table)) {
+                        Ok(pasted) => pasted,
+                        Err(e) => return st.toast(ToastKind::Warning, format!("Nothing was pasted: {e}.")),
+                    };
+                    match doc.try_edit("Paste Rows", ChangeSource::User, |p| paste_rows(p, &pasted, at)) {
+                        Ok((ids, note)) => {
+                            st.sel.tasks = ids.into_iter().collect();
+                            st.toast(ToastKind::Info, note);
+                        }
+                        Err(e) => st.toast(ToastKind::Warning, e.to_string()),
+                    }
+                } else {
                     let clip = st.clipboard.clone();
                     // What the copy noted about its plan, while the clipboard still holds that copy.
                     let source = self.clip_source.as_ref().filter(|s| s.holds(&clip)).cloned();
@@ -3755,6 +3903,13 @@ mod ui_tests {
         h.run_steps(2);
     }
 
+    /// Pastes what the last Copy put on the clipboard (the backend's Paste event carries it).
+    fn paste_copy(h: &mut Harness<'static, PlanCraftApp>) {
+        let ctx = h.ctx.clone();
+        let text = h.state().clip_text.clone().expect("something was copied");
+        h.state_mut().exec(&ctx, Command::PasteText(text));
+    }
+
     fn tasks(h: &Harness<'static, PlanCraftApp>) -> Vec<String> {
         let ws = h.state().ws.lock().unwrap();
         ws.active_doc().unwrap().project.tasks.iter().map(|t| t.name.clone()).collect()
@@ -4386,12 +4541,12 @@ mod ui_tests {
     #[test]
     fn pasting_a_card_from_another_board_lands_in_the_first_column() {
         let mut h = harness();
-        let ctx = h.ctx.clone();
         let mut t = Task::new(TaskId(999), "From elsewhere", 480);
         t.board_status = Some(plancraft_core::ids::BoardColumnId(77));
         h.state_mut().st.clipboard = vec![t];
+        h.state_mut().clip_text = Some("From elsewhere".into());
         let before = h.state().ws.lock().unwrap().active_doc().unwrap().project.tasks.len();
-        h.state_mut().exec(&ctx, Command::Paste);
+        paste_copy(&mut h);
         h.run_steps(2);
         let ws = h.state().ws.lock().unwrap();
         let p = &ws.active_doc().unwrap().project;
@@ -4607,7 +4762,7 @@ mod ui_tests {
         h.state_mut().st.sel.tasks = [buffer, task].into_iter().collect();
         h.state_mut().exec(&ctx, Command::Copy);
         h.state_mut().st.sel = Default::default();
-        h.state_mut().exec(&ctx, Command::Paste);
+        paste_copy(&mut h);
         h.run_steps(2);
         let buffers = |h: &Harness<'static, PlanCraftApp>| {
             let ws = h.state().ws.lock().unwrap();
@@ -4622,7 +4777,7 @@ mod ui_tests {
             let mut ws = h.state().ws.lock().unwrap();
             ws.active_doc_mut().unwrap().edit_msg("off", |p| p.disable_critical_chain().map_err(|e| e.to_string())).unwrap();
         }
-        h.state_mut().exec(&ctx, Command::Paste);
+        paste_copy(&mut h);
         h.run_steps(2);
         let (len_after, marked, _) = buffers(&h);
         assert_eq!(marked, 0);
@@ -5998,7 +6153,8 @@ mod ui_tests {
         h.run_steps(2);
         assert_eq!(h.state().st.clipboard.len(), 1);
         assert_eq!(h.state().st.clipboard[0].name, name);
-        h.event(egui::Event::Paste(name.clone()));
+        let copied = h.state().clip_text.clone().unwrap();
+        h.event(egui::Event::Paste(copied.replace('\n', "\r\n")));
         h.run_steps(3);
         assert_eq!(tasks(&h).len(), n + 1);
         assert_eq!(tasks(&h).iter().filter(|t| **t == name).count(), 2);
@@ -6008,6 +6164,169 @@ mod ui_tests {
         h.event(egui::Event::Cut);
         h.run_steps(3);
         assert_eq!(tasks(&h).len(), n);
+    }
+
+    /// Issue: rows copied in a spreadsheet pasted nothing (Paste only knew PlanCraft's own copies).
+    #[test]
+    fn pasting_rows_from_a_spreadsheet_adds_them_as_tasks() {
+        let mut h = harness();
+        let ctx = h.ctx.clone();
+        let (at, n) = {
+            let ws = h.state().ws.lock().unwrap();
+            let p = &ws.active_doc().unwrap().project;
+            (p.tasks[3].id, p.tasks.len())
+        };
+        h.state_mut().st.sel.select_task(at);
+        let rows = "Task Name\tDuration\tResource Names\tPredecessors\r\nWrite the spec\t3 days\tPat Newcomer\t\r\nReview it\t2d\tPat Newcomer\t1\r\n";
+        h.state_mut().exec(&ctx, Command::PasteText(rows.into()));
+        h.run_steps(2);
+        let new_ids = {
+            let ws = h.state().ws.lock().unwrap();
+            let p = &ws.active_doc().unwrap().project;
+            assert_eq!(p.tasks.len(), n + 2);
+            let (spec, review) = (&p.tasks[3], &p.tasks[4]);
+            assert_eq!((spec.name.as_str(), review.name.as_str()), ("Write the spec", "Review it"));
+            assert_eq!(p.tasks[5].id, at, "pasted before the selected row");
+            assert_eq!((p.format_task_duration(spec), p.format_task_duration(review)), ("3 days".into(), "2 days".into()));
+            assert_eq!(review.predecessors.iter().map(|d| d.predecessor).collect::<Vec<_>>(), [TaskRef::Local(spec.id)], "linked by row");
+            assert!(review.sched.start >= spec.sched.finish, "the review follows the spec");
+            let pat: Vec<ResourceId> = p.resources.iter().filter(|r| r.name == "Pat Newcomer").map(|r| r.id).collect();
+            assert_eq!(pat.len(), 1, "the new resource is added once");
+            assert_eq!(p.assignments.iter().filter(|a| a.resource == pat[0]).count(), 2);
+            let ids: std::collections::BTreeSet<TaskId> = [spec.id, review.id].into_iter().collect();
+            assert_eq!(h.state().st.sel.tasks, ids, "the pasted rows are selected");
+            ids
+        };
+        let toast = h.state().st.toasts.last().unwrap().text.clone();
+        assert!(toast.starts_with("Pasted 2 tasks. Added the resource 'Pat Newcomer'."), "{toast}");
+
+        // Again: the resource is there now.
+        h.state_mut().st.sel.tasks = new_ids;
+        h.state_mut().exec(&ctx, Command::PasteText(rows.into()));
+        h.run_steps(2);
+        let toast = h.state().st.toasts.last().unwrap().text.clone();
+        assert_eq!(toast, "Pasted 2 tasks.");
+        let pats = |h: &Harness<'static, PlanCraftApp>| {
+            let ws = h.state().ws.lock().unwrap();
+            ws.active_doc().unwrap().project.resources.iter().filter(|r| r.name == "Pat Newcomer").count()
+        };
+        assert_eq!((tasks(&h).len(), pats(&h)), (n + 4, 1));
+        // One Undo takes each paste back, the added resource with it.
+        h.state_mut().exec(&ctx, Command::Undo);
+        h.state_mut().exec(&ctx, Command::Undo);
+        assert_eq!((tasks(&h).len(), pats(&h)), (n, 0));
+    }
+
+    #[test]
+    fn copied_rows_go_to_a_spreadsheet_as_a_table_and_come_back() {
+        let mut h = harness();
+        let ctx = h.ctx.clone();
+        let (design, n, iso) = {
+            let ws = h.state().ws.lock().unwrap();
+            let p = &ws.active_doc().unwrap().project;
+            let i = p.tasks.iter().position(|t| t.name == "Design").unwrap();
+            (p.tasks[i].id, p.tasks.len(), p.tasks[i + 1].sched.start.unwrap().format("%Y-%m-%d").to_string())
+        };
+        h.state_mut().st.sel.select_task(design);
+        h.state_mut().exec(&ctx, Command::Copy);
+        let text = h.state().clip_text.clone().unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "ID\tOutline Level\tTask Name\tDuration\tStart\tFinish\tPredecessors\tResource Names");
+        assert_eq!(lines.len(), 5, "the summary and its three tasks: {text}");
+        assert!(lines[1].starts_with("5\t1\tDesign\t"), "{}", lines[1]);
+        assert!(
+            lines[2].starts_with(&format!("6\t2\tUX flows and wireframes\t6 days\t{iso}\t")),
+            "dates a spreadsheet reads: {}",
+            lines[2]
+        );
+
+        // Copied elsewhere (a spreadsheet), pasted at the end.
+        h.state_mut().clip_text = None;
+        h.state_mut().st.sel = Default::default();
+        h.state_mut().exec(&ctx, Command::PasteText(text.replace('\n', "\r\n")));
+        h.run_steps(2);
+        let ws = h.state().ws.lock().unwrap();
+        let p = &ws.active_doc().unwrap().project;
+        assert_eq!(p.tasks.len(), n + 4);
+        let pasted = &p.tasks[n..];
+        let original = &p.tasks[p.task_index(design).unwrap()..][..4];
+        for (a, b) in original.iter().zip(pasted) {
+            assert_eq!((&a.name, a.outline_level, a.sched.is_summary), (&b.name, b.outline_level, b.sched.is_summary));
+            assert_eq!(p.format_task_duration(a), p.format_task_duration(b), "{}", a.name);
+        }
+        // "Visual design" follows "UX flows" (6SS+3 days) among the copied rows; the link from
+        // "Plan approved", which wasn't copied, is left out.
+        let ux = &pasted[1];
+        assert!(ux.predecessors.is_empty());
+        let visual = &pasted[2];
+        assert_eq!(visual.predecessors.len(), 1);
+        assert_eq!(visual.predecessors[0].predecessor, TaskRef::Local(ux.id));
+        assert_eq!(visual.predecessors[0].kind, LinkType::SS);
+    }
+
+    /// Junk on the clipboard pastes as tasks or is refused with a message: never a crash, and
+    /// never a plan out of range.
+    #[test]
+    fn pasting_junk_never_breaks_the_plan() {
+        let mut h = harness();
+        let ctx = h.ctx.clone();
+        let long = "x".repeat(200_000);
+        let many_rows = "Row\n".repeat(3_000);
+        let wide = "a\t".repeat(5_000);
+        let junk = [
+            "\"",
+            "\"\"\"\t\"",
+            "\t\t\t\n\r\n\r",
+            "\u{0}\u{feff}\u{202e}",
+            "=cmd|' /C calc'!A0",
+            "Name\tPredecessors\na\t1FS+99999999d\nb\t2,1,1,1",
+            "ID\tName\tPredecessors\n1\ta\t2\n2\tb\t1",
+            "Task Name\tOutline Level\na\t9999\nb\t-3\nc\tNaN",
+            "Name\tStart\tFinish\nx\t31/31/31\t1/1/9999",
+            "Name\tDuration\nx\t1e308 days\ny\t-5d",
+            "Name\tResource Names\nx\tA[1e9%],A,a,,[50%]",
+            &long,
+            &many_rows,
+            &wide,
+        ];
+        for text in junk {
+            h.state_mut().st.sel = Default::default();
+            h.state_mut().exec(&ctx, Command::PasteText(text.to_string()));
+            h.run_steps(1);
+            let ws = h.state().ws.lock().unwrap();
+            let p = &ws.active_doc().unwrap().project;
+            assert!(plancraft_core::limits::check_counts(p).is_ok(), "{:.40}", text);
+            let mut copy = p.clone();
+            assert!(plancraft_core::limits::sanitize(&mut copy).is_empty(), "out of range after {:.40}", text);
+            drop(ws);
+            let toast = h.state().st.toasts.last().map(|t| t.text.clone()).unwrap_or_default();
+            assert!(!toast.contains("internal error"), "{toast}");
+        }
+    }
+
+    #[test]
+    fn pasting_lines_of_text_adds_a_task_per_line() {
+        let mut h = harness();
+        let ctx = h.ctx.clone();
+        let n = tasks(&h).len();
+        h.state_mut().exec(&ctx, Command::PasteText("Book the venue\nSend invitations, then follow up\n\n".into()));
+        h.run_steps(2);
+        assert_eq!(tasks(&h)[n..], ["Book the venue", "Send invitations, then follow up"]);
+        // Columns without headings follow the table: Task Name, Duration, Start, ...
+        h.state_mut().st.sel = Default::default();
+        h.state_mut().exec(&ctx, Command::PasteText("Print badges\t3 days".into()));
+        h.run_steps(2);
+        {
+            let ws = h.state().ws.lock().unwrap();
+            let p = &ws.active_doc().unwrap().project;
+            let t = p.tasks.last().unwrap();
+            assert_eq!((t.name.as_str(), p.format_task_duration(t)), ("Print badges", "3 days".into()));
+        }
+        // Headings alone: nothing to paste, and it says so.
+        h.state_mut().exec(&ctx, Command::PasteText("Task Name\tDuration\n".into()));
+        h.run_steps(2);
+        assert_eq!(tasks(&h).len(), n + 3);
+        assert!(h.state().st.toasts.last().unwrap().text.starts_with("Nothing was pasted"));
     }
 
     #[test]
@@ -6352,7 +6671,7 @@ mod ui_tests {
         h.state_mut().st.sel.tasks = [a, b, m].into_iter().collect();
         h.state_mut().exec(&ctx, Command::Copy);
         h.state_mut().st.sel = Default::default();
-        h.state_mut().exec(&ctx, Command::Paste);
+        paste_copy(&mut h);
         h.run_steps(2);
 
         let ws = h.state().ws.lock().unwrap();
@@ -6415,7 +6734,7 @@ mod ui_tests {
             ws.active = ws.index_of(b);
         }
         h.run_steps(2);
-        h.state_mut().exec(&ctx, Command::Paste);
+        paste_copy(&mut h);
         h.run_steps(2);
 
         let ws = h.state().ws.lock().unwrap();
