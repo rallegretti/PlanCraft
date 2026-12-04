@@ -44,6 +44,16 @@ pub fn build_like(grid: &Grid, options: &ImportOptions, like: &Project) -> Resul
 fn build_with(grid: &Grid, options: &ImportOptions, like: Option<&Project>) -> Result<(Project, Vec<String>), String> {
     let (mut p, mut notes) = crate::guard::catch("importing a spreadsheet", || build_plan(grid, options, like))
         .map_err(|p| format!("PlanCraft hit an internal error importing the file ({})", p.message))??;
+    // Rows to paste came from the clipboard, not a file.
+    if like.is_some() {
+        for n in &mut notes {
+            *n = n
+                .replace("the file says", "the pasted rows say")
+                .replace("the file's value", "the pasted value")
+                .replace("not in the file", "not among the pasted rows")
+                .replace("from the file", "from the pasted rows");
+        }
+    }
     // Like opening a plan file: whatever the rows produced is brought into range. A date clamped
     // to the last allowed day can still move past it (an actual start set to that day's 8:00).
     let fixed = limits::sanitize(&mut p);
@@ -385,7 +395,12 @@ fn date_constraints(
             && s < at
             && !is_summary(i)
         {
-            notes.add("a task starts later than the file says, after its predecessors");
+            // Pasted into a plan that starts later, a task can't start before the plan does.
+            notes.add(if s < p.start && t.predecessors.is_empty() {
+                "a task dated before the plan starts starts with the plan"
+            } else {
+                "a task starts later than the file says, after its predecessors"
+            });
         }
         if is_summary(i) && date(starts, i).is_none() && date(finishes, i).is_some() {
             notes.add("a summary task's finish date was not used; its subtasks set it");
@@ -661,11 +676,14 @@ pub(crate) fn parse_date(p: &Project, text: &str, order: DateOrder, finish: bool
             }
         })
     } else {
-        // Month names written out ("October 19, 2026", "19 October 2026"), then the forms people
-        // type in PlanCraft.
-        ["%B %d, %Y", "%B %d %Y", "%d %B %Y", "%d %B, %Y"]
+        // Month names written out ("October 19, 2026", "19 October 2026", "19. Oktober" style
+        // "19. October 2026", Excel's "19-Oct-26"), then the forms people type in PlanCraft.
+        let day_dot = t.split_once(". ").filter(|(d, _)| !d.is_empty() && d.len() <= 2 && d.chars().all(|c| c.is_ascii_digit()));
+        let undotted = day_dot.map(|(d, rest)| format!("{d} {rest}"));
+        let t2 = undotted.as_deref().unwrap_or(t);
+        ["%d-%b-%y", "%d %b %y", "%B %d, %Y", "%B %d %Y", "%d %B %Y", "%d %B, %Y", "%d-%b-%Y"]
             .iter()
-            .find_map(|f| Date::parse_from_str(t, f).ok())
+            .find_map(|f| Date::parse_from_str(t2, f).ok())
             .map(|date| {
                 let wc = WorkCal::single(p.base_calendar());
                 if finish { wc.day_finish(date) } else { wc.day_start(date) }
@@ -711,6 +729,37 @@ mod tests {
 
     fn day(y: i32, m: u32, d: u32) -> Date {
         crate::dates::ymd(y, m, d).unwrap()
+    }
+
+    /// Review: Excel's day-month-name formats were not read.
+    #[test]
+    fn dates_with_month_names_in_spreadsheet_forms_are_read() {
+        let p = Project::new("x", day(2026, 10, 19));
+        for text in ["16-Nov-27", "16-Nov-2027", "16. November 2027", "16 Nov 27", "16 Nov 2027", "Nov 16, 2027"] {
+            let d = parse_date(&p, text, DateOrder::MonthFirst, false).map(|d| d.date());
+            assert_eq!(d, Some(day(2027, 11, 16)), "{text}");
+        }
+        assert_eq!(parse_date(&p, "16. Nov", DateOrder::MonthFirst, false), None);
+    }
+
+    /// Rows built to paste keep the plan's start and settings, and their notes speak of the
+    /// pasted rows, not a file.
+    #[test]
+    fn rows_to_paste_are_built_like_the_plan_they_go_into() {
+        let mut like = Project::new("x", day(2026, 10, 19));
+        like.settings.time.minutes_per_day = 420;
+        let grid = super::super::csv::read(
+            "Name,Duration,Start,Predecessors\nEarly,1d,2026-01-05,\nLinked,1d,,9\n",
+            &mut super::super::Limits::default(),
+        );
+        let options = super::super::ImportOptions::guess(&grid, "");
+        let (p, notes) = build_like(&grid, &options, &like).unwrap();
+        assert_eq!(p.start, like.start);
+        assert_eq!(task(&p, "Early").duration, 420, "a day of this plan");
+        assert_eq!(task(&p, "Early").sched.start, Some(like.start), "it can't start before the plan");
+        assert!(notes.iter().any(|n| n == "a task dated before the plan starts starts with the plan"), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("not among the pasted rows")), "{notes:?}");
+        assert!(notes.iter().all(|n| !n.contains("file")), "{notes:?}");
     }
 
     #[test]

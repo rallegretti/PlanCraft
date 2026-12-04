@@ -340,23 +340,49 @@ pub enum DateOrder {
 /// Guesses the date order from the dates in the Start and Finish columns: a first number above
 /// 12 can only be a day, a second one only a month. Month first when nothing tells.
 pub fn guess_date_order(grid: &Grid, columns: &[Option<Field>]) -> DateOrder {
+    date_order_evidence(grid, columns).order.unwrap_or_default()
+}
+
+/// What the dates of the Start and Finish columns say about their order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DateEvidence {
+    /// The order the dates show (a number above 12, or dots, which only day-first dates use);
+    /// `None` when they don't tell.
+    pub order: Option<DateOrder>,
+    /// Some date reads either way (`03/04/2027`).
+    pub ambiguous: bool,
+}
+
+/// Weighs the dates in the Start and Finish columns (see [`DateEvidence`]).
+pub fn date_order_evidence(grid: &Grid, columns: &[Option<Field>]) -> DateEvidence {
     let mut day_first = 0usize;
     let mut month_first = 0usize;
+    let mut ambiguous = false;
     for (c, field) in columns.iter().enumerate() {
         if !matches!(field, Some(Field::Start | Field::Finish)) {
             continue;
         }
         for r in 0..grid.rows.len() {
-            if let Some((a, b, _)) = build::numeric_date_parts(grid.cell(r, c)) {
-                if a > 12 && b <= 12 {
+            let text = grid.cell(r, c);
+            if let Some((a, b, _)) = build::numeric_date_parts(text) {
+                // `16.11.2027`: no one writes the month first with dots.
+                let dotted = text.trim().split([' ', 'T']).next().is_some_and(|d| d.contains('.'));
+                if (a > 12 && b <= 12) || (dotted && a <= 31 && b <= 12) {
                     day_first = day_first.saturating_add(1);
                 } else if b > 12 && a <= 12 {
                     month_first = month_first.saturating_add(1);
+                } else if a != b && a <= 12 && b <= 12 {
+                    ambiguous = true;
                 }
             }
         }
     }
-    if day_first > month_first { DateOrder::DayFirst } else { DateOrder::MonthFirst }
+    let order = match day_first.cmp(&month_first) {
+        std::cmp::Ordering::Greater => Some(DateOrder::DayFirst),
+        std::cmp::Ordering::Less => Some(DateOrder::MonthFirst),
+        std::cmp::Ordering::Equal => None,
+    };
+    DateEvidence { order, ambiguous }
 }
 
 /// How to turn a worksheet into a plan.

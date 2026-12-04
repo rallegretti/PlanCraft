@@ -1911,15 +1911,34 @@ proptest! {
         ]), 1..7)),
         positional in prop::collection::vec(field(), 0..8),
         crlf in any::<bool>(),
+        day_first in any::<bool>(),
+        calendar in 0..3usize,
+        minutes_per_day in prop::sample::select(vec![1i64, 60, 420, 480, 1440]),
+        start_year in prop::sample::select(vec![1900, 2026, 2299]),
+        status in any::<bool>(),
     ) {
-        use plancraft_core::tabular;
+        use plancraft_core::calendar::Calendar;
+        use plancraft_core::tabular::{self, DateOrder};
         count_panics();
         let before = panics();
         let end = if crlf { "\r\n" } else { "\n" };
         let mut text: String = headings.map(|h| h.join("\t") + end).unwrap_or_default();
         text.extend(rows.iter().map(|r| r.join("\t") + end));
-        let like = demo_project(start());
-        let read = tabular::read_pasted(&text, &positional);
+        // Plans of every shape: the paste is built with their settings, calendar and start.
+        let mut like = demo_project(plancraft_core::dates::ymd(start_year, 1, 4).unwrap());
+        let base = like.calendar;
+        if let Some(c) = like.calendars.iter_mut().find(|c| c.id == base) {
+            *c = match calendar {
+                0 => Calendar::standard(base),
+                1 => Calendar::twenty_four_hours(base),
+                _ => Calendar::night_shift(base),
+            };
+        }
+        like.settings.time.minutes_per_day = minutes_per_day;
+        like.status_date = status.then(|| plancraft_core::dates::ymd(start_year, 3, 1).unwrap());
+        plancraft_core::schedule::recalculate(&mut like);
+        let fallback = if day_first { DateOrder::DayFirst } else { DateOrder::MonthFirst };
+        let read = tabular::read_pasted(&text, &positional, fallback);
         prop_assert_eq!(panics(), before, "reading the pasted text panicked");
         if let Ok(pasted) = read {
             prop_assert!(pasted.options.columns.contains(&Some(tabular::Field::Name)) || pasted.headed);
@@ -1939,8 +1958,14 @@ proptest! {
     #[test]
     fn rows_copied_for_a_spreadsheet_read_back(
         rows in prop::collection::vec(prop::collection::vec(prop_oneof![sheet_cell(), "[\t\n\r\" ]{0,4}[a-z=+-]{0,3}"], 1..6), 1..12),
+        headed in any::<bool>(),
     ) {
         use plancraft_core::tabular;
+        // As PlanCraft's own copy writes them: a heading row first.
+        let mut rows = rows;
+        if headed {
+            rows.insert(0, ["ID", "Task Name", "Duration", "Start", "Notes"].map(String::from).to_vec());
+        }
         // A cell that starts with an apostrophe before a formula character is read as guarded;
         // PlanCraft's own CSV export makes the same choice.
         prop_assume!(rows.iter().flatten().all(|c| !c.starts_with('\'')));
@@ -1952,9 +1977,10 @@ proptest! {
             }
         }
         expected.retain(|r| !r.is_empty());
-        let read = tabular::read_pasted(&text, &[Some(tabular::Field::Name)]);
+        let read = tabular::read_pasted(&text, &[Some(tabular::Field::Name)], tabular::DateOrder::MonthFirst);
         match read {
             Ok(pasted) => {
+                prop_assert_eq!(pasted.headed, headed, "{:?}", text);
                 let mut got = pasted.grid.rows.clone();
                 if pasted.headed {
                     got.insert(0, pasted.grid.headers.clone());

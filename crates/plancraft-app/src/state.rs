@@ -28,6 +28,11 @@ pub enum ViewKind {
 }
 
 impl ViewKind {
+    /// Whether the view shows the task table (where rows pasted from a spreadsheet go).
+    pub fn shows_task_table(self) -> bool {
+        matches!(self, ViewKind::Gantt | ViewKind::TrackingGantt | ViewKind::MultipleBaselines)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             ViewKind::Gantt => "Gantt Chart",

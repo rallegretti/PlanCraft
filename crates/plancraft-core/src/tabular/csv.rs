@@ -53,11 +53,14 @@ fn separator(text: &str) -> (char, &str) {
 /// Reads CSV text into a grid: the first row with any text holds the column headings.
 pub fn read(text: &str, limits: &mut Limits) -> Grid {
     let (sep, body) = separator(text);
-    Grid::from_rows(rows(body, sep, limits))
+    Grid::from_rows(rows(body, sep, false, limits))
 }
 
-/// Reads text with a known separator into rows (rows without any text left out).
-pub(super) fn rows(body: &str, sep: char, limits: &mut Limits) -> Vec<Vec<String>> {
+/// Reads text with a known separator into rows (rows without any text left out). With `strict`
+/// (text pasted from a spreadsheet, which quotes only cells holding a tab, a line break or a
+/// quote), a quote opens a quoted cell only when it closes as a spreadsheet writes it; otherwise
+/// it is part of the cell (`"Go live" party`, or `"Draft` without a closing quote).
+pub(super) fn rows(body: &str, sep: char, strict: bool, limits: &mut Limits) -> Vec<Vec<String>> {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut row: Vec<String> = Vec::new();
     let mut cell = String::new();
@@ -94,6 +97,8 @@ pub(super) fn rows(body: &str, sep: char, limits: &mut Limits) -> Vec<Vec<String
         true
     };
     let mut full = false;
+    // A quote found not to close before the end: no quote after it closes either.
+    let mut unclosed = false;
     while let Some(c) = chars.next() {
         if quoted {
             if c == '"' {
@@ -109,7 +114,14 @@ pub(super) fn rows(body: &str, sep: char, limits: &mut Limits) -> Vec<Vec<String
             continue;
         }
         match c {
-            '"' if cell.trim().is_empty() => {
+            '"' if cell.trim().is_empty()
+                && (!strict
+                    || (!unclosed
+                        && closes(chars.clone(), sep).unwrap_or_else(|| {
+                            unclosed = true;
+                            false
+                        }))) =>
+            {
                 // A quote opens a quoted cell only at its start (spaces before it are dropped).
                 cell.clear();
                 quoted = true;
@@ -134,6 +146,24 @@ pub(super) fn rows(body: &str, sep: char, limits: &mut Limits) -> Vec<Vec<String
         end_row(&mut rows, &mut row, limits);
     }
     rows
+}
+
+/// Whether a quote opening a cell closes as a spreadsheet writes it: with a quote followed by the
+/// separator, a line break or the end of the text (two quotes stand for one); `None` when the text
+/// ends first.
+fn closes(mut rest: std::iter::Peekable<std::str::Chars<'_>>, sep: char) -> Option<bool> {
+    while let Some(c) = rest.next() {
+        if c == '"' {
+            match rest.peek() {
+                Some('"') => {
+                    rest.next();
+                }
+                None => return Some(true),
+                Some(&n) => return Some(n == sep || n == '\n' || n == '\r'),
+            }
+        }
+    }
+    None
 }
 
 /// A cell PlanCraft's own export guarded against running as a formula (an apostrophe in front of

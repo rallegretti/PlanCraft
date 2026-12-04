@@ -64,6 +64,12 @@ pub struct PlanCraftApp {
     /// The text the last Copy or Cut put on the system clipboard: pasting that text back pastes
     /// the copied tasks themselves (`UiState::clipboard`), anything else is pasted as rows.
     clip_text: Option<String>,
+    /// The copied tasks' names, a line each: what pasting PlanCraft's own copy into a text field
+    /// gives (a name, not the whole table).
+    clip_names: Option<String>,
+    /// The frame in which the menu or toolbar asked the system for the clipboard's text: when
+    /// none comes (the clipboard holds none), PlanCraft's own copy is pasted, or that is said.
+    paste_pending: Option<u64>,
     /// Changes to the open plans' files on disk, found by a background thread.
     disk: crate::disk_watch::DiskWatch,
     /// Plans whose file changed on disk in a way that needs the user (unsaved changes, a file
@@ -419,11 +425,37 @@ fn copy_table(p: &Project, table: crate::columns::TaskTable, rows: &[usize]) -> 
         }
         for f in &shown {
             let cell = f.cell(p, i, &ctx);
-            row.push(cell.edit_text.filter(|e| iso(e)).unwrap_or(cell.text));
+            let text = cell.edit_text.filter(|e| iso(e)).unwrap_or(cell.text);
+            // A WBS code like 1.10 would become the number 1.1 (or a date) in a spreadsheet; an
+            // apostrophe keeps it text there.
+            let wbs = *f == Field::Builtin(TaskCol::Wbs) && text.chars().all(|c| c.is_ascii_digit() || c == '.') && !text.is_empty();
+            row.push(if wbs { format!("'{text}") } else { text });
         }
         table_rows.push(row);
     }
     plancraft_core::tabular::to_tsv(&table_rows)
+}
+
+/// The order the system writes dates in (`03/04/2027`: March 4 or 3 April), from its locale.
+fn system_date_order() -> plancraft_core::tabular::DateOrder {
+    sys_locale::get_locale().map_or(plancraft_core::tabular::DateOrder::MonthFirst, |l| date_order_for_locale(&l))
+}
+
+/// The date order a locale (`en-US`, `en_GB.UTF-8`, `de`, `zh-Hans-CN`) writes: month first in the
+/// United States and the places that follow it, and for English without a region; day first
+/// elsewhere.
+fn date_order_for_locale(locale: &str) -> plancraft_core::tabular::DateOrder {
+    use plancraft_core::tabular::DateOrder;
+    let base = locale.split(['.', '@']).next().unwrap_or("");
+    let mut parts = base.split(['-', '_']);
+    let language = parts.next().unwrap_or("").to_ascii_lowercase();
+    let region = parts.find(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_alphabetic())).map(|r| r.to_ascii_uppercase());
+    match region.as_deref() {
+        Some("US" | "PH" | "FM" | "MH" | "PW" | "GU" | "AS" | "MP" | "PR" | "VI" | "UM" | "BZ") => DateOrder::MonthFirst,
+        Some(_) => DateOrder::DayFirst,
+        None if matches!(language.as_str(), "en" | "c" | "posix" | "") => DateOrder::MonthFirst,
+        None => DateOrder::DayFirst,
+    }
 }
 
 /// What the columns of pasted rows without headings hold: the shown table's columns from Task
@@ -609,6 +641,8 @@ impl PlanCraftApp {
             refresh_links: None,
             clip_source: None,
             clip_text: None,
+            clip_names: None,
+            paste_pending: None,
             disk: Default::default(),
             disk_bars: HashMap::new(),
             disk_action: None,
@@ -727,6 +761,22 @@ impl PlanCraftApp {
         // The desktop backend turns Ctrl+C/X/V into clipboard events rather than key presses, so
         // outside a text field they are task clipboard commands. (Paste only arrives when the
         // system clipboard holds text; Copy and Cut put the copied rows there as a table.)
+        if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))) {
+            self.paste_pending = None;
+        }
+        // PlanCraft's own copy pasted into a text field (Find, a cell being edited): the task
+        // names, as before Copy wrote a table.
+        if typing && let (Some(ours), Some(names)) = (self.clip_text.as_deref(), self.clip_names.as_deref()) {
+            ctx.input_mut(|i| {
+                for e in &mut i.events {
+                    if let egui::Event::Paste(text) = e
+                        && same_clipboard_text(ours, text)
+                    {
+                        *text = names.to_string();
+                    }
+                }
+            });
+        }
         if !typing && !covered {
             ctx.input_mut(|i| {
                 i.events.retain(|e| {
@@ -740,6 +790,21 @@ impl PlanCraftApp {
                     false
                 });
             });
+        }
+        // The menu or toolbar asked for the clipboard's text and none came in the next frame:
+        // the clipboard holds none (an image, say). Paste PlanCraft's own copy, as Paste did
+        // before it pasted rows, or say there is nothing.
+        if let Some(asked) = self.paste_pending {
+            if ctx.cumulative_frame_nr() > asked.saturating_add(1) {
+                self.paste_pending = None;
+                match (&self.clip_text, self.st.clipboard.is_empty()) {
+                    (Some(text), false) if !covered => out.push(Command::PasteText(text.clone())),
+                    _ if covered => {}
+                    _ => self.st.toast(ToastKind::Info, "The clipboard holds nothing PlanCraft can paste."),
+                }
+            } else {
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -1749,6 +1814,7 @@ impl PlanCraftApp {
                     let text = copy_table(&doc.project, st.table, &rows);
                     ctx.copy_text(text.clone());
                     self.clip_text = Some(text);
+                    self.clip_names = Some(copied.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join("\n"));
                     self.clip_source = Some(ClipSource::capture(&doc.project, &copied));
                     st.clipboard = copied;
                     if cmd == Command::Cut {
@@ -1758,13 +1824,26 @@ impl PlanCraftApp {
                     }
                 }
             }
-            // The clipboard's text comes back as `PasteText` (when it holds any).
-            Command::Paste => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
+            // The clipboard's text comes back as `PasteText` (when it holds any; see `paste_pending`).
+            Command::Paste => {
+                self.paste_pending = Some(ctx.cumulative_frame_nr());
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                ctx.request_repaint();
+            }
             Command::PasteText(text) => {
                 let ours = self.clip_text.as_deref().is_some_and(|c| same_clipboard_text(c, &text));
                 if !ours || st.clipboard.is_empty() {
+                    // Rows go into the task table: elsewhere (the Resource Sheet, say) they
+                    // would become tasks no one sees being made.
+                    if !st.view.shows_task_table() {
+                        return st.toast(
+                            ToastKind::Info,
+                            "To paste rows as tasks, switch to a view with the task table, such as the Gantt Chart.",
+                        );
+                    }
                     let at = first_sel_index.unwrap_or(doc.project.tasks.len());
-                    let pasted = match plancraft_core::tabular::read_pasted(&text, &paste_columns(&doc.project, st.table)) {
+                    let columns = paste_columns(&doc.project, st.table);
+                    let pasted = match plancraft_core::tabular::read_pasted(&text, &columns, system_date_order()) {
                         Ok(pasted) => pasted,
                         Err(e) => return st.toast(ToastKind::Warning, format!("Nothing was pasted: {e}.")),
                     };
@@ -1773,7 +1852,8 @@ impl PlanCraftApp {
                             st.sel.tasks = ids.into_iter().collect();
                             st.toast(ToastKind::Info, note);
                         }
-                        Err(e) => st.toast(ToastKind::Warning, e.to_string()),
+                        Err(PlanError::Invalid(e)) => st.toast(ToastKind::Warning, format!("Nothing was pasted: {e}.")),
+                        Err(e) => st.toast(ToastKind::Warning, format!("Nothing was pasted: {e}")),
                     }
                 } else {
                     let clip = st.clipboard.clone();
@@ -6302,6 +6382,124 @@ mod ui_tests {
             let toast = h.state().st.toasts.last().map(|t| t.text.clone()).unwrap_or_default();
             assert!(!toast.contains("internal error"), "{toast}");
         }
+    }
+
+    /// Review: Copy wrote a table, so pasting it into Find (or a cell being edited) gave the
+    /// whole table instead of the task's name.
+    #[test]
+    fn pasting_the_copy_into_a_text_field_pastes_the_names() {
+        let mut h = harness();
+        let ctx = h.ctx.clone();
+        let (id, name) = {
+            let ws = h.state().ws.lock().unwrap();
+            let t = &ws.active_doc().unwrap().project.tasks[2];
+            (t.id, t.name.clone())
+        };
+        h.state_mut().st.sel.select_task(id);
+        h.state_mut().exec(&ctx, Command::Copy);
+        let copied = h.state().clip_text.clone().unwrap();
+        assert!(copied.contains('\t'));
+        h.state_mut().exec(&ctx, Command::Find(false));
+        h.run_steps(3);
+        assert!(h.ctx.text_edit_focused(), "the Find field has focus");
+        let n = tasks(&h).len();
+        h.event(egui::Event::Paste(copied.replace('\n', "\r\n")));
+        h.run_steps(2);
+        assert_eq!(h.state().dialogs.find.as_ref().unwrap().dialog.find, name);
+        assert_eq!(tasks(&h).len(), n, "nothing pasted into the plan");
+    }
+
+    /// Review: Ctrl+V made tasks in the Resource Sheet, where no one sees them.
+    #[test]
+    fn rows_paste_only_into_a_view_with_the_task_table() {
+        let mut h = harness();
+        let ctx = h.ctx.clone();
+        let n = tasks(&h).len();
+        h.state_mut().st.view = ViewKind::ResourceSheet;
+        h.state_mut().exec(&ctx, Command::PasteText("Ana\nBen\n".into()));
+        h.run_steps(1);
+        assert_eq!(tasks(&h).len(), n);
+        assert!(h.state().st.toasts.last().unwrap().text.contains("task table"));
+        // PlanCraft's own copy pastes in any view, as before.
+        let id = leaf(&h, 2);
+        h.state_mut().st.sel.select_task(id);
+        h.state_mut().exec(&ctx, Command::Copy);
+        paste_copy(&mut h);
+        h.run_steps(1);
+        assert_eq!(tasks(&h).len(), n + 1);
+        for view in [ViewKind::Gantt, ViewKind::TrackingGantt, ViewKind::MultipleBaselines] {
+            h.state_mut().st.view = view;
+            h.state_mut().st.sel = Default::default();
+            let before = tasks(&h).len();
+            h.state_mut().exec(&ctx, Command::PasteText("Row from a sheet\n".into()));
+            h.run_steps(1);
+            assert_eq!(tasks(&h).len(), before + 1, "{view:?}");
+        }
+    }
+
+    /// Review: with no text on the clipboard (an image, say) the Paste button did nothing; it
+    /// pasted PlanCraft's own copy before.
+    #[test]
+    fn the_paste_button_without_text_on_the_clipboard_pastes_the_copy_or_says_so() {
+        let mut h = harness();
+        let ctx = h.ctx.clone();
+        let n = tasks(&h).len();
+        // Nothing copied: it says so. (The test backend answers no RequestPaste, like a clipboard
+        // without text.)
+        h.state_mut().exec(&ctx, Command::Paste);
+        h.run_steps(3);
+        assert_eq!(tasks(&h).len(), n);
+        assert!(h.state().st.toasts.last().unwrap().text.contains("nothing PlanCraft can paste"));
+        let id = leaf(&h, 2);
+        h.state_mut().st.sel.select_task(id);
+        h.state_mut().exec(&ctx, Command::Copy);
+        h.state_mut().exec(&ctx, Command::Paste);
+        h.run_steps(3);
+        assert_eq!(tasks(&h).len(), n + 1, "the copy is pasted");
+        // Text arriving in time is pasted, once.
+        h.state_mut().st.sel = Default::default();
+        h.state_mut().exec(&ctx, Command::Paste);
+        h.event(egui::Event::Paste("From the clipboard".into()));
+        h.run_steps(4);
+        assert_eq!(tasks(&h).len(), n + 2);
+        assert_eq!(tasks(&h).last().map(String::as_str), Some("From the clipboard"));
+    }
+
+    #[test]
+    fn dates_follow_the_systems_locale() {
+        use plancraft_core::tabular::DateOrder::{DayFirst, MonthFirst};
+        for (locale, order) in [
+            ("en-US", MonthFirst),
+            ("en_US.UTF-8", MonthFirst),
+            ("en", MonthFirst),
+            ("C", MonthFirst),
+            ("en-GB", DayFirst),
+            ("en_AU.UTF-8", DayFirst),
+            ("de-DE", DayFirst),
+            ("de", DayFirst),
+            ("fr_CA", DayFirst),
+            ("zh-Hans-CN", DayFirst),
+            ("es-US", MonthFirst),
+            ("fil-PH", MonthFirst),
+            ("", MonthFirst),
+        ] {
+            assert_eq!(date_order_for_locale(locale), order, "{locale}");
+        }
+    }
+
+    /// Review: a WBS code like 1.10 became the number 1.1 in a spreadsheet.
+    #[test]
+    fn copied_wbs_codes_stay_text_in_a_spreadsheet() {
+        let mut h = harness();
+        let ctx = h.ctx.clone();
+        h.state_mut().st.table = crate::columns::TaskTable::Summary;
+        let id = leaf(&h, 2);
+        h.state_mut().st.sel.select_task(id);
+        h.state_mut().exec(&ctx, Command::Copy);
+        let text = h.state().clip_text.clone().unwrap();
+        let row = text.lines().nth(1).unwrap();
+        let wbs = row.split('\t').nth(1).unwrap();
+        assert!(wbs.starts_with('\'') && wbs.contains('.'), "{row}");
     }
 
     #[test]
