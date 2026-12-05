@@ -116,6 +116,10 @@ If it reports that FUSE is missing or it can't mount the AppImage, start it with
 
 To remove it later, run `install.sh --uninstall` from the same folder.
 
+### Running PlanCraft Server in Docker
+
+To share plans for live co-editing from a machine with no desktop, run PlanCraft Server as a container. [docker/INSTALL.md](docker/INSTALL.md) has the steps; use the version that matches your desktop app.
+
 ### Updating to a new version
 
 Download the new version and replace the old one the same way: extract the new zip over the old folder on Windows, drag the new app into Applications on a Mac and choose **Replace**, or swap in the new AppImage (or run the new `install.sh`) on Linux. Your plans and settings are kept.
