@@ -41,5 +41,4 @@ VOLUME ["/plans", "/config"]
 EXPOSE 47340/tcp
 ENTRYPOINT ["docker-entrypoint.sh"]
 # --no-announce: mDNS doesn't cross Docker's default network, so people type the address.
-# --background: also writes background.json (version, fingerprint) and server.log into /config.
-CMD ["/plans", "--config", "/config", "--no-announce", "--background"]
+CMD ["/plans", "--config", "/config", "--no-announce"]
