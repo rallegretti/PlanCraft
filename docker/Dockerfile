@@ -13,12 +13,11 @@ ARG PLANCRAFT_VERSION=dev
 FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY . .
-# rust-toolchain.toml asks for the "stable" channel; use the stable compiler already in this
-# image instead of downloading another (this only touches the build container's copy).
+# rust-toolchain.toml is not copied (see Dockerfile.dockerignore): the stable compiler already in
+# this image is used instead of downloading another.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    rm -f rust-toolchain.toml \
- && cargo build --release --locked -p plancraft-server \
+    cargo build --release --locked -p plancraft-server \
  && strip target/release/plancraft-server \
  && cp target/release/plancraft-server /plancraft-server
 
