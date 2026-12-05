@@ -25,7 +25,7 @@ Then, in the PlanCraft desktop app: **File > Open from Server**, enter `THIS-MAC
 The same thing without Compose:
 
 ```
-docker run -d --name plancraft --restart unless-stopped --init \
+docker run -d --name plancraft --hostname plancraft --restart unless-stopped --init \
   -p 47340:47340 \
   -v plancraft-plans:/plans -v plancraft-config:/config \
   -v "$PWD/admin-password.txt":/run/secrets/admin-password:ro \
@@ -40,6 +40,8 @@ To create the first admin yourself instead, with no password in a file or variab
 ```
 docker run --rm -it -v plancraft-config:/config ghcr.io/rallegretti/plancraft-server:latest user add NAME --role admin --config /config
 ```
+
+`--hostname plancraft` gives the container a fixed name instead of a random id that changes every time it is recreated; the server shows its host name in PlanCraft and writes it in its plan lock files. Compose sets the same name.
 
 Compose and `docker run` use the same volume names, so you can switch between them without losing anything.
 

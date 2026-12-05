@@ -15,6 +15,7 @@ services:
   plancraft:
     image: ghcr.io/rallegretti/plancraft-server:${PLANCRAFT_VERSION:-latest}
     container_name: plancraft
+    hostname: plancraft     # a fixed name, not the container's random id, so it stays the same after an update
     restart: unless-stopped
     ports:
       - "${SERVER_PORT:-47340}:47340"
