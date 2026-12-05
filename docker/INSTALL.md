@@ -36,6 +36,8 @@ The same thing without Compose:
 
 ```
 docker run -d --name plancraft --hostname plancraft --restart unless-stopped --init \
+  --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+  --log-opt max-size=10m --log-opt max-file=3 \
   -p 47340:47340 \
   -v plancraft-plans:/plans -v plancraft-config:/config \
   -v "$PWD/admin-password.txt":/run/secrets/admin-password:ro \
@@ -51,7 +53,7 @@ To create the first admin yourself instead, with no password in a file or variab
 docker run --rm -it -v plancraft-config:/config ghcr.io/rallegretti/plancraft-server:v0.11.1 user add NAME --role admin --config /config
 ```
 
-`--hostname plancraft` gives the container a fixed name instead of a random id that changes every time it is recreated; the server shows its host name in PlanCraft and writes it in its plan lock files. Compose sets the same name.
+The `--read-only` to `--log-opt` lines are hardening, and `compose.yaml` has the same: the server's root file system is read-only (it writes only to the two volumes and a temporary `/tmp`), it has no Linux capabilities and can't gain any, and its log is capped at three files of 10 MB. `--hostname plancraft` gives the container a fixed name instead of a random id that changes every time it is recreated; the server shows its host name in PlanCraft and writes it in its plan lock files. Compose sets the same name.
 
 Compose and `docker run` use the same volume names, so you can switch between them without losing anything.
 

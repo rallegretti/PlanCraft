@@ -27,6 +27,16 @@ services:
       - config:/config
     init: true              # passes docker's stop signal on, so every plan is saved
     stop_grace_period: 30s
+    # Hardening: the server only writes to its two volumes, and needs no privileges.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
 
 # Fixed names, so `docker run` (docker/INSTALL.md) and compose use the same data.
 volumes:
