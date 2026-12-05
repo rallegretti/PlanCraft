@@ -75,12 +75,16 @@ With no password given and no users yet, the container prints how to add an admi
 
 ## Users
 
-Three roles, the same as PlanCraft's:
+Four roles, the same as PlanCraft's:
 
-| viewer | opens plans read-only |
+| Role | Can |
 |---|---|
-| editor | also changes plans |
-| admin | everything, and adds, changes and removes users |
+| none | see nothing: the plan isn't listed and can't be opened |
+| viewer | open plans and watch changes live, read-only |
+| editor | also change plans |
+| admin | do what an editor does; people are managed on the server with the commands below, whatever anyone's role |
+
+A role applies to every plan, or to one plan with `--plan`, which overrides it for that plan. So `none` as the base role plus `editor` for one plan gives someone access to just that plan. Plan names in `--plan` are matched ignoring upper and lower case, and the rule follows the file name: if the plan file is renamed, the rule no longer applies to it.
 
 Manage people from the command line:
 
@@ -115,15 +119,36 @@ Download the new release's `compose.yaml` (the new version in the address, as in
 docker compose pull && docker compose up -d
 ```
 
-With `docker run`: pull the new version, then stop and remove the old container and run the `docker run` command again with the new version in the image name. Your data is in the volumes and stays.
+With `docker run`: pull the new version, stop the old container, remove it and run the `docker run` command again with the new version in the image name. Stop first and let it finish: stopping saves every plan, and `docker rm -f` would kill the server without that.
+
+```
+docker pull ghcr.io/rallegretti/plancraft-server:NEW-VERSION
+docker stop plancraft
+docker rm plancraft
+``` Your data is in the volumes and stays.
+
+## Key fingerprint
+
+Everyone who connects for the first time should check the server's key fingerprint against the real one. Read it with either of these:
+
+```
+docker logs plancraft
+docker exec plancraft plancraft-server fingerprint --config /config
+```
+
+The first shows it in the startup lines. The second works any time, without a restart.
 
 ## Backups
 
 Everything lives in two volumes. `plancraft-config` holds the server's key and users: lose the key and every PlanCraft app warns that the server looks different. Never share it.
 
+Stop the server first. A running server is still writing journals, and a copy taken mid-write can be unusable. Stopping saves every plan.
+
 ```
+docker stop plancraft
 docker run --rm -v plancraft-plans:/plans -v plancraft-config:/config \
   -v "$PWD":/backup debian:bookworm-slim tar czf /backup/plancraft-backup.tgz /plans /config
+docker start plancraft
 ```
 
 ## Using folders instead of volumes
@@ -140,7 +165,7 @@ To keep the data in folders you choose, replace each volume with a folder path (
 | Symptom | Cause and fix |
 |---|---|
 | `port is already allocated` | Something else uses the port . Change `SERVER_PORT`. |
-| Server log: `nobody can sign in yet` | The config volume has no users and no first-admin password was given. Add one with `docker exec -it plancraft plancraft-server user add admin --role admin --config /config`. |
+| `Nobody can sign in yet` in `docker logs plancraft` | The config volume has no users and no first-admin password was given, so the container exited. Add an admin with `docker run --rm -it -v plancraft-config:/config ghcr.io/rallegretti/plancraft-server:v0.11.1 user add NAME --role admin --config /config` (your version in place of `v0.11.1`), then start the container again. |
 | `Permission denied` in a log | Folders instead of volumes: `chown -R 1000:1000` them, and add `:z` (lowercase) on SELinux systems. |
 | Portainer re-pull fails | You built the image yourself (`plancraft-server:local`); re-pull only works for the ghcr.io images. |
 
