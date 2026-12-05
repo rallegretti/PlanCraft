@@ -6,17 +6,27 @@ You need Docker on a Linux machine (Intel/AMD). Everything below runs on that ma
 
 ## Quick start: Docker Compose (recommended)
 
+Use your desktop app's version in place of `v0.11.1` below. There is no `latest`: you always choose the version.
+
 ```
 mkdir plancraft && cd plancraft
-curl -O https://raw.githubusercontent.com/rallegretti/PlanCraft/main/docker/compose.yaml
+curl -O https://raw.githubusercontent.com/rallegretti/PlanCraft/v0.11.1/docker/compose.yaml
+```
+
+Create a file named `.env` beside `compose.yaml` with the version and a password for the first admin (at least 8 characters; there is no default password):
+
+```
+PLANCRAFT_VERSION=v0.11.1
+ADMIN_PASSWORD=choose-a-long-password
+```
+
+Then start it:
+
+```
 docker compose up -d
 ```
 
-The first start needs a password for the first admin, at least 8 characters. There is no default password. Put it in a file named `.env` beside `compose.yaml` first (see [Settings](#settings)):
-
-```
-ADMIN_PASSWORD=choose-a-long-password
-```
+**Download `compose.yaml` from the release (the `v0.11.1` in the address), not from `main`.** The desktop app and the server must speak the same protocol version, and `main` can be ahead of the release you have installed. The file from your release names an image of the same release.
 
 Then, in the PlanCraft desktop app: **File > Open from Server**, enter `THIS-MACHINE:47340`, sign in as admin with the password you set. Check the key fingerprint matches the one in `docker logs plancraft`.
 
@@ -30,7 +40,7 @@ docker run -d --name plancraft --hostname plancraft --restart unless-stopped --i
   -v plancraft-plans:/plans -v plancraft-config:/config \
   -v "$PWD/admin-password.txt":/run/secrets/admin-password:ro \
   -e PLANCRAFT_ADMIN_PASSWORD_FILE=/run/secrets/admin-password \
-  ghcr.io/rallegretti/plancraft-server:latest
+  ghcr.io/rallegretti/plancraft-server:v0.11.1
 ```
 
 `admin-password.txt` is a file holding the first admin's password (8 or more characters) on one line. Prefer a file to `-e PLANCRAFT_ADMIN_PASSWORD=...`: an environment variable shows up in `docker inspect`. The server never sees either one; the container's startup script reads it, creates the admin and unsets it.
@@ -38,7 +48,7 @@ docker run -d --name plancraft --hostname plancraft --restart unless-stopped --i
 To create the first admin yourself instead, with no password in a file or variable, leave those out and run once before starting:
 
 ```
-docker run --rm -it -v plancraft-config:/config ghcr.io/rallegretti/plancraft-server:latest user add NAME --role admin --config /config
+docker run --rm -it -v plancraft-config:/config ghcr.io/rallegretti/plancraft-server:v0.11.1 user add NAME --role admin --config /config
 ```
 
 `--hostname plancraft` gives the container a fixed name instead of a random id that changes every time it is recreated; the server shows its host name in PlanCraft and writes it in its plan lock files. Compose sets the same name.
@@ -47,7 +57,7 @@ Compose and `docker run` use the same volume names, so you can switch between th
 
 ## Quick start: Portainer
 
-**Stacks > Add stack > Web editor**, paste the contents of [`compose.yaml`](compose.yaml), **Deploy the stack**. Then connect as above. To update later: open the stack, **Update the stack** with **Re-pull image** on.
+**Stacks > Add stack > Web editor**, paste the contents of [`compose.yaml`](compose.yaml), **Deploy the stack**. In the **Environment variables** section add `PLANCRAFT_VERSION` (for example `v0.11.1`) and `ADMIN_PASSWORD`. Paste the `compose.yaml` of your release (see above), not the one on `main`. Then connect as above. To update later: change `PLANCRAFT_VERSION` and paste the new release's `compose.yaml`, then **Update the stack**.
 
 ## Settings
 
@@ -55,7 +65,7 @@ All optional. With Compose, put them in a file named `.env` next to `compose.yam
 
 | Setting (.env) | `docker run` | Default | What it does |
 |---|---|---|---|
-| `PLANCRAFT_VERSION` | image tag | `latest` | Pin a release, for example `v0.11.1`. Keep it the same as the desktop app everyone uses. |
+| `PLANCRAFT_VERSION` | image tag | required | The release to run, for example `v0.11.1`. Must match the desktop app everyone uses: the protocol versions have to match. |
 | `ADMIN_USER` | `PLANCRAFT_ADMIN_USER` | `admin` | First admin's name. **Very first start only.** |
 | `ADMIN_PASSWORD` | `PLANCRAFT_ADMIN_PASSWORD` | none | First admin's password, 8 or more characters. **Very first start only**; changing it later does nothing. |
 | (see below) | `PLANCRAFT_ADMIN_PASSWORD_FILE` | none | Path inside the container of a file holding that password. Preferred; wins if both are set. |
@@ -97,13 +107,15 @@ After adding a plan, close your own copy and work from the server's. There's no 
 
 ## Updating
 
-PlanCraft Server and the desktop app should be the same version.
+PlanCraft Server and the desktop app must be the same version, so update both together.
+
+Download the new release's `compose.yaml` (the new version in the address, as in the quick start), set `PLANCRAFT_VERSION` in `.env` to the same version, then:
 
 ```
 docker compose pull && docker compose up -d
 ```
 
-With `docker run`: `docker pull` the image, then `docker rm -f plancraft` and run the `docker run` command again. Your data is in the volumes and stays.
+With `docker run`: pull the new version, then stop and remove the old container and run the `docker run` command again with the new version in the image name. Your data is in the volumes and stays.
 
 ## Backups
 

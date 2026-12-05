@@ -1,10 +1,10 @@
 # PlanCraft Server, from ghcr.io.
 #
-#   curl -O https://raw.githubusercontent.com/rallegretti/PlanCraft/main/docker/compose.yaml
-#   docker compose up -d
+#   curl -O https://raw.githubusercontent.com/rallegretti/PlanCraft/v0.11.1/docker/compose.yaml
+#   (use your desktop app's version in that address, not main; see docker/INSTALL.md)
 #
-# Optional settings go in a .env file beside this one (see docker/INSTALL.md), for example:
-#   PLANCRAFT_VERSION=v0.11.1   pin a release instead of latest; match your desktop app
+# Put your settings in a .env file beside this one, then `docker compose up -d`:
+#   PLANCRAFT_VERSION=v0.11.1   required: the image version, the same as your desktop app
 #   ADMIN_USER / ADMIN_PASSWORD first admin, very first start only (no default password;
 #                               without one, add the admin by hand, see docker/INSTALL.md)
 #   SERVER_PORT                 port on this machine (default 47340)
@@ -13,7 +13,7 @@ name: plancraft
 
 services:
   plancraft:
-    image: ghcr.io/rallegretti/plancraft-server:${PLANCRAFT_VERSION:-latest}
+    image: ghcr.io/rallegretti/plancraft-server:${PLANCRAFT_VERSION:?set PLANCRAFT_VERSION in .env to your desktop app's version, e.g. v0.11.1}
     container_name: plancraft
     hostname: plancraft     # a fixed name, not the container's random id, so it stays the same after an update
     restart: unless-stopped

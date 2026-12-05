@@ -13,7 +13,7 @@ Everything here runs on your own machine with Docker. No GitHub Actions, no clou
 | `docker-entrypoint.sh` | Creates the first admin (`admin` / `plancraft` unless set) when the config has no users, because plancraft-server refuses to start with nobody able to sign in. Then `exec plancraft-server "$@"`. |
 | `compose.yaml` | What users download and run. Pulls from ghcr.io, uses named volumes. |
 | `compose.build.yaml` | Override that builds from the checkout instead, for testing. |
-| `publish.sh` | Builds the image for a release, tags `vX.Y.Z` and `latest`, pushes. |
+| `publish.sh` | Builds the image for a release, tags `vX.Y.Z`, pushes. |
 | `INSTALL.md` | User instructions. |
 
 The image runs as uid/gid 1000.
@@ -50,7 +50,7 @@ After the release is tagged and checked out:
 sh docker/publish.sh v0.11.1
 ```
 
-It checks that `Cargo.toml` says the same version, builds the image, tags it `v0.11.1` and `latest`, and pushes both tags to `ghcr.io/rallegretti/plancraft-server`. `PUSH=0 sh docker/publish.sh v0.11.1` builds and tags without pushing.
+It checks that `Cargo.toml` says the same version, builds the image, tags it `v0.11.1`, and pushes it to `ghcr.io/rallegretti/plancraft-server`. `PUSH=0 sh docker/publish.sh v0.11.1` builds and tags without pushing.
 
 **First publish only:** new packages start private, which would make every user log in to pull. On GitHub: your profile > **Packages** > `plancraft-server` > **Package settings** > **Change visibility** > Public. The `org.opencontainers.image.source` label links each package to this repository, so they show on its page.
 
