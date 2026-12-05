@@ -1,14 +1,12 @@
-# PlanCraft Server plus its status page, from ghcr.io.
+# PlanCraft Server, from ghcr.io.
 #
 #   curl -O https://raw.githubusercontent.com/rallegretti/PlanCraft/main/docker/compose.yaml
 #   docker compose up -d
 #
-# Then sign in at https://THIS-MACHINE:8443 as admin / plancraft and change the password.
 # Optional settings go in a .env file beside this one (see docker/INSTALL.md), for example:
 #   PLANCRAFT_VERSION=v0.11.1   pin a release instead of latest; match your desktop app
 #   ADMIN_USER / ADMIN_PASSWORD first admin, used on the very first start only
-#   SERVER_PORT / STATUS_PORT   ports on this machine (defaults 47340 and 8443)
-#   STATUS_HOSTNAMES            names/addresses for the self-signed certificate
+#   SERVER_PORT                 port on this machine (default 47340)
 
 name: plancraft
 
@@ -28,26 +26,7 @@ services:
     init: true              # passes docker's stop signal on, so every plan is saved
     stop_grace_period: 30s
 
-  status:
-    image: ghcr.io/rallegretti/plancraft-status:${PLANCRAFT_VERSION:-latest}
-    container_name: plancraft-status
-    restart: unless-stopped
-    depends_on: [plancraft]
-    ports:
-      - "${STATUS_PORT:-8443}:8443"
-    environment:
-      PLANCRAFT_HOST: plancraft
-      STATUS_HOSTNAMES: ${STATUS_HOSTNAMES:-localhost}
-      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-50}
-    volumes:
-      - plans:/plans        # lists plans; editors and admins add new ones (never replace)
-      - config:/config      # users, server status and log; accounts change via plancraft-server
-      - library:/library    # shared reference files
-      - certs:/certs        # cert.pem + key.pem; self-signed pair made if missing
-
 # Fixed names, so `docker run` (docker/INSTALL.md) and compose use the same data.
 volumes:
   plans:   { name: plancraft-plans }
   config:  { name: plancraft-config }
-  library: { name: plancraft-library }
-  certs:   { name: plancraft-certs }

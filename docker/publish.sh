@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds both PlanCraft container images on this machine and pushes them to ghcr.io.
+# Builds the PlanCraft container image on this machine and pushes them to ghcr.io.
 #
 #   sh docker/publish.sh v0.11.1          build, tag VERSION and latest, push
 #   PUSH=0 sh docker/publish.sh v0.11.1   build and tag only (to test locally)
@@ -22,7 +22,7 @@ if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
   echo "Warning: uncommitted changes; the images will include them." >&2
 fi
 
-for target in server status; do
+for target in server; do
   image="$REGISTRY/plancraft-$target"
   echo "== Building $image:$VERSION"
   docker build -f docker/Dockerfile --target "$target" \
@@ -31,7 +31,7 @@ for target in server status; do
 done
 
 if [ "$PUSH" = "1" ]; then
-  for target in server status; do
+  for target in server; do
     image="$REGISTRY/plancraft-$target"
     docker push "$image:$VERSION"
     docker push "$image:latest"
