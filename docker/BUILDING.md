@@ -10,9 +10,9 @@ Everything here runs on your own machine with Docker. No GitHub Actions, no clou
 |---|---|
 | `Dockerfile` | The `server` target: plancraft-server built from this checkout, on Debian slim. |
 | `Dockerfile.dockerignore` | Keeps `target/`, `.git`, `dist/` out of the build context. |
-| `docker-entrypoint.sh` | Creates the first admin (`admin` / `plancraft` unless set) when the config has no users, because plancraft-server refuses to start with nobody able to sign in. Then `exec plancraft-server "$@"`. |
+| `docker-entrypoint.sh` | Creates the first admin when the config has no users, from `PLANCRAFT_ADMIN_PASSWORD_FILE` or `PLANCRAFT_ADMIN_PASSWORD` (no default password; without one it prints how to add an admin and exits), because plancraft-server refuses to start with nobody able to sign in. Then `exec plancraft-server "$@"`. |
 | `compose.yaml` | What users download and run. Pulls from ghcr.io, uses named volumes. |
-| `compose.build.yaml` | Override that builds from the checkout instead, for testing. |
+| `compose.build.yaml` | Override that builds from the checkout and runs it as a separate test install (own project name, port and volumes). |
 | `publish.sh` | Builds the image for a release, tags `vX.Y.Z`, pushes. |
 | `INSTALL.md` | User instructions. |
 
@@ -20,18 +20,23 @@ The image runs as uid/gid 1000.
 
 ## Test a build locally
 
+`compose.build.yaml` makes a separate test install: project `plancraft-test`, container `plancraft-test`, port 47341 and volumes `plancraft-test-plans` and `plancraft-test-config`. None of those is used by a real install (`compose.yaml` uses project `plancraft`, container `plancraft` and volumes `plancraft-plans` and `plancraft-config`), so `down -v` here can never remove real data. Always give both files; `compose.yaml` alone is the real install.
+
 From the repository root:
 
 ```
+export PLANCRAFT_VERSION=test ADMIN_PASSWORD=choose-one-here
 docker compose -f docker/compose.yaml -f docker/compose.build.yaml up -d --build
-docker compose -f docker/compose.yaml logs plancraft
+docker logs plancraft-test
 ```
 
-The first build takes a few minutes (Rust compile); later ones reuse the cargo cache. Connect PlanCraft to `localhost:47340`. Clean up, data included:
+The first build takes a few minutes (Rust compile); later ones reuse the cargo cache. Connect PlanCraft to `localhost:47341`. Clean up, test data included:
 
 ```
-docker compose -f docker/compose.yaml down -v
+docker compose -f docker/compose.yaml -f docker/compose.build.yaml down -v
 ```
+
+Before `down -v` on any other project, check what it will remove with `docker compose ... config | grep name:`.
 
 ## One-time setup for publishing
 
