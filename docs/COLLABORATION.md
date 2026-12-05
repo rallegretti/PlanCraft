@@ -757,6 +757,10 @@ computer with no desktop, where nobody runs PlanCraft (the Linux smoke test runs
 system). The AppImage keeps `PlanCraft-….AppImage serve`, which is the same server. PlanCraft
 itself always runs its own program as `plancraft serve`, for *Share Folder* and *Keep sharing*.
 
+### Docker
+
+For a machine with no desktop, `plancraft-server` also runs as a container. Setup, settings, updating and backups are in [docker/INSTALL.md](../docker/INSTALL.md); the image is built from [docker/Dockerfile](../docker/Dockerfile). The image version must match the desktop app, because the protocol versions have to match.
+
 ### Keep sharing (per user, no administrator rights)
 
 *Share Folder* has a box, *Keep sharing after PlanCraft quits, and whenever you log in*. With it

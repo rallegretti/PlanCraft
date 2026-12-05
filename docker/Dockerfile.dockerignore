@@ -1,0 +1,20 @@
+# Used by `docker build -f docker/Dockerfile` (BuildKit reads <Dockerfile>.dockerignore).
+# An allow-list: everything is left out except what the server build and the image need.
+# If a build fails because a file is missing, add it below; do not go back to a deny-list.
+*
+
+# The workspace: cargo reads every member's manifest, and builds plancraft-server and what it uses.
+!Cargo.toml
+!Cargo.lock
+!.cargo
+!crates
+!xtask/Cargo.toml
+!xtask/src
+
+# The image's start script.
+!docker/docker-entrypoint.sh
+
+# Never from these, even inside the folders allowed above.
+**/target
+**/*.plancraft
+**/*.plancraft.bak

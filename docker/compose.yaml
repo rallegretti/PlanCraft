@@ -1,0 +1,44 @@
+# PlanCraft Server, from ghcr.io.
+#
+#   curl -O https://raw.githubusercontent.com/rallegretti/PlanCraft/v0.11.1/docker/compose.yaml
+#   (use your desktop app's version in that address, not main; see docker/INSTALL.md)
+#
+# Put your settings in a .env file beside this one, then `docker compose up -d`:
+#   PLANCRAFT_VERSION=v0.11.1   required: the image version, the same as your desktop app
+#   ADMIN_USER / ADMIN_PASSWORD first admin, very first start only (no default password;
+#                               without one, add the admin by hand, see docker/INSTALL.md)
+#   SERVER_PORT                 port on this machine (default 47340)
+
+name: plancraft
+
+services:
+  plancraft:
+    image: ghcr.io/rallegretti/plancraft-server:${PLANCRAFT_VERSION:?set PLANCRAFT_VERSION in .env to your desktop app's version, e.g. v0.11.1}
+    container_name: plancraft
+    hostname: plancraft     # a fixed name, not the container's random id, so it stays the same after an update
+    restart: unless-stopped
+    ports:
+      - "${SERVER_PORT:-47340}:47340"
+    environment:
+      PLANCRAFT_ADMIN_USER: ${ADMIN_USER:-admin}
+      PLANCRAFT_ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}   # first start only, 8+ characters; see INSTALL.md
+    volumes:
+      - plans:/plans
+      - config:/config
+    init: true              # passes docker's stop signal on, so every plan is saved
+    stop_grace_period: 30s
+    # Hardening: the server only writes to its two volumes, and needs no privileges.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+# Fixed names, so `docker run` (docker/INSTALL.md) and compose use the same data.
+volumes:
+  plans:   { name: plancraft-plans }
+  config:  { name: plancraft-config }
