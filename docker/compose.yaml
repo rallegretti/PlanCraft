@@ -5,7 +5,8 @@
 #
 # Optional settings go in a .env file beside this one (see docker/INSTALL.md), for example:
 #   PLANCRAFT_VERSION=v0.11.1   pin a release instead of latest; match your desktop app
-#   ADMIN_USER / ADMIN_PASSWORD first admin, used on the very first start only
+#   ADMIN_USER / ADMIN_PASSWORD first admin, very first start only (no default password;
+#                               without one, add the admin by hand, see docker/INSTALL.md)
 #   SERVER_PORT                 port on this machine (default 47340)
 
 name: plancraft
@@ -19,7 +20,7 @@ services:
       - "${SERVER_PORT:-47340}:47340"
     environment:
       PLANCRAFT_ADMIN_USER: ${ADMIN_USER:-admin}
-      PLANCRAFT_ADMIN_PASSWORD: ${ADMIN_PASSWORD:-plancraft}
+      PLANCRAFT_ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}   # first start only, 8+ characters; see INSTALL.md
     volumes:
       - plans:/plans
       - config:/config

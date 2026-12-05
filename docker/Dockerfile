@@ -25,6 +25,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # ---- server ----
 FROM debian:bookworm-slim AS server
 ARG PLANCRAFT_VERSION
+ENV PLANCRAFT_IMAGE_VERSION="${PLANCRAFT_VERSION}"
 LABEL org.opencontainers.image.title="PlanCraft Server" \
       org.opencontainers.image.description="Shares a folder of PlanCraft plans for live co-editing (port 47340)." \
       org.opencontainers.image.version="${PLANCRAFT_VERSION}" \

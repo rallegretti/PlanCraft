@@ -12,6 +12,12 @@ curl -O https://raw.githubusercontent.com/rallegretti/PlanCraft/main/docker/comp
 docker compose up -d
 ```
 
+The first start needs a password for the first admin, at least 8 characters. There is no default password. Put it in a file named `.env` beside `compose.yaml` first (see [Settings](#settings)):
+
+```
+ADMIN_PASSWORD=choose-a-long-password
+```
+
 Then, in the PlanCraft desktop app: **File > Open from Server**, enter `THIS-MACHINE:47340`, sign in as admin with the password you set. Check the key fingerprint matches the one in `docker logs plancraft`.
 
 ## Quick start: docker run
@@ -22,7 +28,17 @@ The same thing without Compose:
 docker run -d --name plancraft --restart unless-stopped --init \
   -p 47340:47340 \
   -v plancraft-plans:/plans -v plancraft-config:/config \
+  -v "$PWD/admin-password.txt":/run/secrets/admin-password:ro \
+  -e PLANCRAFT_ADMIN_PASSWORD_FILE=/run/secrets/admin-password \
   ghcr.io/rallegretti/plancraft-server:latest
+```
+
+`admin-password.txt` is a file holding the first admin's password (8 or more characters) on one line. Prefer a file to `-e PLANCRAFT_ADMIN_PASSWORD=...`: an environment variable shows up in `docker inspect`. The server never sees either one; the container's startup script reads it, creates the admin and unsets it.
+
+To create the first admin yourself instead, with no password in a file or variable, leave those out and run once before starting:
+
+```
+docker run --rm -it -v plancraft-config:/config ghcr.io/rallegretti/plancraft-server:latest user add NAME --role admin --config /config
 ```
 
 Compose and `docker run` use the same volume names, so you can switch between them without losing anything.
@@ -39,7 +55,10 @@ All optional. With Compose, put them in a file named `.env` next to `compose.yam
 |---|---|---|---|
 | `PLANCRAFT_VERSION` | image tag | `latest` | Pin a release, for example `v0.11.1`. Keep it the same as the desktop app everyone uses. |
 | `ADMIN_USER` | `PLANCRAFT_ADMIN_USER` | `admin` | First admin's name. **Very first start only.** |
-| `ADMIN_PASSWORD` | `PLANCRAFT_ADMIN_PASSWORD` | `plancraft` | First admin's password. **Very first start only**; changing it later does nothing. |
+| `ADMIN_PASSWORD` | `PLANCRAFT_ADMIN_PASSWORD` | none | First admin's password, 8 or more characters. **Very first start only**; changing it later does nothing. |
+| (see below) | `PLANCRAFT_ADMIN_PASSWORD_FILE` | none | Path inside the container of a file holding that password. Preferred; wins if both are set. |
+
+With no password given and no users yet, the container prints how to add an admin and exits. In Compose, to read the password from a file instead of `.env`, mount it and set `PLANCRAFT_ADMIN_PASSWORD_FILE` under `environment`.
 | `SERVER_PORT` | `-p ____:47340` | `47340` | Port for PlanCraft on this machine. |
 
 ## Users
@@ -100,14 +119,14 @@ To keep the data in folders you choose, replace each volume with a folder path (
 ## Security notes
 
 - Keep 47340 off the internet: don't forward them on your router. For access from outside, use a VPN such as Tailscale.
-- Change the default password at first sign-in.
+- There is no default password. Remove `ADMIN_PASSWORD` from `.env` after the first start; it does nothing then.
 
 ## Troubleshooting
 
 | Symptom | Cause and fix |
 |---|---|
 | `port is already allocated` | Something else uses the port . Change `SERVER_PORT`. |
-| Server log: `nobody can sign in yet` | The config volume has no users and the first-start admin wasn't created. Add one with `docker exec -it plancraft plancraft-server user add admin --role admin --config /config`. |
+| Server log: `nobody can sign in yet` | The config volume has no users and no first-admin password was given. Add one with `docker exec -it plancraft plancraft-server user add admin --role admin --config /config`. |
 | `Permission denied` in a log | Folders instead of volumes: `chown -R 1000:1000` them, and add `:z` (lowercase) on SELinux systems. |
 | Portainer re-pull fails | You built the image yourself (`plancraft-server:local`); re-pull only works for the ghcr.io images. |
 
