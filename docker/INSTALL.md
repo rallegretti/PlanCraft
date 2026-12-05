@@ -61,6 +61,25 @@ Compose and `docker run` use the same volume names, so you can switch between th
 
 **Stacks > Add stack > Web editor**, paste the contents of [`compose.yaml`](compose.yaml), **Deploy the stack**. In the **Environment variables** section add `PLANCRAFT_VERSION` (for example `v0.11.1`) and `ADMIN_PASSWORD`. Paste the `compose.yaml` of your release (see above), not the one on `main`. Then connect as above. To update later: change `PLANCRAFT_VERSION` and paste the new release's `compose.yaml`, then **Update the stack**.
 
+## Letting PlanCraft find the server by name (Linux only)
+
+By default people type the server's address in **File > Open from Server**. Docker's usual network hides the server from the local network, so it can't announce itself and the container starts with `--no-announce`.
+
+If you want the server to show up in that window on its own, use [`compose.host.yaml`](compose.host.yaml) **instead of** `compose.yaml`. It puts the container on the machine's own network (`network_mode: host`) and leaves `--no-announce` off:
+
+```
+curl -O https://raw.githubusercontent.com/rallegretti/PlanCraft/v0.11.1/docker/compose.host.yaml
+docker compose -f compose.host.yaml up -d
+```
+
+It takes the same `.env` settings (`PLANCRAFT_VERSION` is still required), the same volumes and the same container name, so run one or the other, never both. Use it when:
+
+- the machine runs Linux (Docker Desktop on Mac and Windows doesn't support host networking), and
+- the people who connect are on the same local network (announcements don't cross routers or VPNs), and
+- you accept less isolation: the server listens on the machine's own network with no port mapping, so `SERVER_PORT` sets the port the server itself uses, and nothing else on the machine may use it.
+
+Otherwise stay with `compose.yaml` and tell people the address. Without Compose, the same thing is `--network host` on `docker run`, with `-p` and `--hostname` left out and `--port 47340` after the image name: `docker run ... ghcr.io/rallegretti/plancraft-server:v0.11.1 /plans --config /config --port 47340`.
+
 ## Settings
 
 All optional. With Compose, put them in a file named `.env` next to `compose.yaml`, then `docker compose up -d` again. With `docker run`, pass the `PLANCRAFT_*` ones as `-e NAME=value` and change the `-p` ports.

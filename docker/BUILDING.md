@@ -12,6 +12,7 @@ Everything here runs on your own machine with Docker. No GitHub Actions, no clou
 | `Dockerfile.dockerignore` | Keeps `target/`, `.git`, `dist/` out of the build context. |
 | `docker-entrypoint.sh` | Creates the first admin when the config has no users, from `PLANCRAFT_ADMIN_PASSWORD_FILE` or `PLANCRAFT_ADMIN_PASSWORD` (no default password; without one it prints how to add an admin and exits), because plancraft-server refuses to start with nobody able to sign in. Then `exec plancraft-server "$@"`. |
 | `compose.yaml` | What users download and run. Pulls from ghcr.io, uses named volumes. |
+| `compose.host.yaml` | Standalone alternative to `compose.yaml` for Linux: host networking, and the server announces itself on the network. |
 | `compose.build.yaml` | Override that builds from the checkout and runs it as a separate test install (own project name, port and volumes). |
 | `INSTALL.md` | User instructions. |
 
