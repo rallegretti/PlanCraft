@@ -468,15 +468,20 @@ pub fn show(
             let clip = r.intersect(Rect::from_min_max(pos2(body.left() + rn_w, body.top()), body.max));
             let cp = body_painter.with_clip_rect(clip);
             let cursor_here = !state.whole_row && state.cursor == Some((row, c));
+            let editing_here = state.editing.as_ref().is_some_and(|e| e.row == row && e.col == c);
             let content = if data_row { cell(row, c) } else { Cell::default() };
-            if let Some(bg) = content.bg {
-                cp.rect_filled(r, 0.0, bg);
-            }
-            if cursor_here {
-                cp.rect_filled(r, 0.0, theme::pal().SELECTION_CELL);
+            if editing_here {
+                // The editor's field: the cell's own background (the text is being replaced).
+                cp.rect_filled(r, 0.0, theme::pal().BG);
+            } else {
+                if let Some(bg) = content.bg {
+                    cp.rect_filled(r, 0.0, bg);
+                }
+                if cursor_here {
+                    cp.rect_filled(r, 0.0, theme::pal().SELECTION_CELL);
+                }
             }
             cp.vline(r.right() - 0.5, r.y_range(), Stroke::new(1.0, theme::pal().GRID_LINE));
-            let editing_here = state.editing.as_ref().is_some_and(|e| e.row == row && e.col == c);
             let mut tx = r.left() + 5.0 + content.indent;
             if let Some(expanded) = content.expander {
                 let tri_c = pos2(tx + 5.0, r.center().y);
@@ -487,7 +492,9 @@ pub fn show(
                 };
                 cp.add(egui::Shape::convex_polygon(pts, theme::pal().TEXT_WEAK, Stroke::NONE));
                 let tr = Rect::from_center_size(tri_c, vec2(14.0, 14.0));
-                if ui.interact(tr.intersect(clip), cfg.id.with(("exp", row)), Sense::click()).clicked() {
+                // The expander stays visible under the editor but takes no clicks: collapsing
+                // the row would move the edit onto another row.
+                if !editing_here && ui.interact(tr.intersect(clip), cfg.id.with(("exp", row)), Sense::click()).clicked() {
                     events.push(GridEvent::ToggleExpand(row));
                 }
                 tx += 14.0;
@@ -495,7 +502,7 @@ pub fn show(
             for (glyph, color, tip) in &content.icons {
                 let ir = Rect::from_min_size(pos2(tx, r.top()), vec2(16.0, r.height()));
                 cp.text(ir.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(12.0), *color);
-                if !tip.is_empty() && pointer.is_some_and(|p| ir.intersect(clip).contains(p)) {
+                if !tip.is_empty() && !editing_here && pointer.is_some_and(|p| ir.intersect(clip).contains(p)) {
                     egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), cfg.id.with(("tip", row, c)), egui::PopupAnchor::Pointer)
                         .show(|ui| {
                             ui.label(tip);
@@ -528,10 +535,13 @@ pub fn show(
                     cp.hline(gx..=gx + width, r.center().y, Stroke::new(1.0, color));
                 }
             }
-            if cursor_here {
+            // The editor draws its own accent border over the cell; no cursor stroke or tooltip
+            // on top of it.
+            if cursor_here && !editing_here {
                 cp.rect_stroke(r.shrink(0.5), 0.0, Stroke::new(1.5, theme::pal().ACCENT_MID), StrokeKind::Inside);
             }
             if let Some(t) = &content.tooltip
+                && !editing_here
                 && pointer.is_some_and(|p| clip.contains(p))
                 && !t.is_empty()
             {
@@ -765,12 +775,14 @@ pub fn show(
                 // `tx` (after the cell's padding, indent, expander and icons, which stay visible)
                 // to the cell's right padding. The editor fills that rect with no margin of its
                 // own, so right and center aligned columns keep their alignment too (issue 69).
-                let te_rect = Rect::from_min_max(pos2(tx, r.top()), pos2(r.right() - 5.0, r.bottom()));
+                // A narrow column with a deep indent leaves no room: the editor gets at least a
+                // sliver rather than an inverted rect.
+                let text_right = r.right() - 5.0;
+                let te_rect = Rect::from_min_max(pos2(tx, r.top()), pos2(text_right.max(tx + 1.0), r.bottom()));
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(te_rect).layout(egui::Layout::left_to_right(Align::Center)));
                 // No gap before the editor: the layout's item spacing would shift it right.
                 child.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                 child.set_clip_rect(clip);
-                body_painter.rect_filled(te_rect, 0.0, theme::pal().BG);
                 let te = egui::TextEdit::singleline(&mut edit.text)
                     .id(id)
                     .frame(egui::Frame::NONE)
@@ -1155,13 +1167,16 @@ mod tests {
         struct T {
             grid: GridState,
             columns: Vec<ColumnDef>,
+            events: Vec<GridEvent>,
         }
-        let state = T { grid: GridState::default(), columns: vec![ColumnDef::new("Name", 200.0), ColumnDef::new("B", 100.0)] };
+        let state =
+            T { grid: GridState::default(), columns: vec![ColumnDef::new("Name", 200.0), ColumnDef::new("B", 100.0)], events: Vec::new() };
         let mut h = Harness::builder().with_size(vec2(800.0, 400.0)).build_ui_state(
             |ui, t: &mut T| {
+                let T { grid, columns, events } = t;
                 let cfg = GridConfig {
                     id: Id::new("test_grid"),
-                    columns: &t.columns,
+                    columns,
                     row_count: 3,
                     blank_rows: 0,
                     row_numbers: false,
@@ -1180,7 +1195,8 @@ mod tests {
                     icons: vec![("i".into(), theme::pal().TEXT_WEAK, String::new())],
                     ..Default::default()
                 };
-                let _ = show(ui, ui.max_rect(), &mut t.grid, &cfg, &|_| false, &mut cell);
+                let out = show(ui, ui.max_rect(), grid, &cfg, &|_| false, &mut cell);
+                events.extend(out.events);
             },
             state,
         );
@@ -1196,6 +1212,7 @@ mod tests {
         // the padding, indent, expander and icon. The grid body's rect comes from the state, so
         // the window margin needn't be hard-coded.
         let cell_left = h.state().grid.body.map_or(0.0, |b| b.left());
+        let body_top = h.state().grid.body.map_or(0.0, |b| b.top());
         let tx = cell_left + 5.0 + 12.0 + 14.0 + 16.0;
         // The editor (a TextInput with no margin of its own) starts where its text starts.
         let edit_left = h
@@ -1208,13 +1225,24 @@ mod tests {
             .x0 as f32;
         assert!((edit_left - tx).abs() < 1.0, "edit-mode text left ({edit_left:.2}) differs from read-mode ({tx:.2})");
 
-        // The expander and icon stay visible while editing: verified visually (the editor is
-        // drawn after them, from `tx` on, and covers only the text's part of the cell).
-
-        // Without the indent, expander and icon the editor starts at the padding alone.
-        h.key_press(Key::Escape);
+        // The expander stays visible but takes no clicks while editing (its interact is
+        // skipped): a click on it is a click outside the editor, which commits and closes the
+        // edit, and the row is not toggled, so the edit never lands on a row that moved.
+        let exp_center = pos2(cell_left + 5.0 + 12.0 + 5.0, body_top + 24.0 + 22.0 + 11.0);
+        h.event(egui::Event::PointerMoved(exp_center));
         h.run_steps(2);
-        assert!(h.state().grid.editing.is_none());
+        let press = |pressed| egui::Event::PointerButton {
+            pos: exp_center,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.event(press(true));
+        h.run_steps(1);
+        h.event(press(false));
+        h.run_steps(2);
+        assert!(h.state().grid.editing.is_none(), "a click outside the editor closes it");
+        assert!(!h.state().events.iter().any(|e| matches!(e, GridEvent::ToggleExpand(_))), "{:?}", h.state().events);
     }
 
     /// Regression (issue 69, found while fixing it): the editor fills the cell up to its right
@@ -1234,13 +1262,11 @@ mod tests {
             assert!(h.state().grid.editing.is_some(), "column {col}");
 
             // The editor (a TextInput) spans from the cell's padding to its right padding.
-            let cell = h.state().grid.body.map(|b| {
-                Rect::from_min_max(
-                    pos2(b.left() + 120.0 * col as f32, b.top() + 24.0 + 22.0),
-                    pos2(b.left() + 120.0 * (col + 1) as f32, b.top() + 24.0 + 44.0),
-                )
-            });
-            let Some(cell) = cell else { return };
+            let body = h.state().grid.body.expect("the grid was drawn");
+            let cell = Rect::from_min_max(
+                pos2(body.left() + 120.0 * col as f32, body.top() + 24.0 + 22.0),
+                pos2(body.left() + 120.0 * (col + 1) as f32, body.top() + 24.0 + 44.0),
+            );
             let te = h.query_all(By::new()).find(|n| n.accesskit_node().role() == Role::TextInput).expect("editor");
             let rect = te.accesskit_node().bounding_box().expect("editor rect");
             let (x0, x1) = (rect.x0 as f32, rect.x1 as f32);
