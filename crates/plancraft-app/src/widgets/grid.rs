@@ -450,7 +450,7 @@ pub fn show(
     // would show through it.
     let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|_| ui.rect_contains_pointer(body));
     let cell_font = FontId::proportional(13.0);
-    let mut edit_rect: Option<(Rect, usize, usize)> = None;
+    let mut edit_rect: Option<(Rect, usize, usize, f32)> = None;
 
     for row in first..last {
         let y = body.top() + row as f32 * cfg.row_height - state.scroll_y;
@@ -468,18 +468,20 @@ pub fn show(
             let clip = r.intersect(Rect::from_min_max(pos2(body.left() + rn_w, body.top()), body.max));
             let cp = body_painter.with_clip_rect(clip);
             let cursor_here = !state.whole_row && state.cursor == Some((row, c));
+            let editing_here = state.editing.as_ref().is_some_and(|e| e.row == row && e.col == c);
             let content = if data_row { cell(row, c) } else { Cell::default() };
-            if let Some(bg) = content.bg {
-                cp.rect_filled(r, 0.0, bg);
-            }
-            if cursor_here {
-                cp.rect_filled(r, 0.0, theme::pal().SELECTION_CELL);
+            if editing_here {
+                // The editor's field: the cell's own background (the text is being replaced).
+                cp.rect_filled(r, 0.0, theme::pal().BG);
+            } else {
+                if let Some(bg) = content.bg {
+                    cp.rect_filled(r, 0.0, bg);
+                }
+                if cursor_here {
+                    cp.rect_filled(r, 0.0, theme::pal().SELECTION_CELL);
+                }
             }
             cp.vline(r.right() - 0.5, r.y_range(), Stroke::new(1.0, theme::pal().GRID_LINE));
-            if state.editing.as_ref().is_some_and(|e| e.row == row && e.col == c) {
-                edit_rect = Some((r, row, c));
-                continue;
-            }
             let mut tx = r.left() + 5.0 + content.indent;
             if let Some(expanded) = content.expander {
                 let tri_c = pos2(tx + 5.0, r.center().y);
@@ -490,7 +492,9 @@ pub fn show(
                 };
                 cp.add(egui::Shape::convex_polygon(pts, theme::pal().TEXT_WEAK, Stroke::NONE));
                 let tr = Rect::from_center_size(tri_c, vec2(14.0, 14.0));
-                if ui.interact(tr.intersect(clip), cfg.id.with(("exp", row)), Sense::click()).clicked() {
+                // The expander stays visible under the editor but takes no clicks: collapsing
+                // the row would move the edit onto another row.
+                if !editing_here && ui.interact(tr.intersect(clip), cfg.id.with(("exp", row)), Sense::click()).clicked() {
                     events.push(GridEvent::ToggleExpand(row));
                 }
                 tx += 14.0;
@@ -498,7 +502,7 @@ pub fn show(
             for (glyph, color, tip) in &content.icons {
                 let ir = Rect::from_min_size(pos2(tx, r.top()), vec2(16.0, r.height()));
                 cp.text(ir.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(12.0), *color);
-                if !tip.is_empty() && pointer.is_some_and(|p| ir.intersect(clip).contains(p)) {
+                if !tip.is_empty() && !editing_here && pointer.is_some_and(|p| ir.intersect(clip).contains(p)) {
                     egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), cfg.id.with(("tip", row, c)), egui::PopupAnchor::Pointer)
                         .show(|ui| {
                             ui.label(tip);
@@ -506,7 +510,12 @@ pub fn show(
                 }
                 tx += 16.0;
             }
-            if !content.text.is_empty() {
+            if editing_here {
+                // The editor (drawn later, above) takes the place of the text; the expander and
+                // icons above stay visible, and the editor's text starts where the text would
+                // (issue 69).
+                edit_rect = Some((r, row, c, tx));
+            } else if !content.text.is_empty() {
                 let color = content.color.unwrap_or(theme::pal().TEXT);
                 // Right-to-left text (Hebrew, Arabic) shows in display order.
                 let galley = cp.layout_no_wrap(plancraft_core::bidi::display(&content.text).into_owned(), cell_font.clone(), color);
@@ -526,10 +535,13 @@ pub fn show(
                     cp.hline(gx..=gx + width, r.center().y, Stroke::new(1.0, color));
                 }
             }
-            if cursor_here {
+            // The editor draws its own accent border over the cell; no cursor stroke or tooltip
+            // on top of it.
+            if cursor_here && !editing_here {
                 cp.rect_stroke(r.shrink(0.5), 0.0, Stroke::new(1.5, theme::pal().ACCENT_MID), StrokeKind::Inside);
             }
             if let Some(t) = &content.tooltip
+                && !editing_here
                 && pointer.is_some_and(|p| clip.contains(p))
                 && !t.is_empty()
             {
@@ -704,7 +716,7 @@ pub fn show(
 
     // ---- Editing ----
     let mut finished: Option<(bool, Option<(isize, isize)>)> = None; // (commit, move)
-    if let Some((r, _, c)) = edit_rect
+    if let Some((r, _, c, tx)) = edit_rect
         && let Some(def) = cfg.columns.get(c)
         && let Some(edit) = state.editing.as_mut()
     {
@@ -759,15 +771,28 @@ pub fn show(
             _ => {
                 // One editor at a time: its id doesn't change when its row moves, so it keeps the focus.
                 let id = cfg.id.with("edit");
-                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(Align::Center)));
-                child.set_clip_rect(clip);
-                body_painter.rect_filled(r, 0.0, theme::pal().BG);
+                // The editor's text must start and end exactly where read mode paints it: from
+                // `tx` (after the cell's padding, indent, expander and icons, which stay visible)
+                // to the cell's right padding. The editor fills that rect with no margin of its
+                // own, so right and center aligned columns keep their alignment too (issue 69).
+                // A narrow column whose indent, expander and icons leave no room for the text:
+                // the editor takes the whole cell instead (the expander and icons are covered,
+                // as they were before issue 69's fix), rather than an invisible sliver.
+                let (te_rect, clip_rect) = if tx < r.right() - 5.0 {
+                    (Rect::from_min_max(pos2(tx, r.top()), pos2(r.right() - 5.0, r.bottom())), clip)
+                } else {
+                    (r, clip)
+                };
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(te_rect).layout(egui::Layout::left_to_right(Align::Center)));
+                // No gap before the editor: the layout's item spacing would shift it right.
+                child.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                child.set_clip_rect(clip_rect);
                 let te = egui::TextEdit::singleline(&mut edit.text)
                     .id(id)
                     .frame(egui::Frame::NONE)
-                    .margin(egui::Margin::symmetric(4, 2))
+                    .margin(egui::Margin::ZERO)
                     .font(cell_font.clone())
-                    .desired_width(r.width() - 4.0)
+                    .desired_width(f32::INFINITY)
                     .horizontal_align(def.align);
                 let resp = child.add(te);
                 body_painter.rect_stroke(r.shrink(0.5), 0.0, Stroke::new(1.5, theme::pal().ACCENT), StrokeKind::Inside);
@@ -1133,5 +1158,193 @@ mod tests {
         h.event(press(false));
         h.run_steps(2);
         assert!(h.state().events.contains(&GridEvent::Commit { row: 0, col: 1, text: "Choice 39".into() }), "{:?}", h.state().events);
+    }
+
+    /// Regression (issue 69): the editor's text must start exactly where read mode paints the
+    /// cell: the padding, plus the cell's indent, expander and icons. The editor used to ignore
+    /// those, so in the Name column (expander + indent) the first character was clipped by the
+    /// cell's border in edit mode. The editor's rect is read from the accessibility tree.
+    #[test]
+    fn edit_mode_text_lines_up_with_read_mode() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{By, NodeT, Queryable};
+        struct T {
+            grid: GridState,
+            columns: Vec<ColumnDef>,
+            events: Vec<GridEvent>,
+        }
+        let state =
+            T { grid: GridState::default(), columns: vec![ColumnDef::new("Name", 200.0), ColumnDef::new("B", 100.0)], events: Vec::new() };
+        let mut h = Harness::builder().with_size(vec2(800.0, 400.0)).build_ui_state(
+            |ui, t: &mut T| {
+                let T { grid, columns, events } = t;
+                let cfg = GridConfig {
+                    id: Id::new("test_grid"),
+                    columns,
+                    row_count: 3,
+                    blank_rows: 0,
+                    row_numbers: false,
+                    row_label: None,
+                    show_vscroll: false,
+                    header_height: 24.0,
+                    row_height: 22.0,
+                    row_key: None,
+                    row_drag: false,
+                };
+                // A Name-column cell: an expander, an indent of 12 and one icon before the text.
+                let mut cell = |r: usize, c: usize| Cell {
+                    text: format!("{r}:{c}"),
+                    indent: 12.0,
+                    expander: Some(true),
+                    icons: vec![("i".into(), theme::pal().TEXT_WEAK, String::new())],
+                    ..Default::default()
+                };
+                let out = show(ui, ui.max_rect(), grid, &cfg, &|_| false, &mut cell);
+                events.extend(out.events);
+            },
+            state,
+        );
+        h.run_steps(2);
+        h.state_mut().grid.cursor = Some((1, 0));
+        h.ctx.memory_mut(|m| m.request_focus(Id::new("test_grid").with("body")));
+        h.run_steps(2);
+        h.key_press(Key::F2);
+        h.run_steps(3);
+        assert!(h.state().grid.editing.is_some());
+
+        // Read mode's text start for this cell (the cell painter): the cell's left edge plus
+        // the padding, indent, expander and icon. The grid body's rect comes from the state, so
+        // the window margin needn't be hard-coded.
+        let cell_left = h.state().grid.body.map_or(0.0, |b| b.left());
+        let body_top = h.state().grid.body.map_or(0.0, |b| b.top());
+        let tx = cell_left + 5.0 + 12.0 + 14.0 + 16.0;
+        // The editor (a TextInput with no margin of its own) starts where its text starts.
+        let edit_left = h
+            .query_all(By::new())
+            .find(|n| n.accesskit_node().role() == Role::TextInput)
+            .expect("editor")
+            .accesskit_node()
+            .bounding_box()
+            .expect("editor rect")
+            .x0 as f32;
+        assert!((edit_left - tx).abs() < 1.0, "edit-mode text left ({edit_left:.2}) differs from read-mode ({tx:.2})");
+
+        // The expander stays visible but takes no clicks while editing (its interact is
+        // skipped): a click on it is a click outside the editor, which commits and closes the
+        // edit, and the row is not toggled, so the edit never lands on a row that moved.
+        let exp_center = pos2(cell_left + 5.0 + 12.0 + 5.0, body_top + 24.0 + 22.0 + 11.0);
+        h.event(egui::Event::PointerMoved(exp_center));
+        h.run_steps(2);
+        let press = |pressed| egui::Event::PointerButton {
+            pos: exp_center,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.event(press(true));
+        h.run_steps(1);
+        h.event(press(false));
+        h.run_steps(2);
+        assert!(h.state().grid.editing.is_none(), "a click outside the editor closes it");
+        assert!(!h.state().events.iter().any(|e| matches!(e, GridEvent::ToggleExpand(_))), "{:?}", h.state().events);
+    }
+
+    /// Regression (issue 69 review): a column narrower than its indent, expander and icon
+    /// leaves the editor no room; it must still be placed (not panic, not an inverted rect)
+    /// and never run past the cell's right edge.
+    #[test]
+    fn edit_mode_in_a_column_narrower_than_its_inset() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{By, NodeT, Queryable};
+        struct T {
+            grid: GridState,
+            columns: Vec<ColumnDef>,
+        }
+        let state = T { grid: GridState::default(), columns: vec![ColumnDef::new("Name", 30.0), ColumnDef::new("B", 100.0)] };
+        let mut h = Harness::builder().with_size(vec2(800.0, 400.0)).build_ui_state(
+            |ui, t: &mut T| {
+                let cfg = GridConfig {
+                    id: Id::new("test_grid"),
+                    columns: &t.columns,
+                    row_count: 3,
+                    blank_rows: 0,
+                    row_numbers: false,
+                    row_label: None,
+                    show_vscroll: false,
+                    header_height: 24.0,
+                    row_height: 22.0,
+                    row_key: None,
+                    row_drag: false,
+                };
+                // 5 + 20 indent + 14 expander + 16 icon = 55 of a 30-pixel cell.
+                let mut cell = |r: usize, c: usize| Cell {
+                    text: format!("{r}:{c}"),
+                    indent: 20.0,
+                    expander: Some(true),
+                    icons: vec![("i".into(), theme::pal().TEXT_WEAK, String::new())],
+                    ..Default::default()
+                };
+                let _ = show(ui, ui.max_rect(), &mut t.grid, &cfg, &|_| false, &mut cell);
+            },
+            state,
+        );
+        h.run_steps(2);
+        h.state_mut().grid.cursor = Some((1, 0));
+        h.ctx.memory_mut(|m| m.request_focus(Id::new("test_grid").with("body")));
+        h.run_steps(2);
+        h.key_press(Key::F2);
+        h.run_steps(3);
+        assert!(h.state().grid.editing.is_some());
+
+        let body = h.state().grid.body.expect("the grid was drawn");
+        let cell = Rect::from_min_max(pos2(body.left(), body.top() + 24.0 + 22.0), pos2(body.left() + 30.0, body.top() + 24.0 + 44.0));
+        let te = h.query_all(By::new()).find(|n| n.accesskit_node().role() == Role::TextInput).expect("editor");
+        let rect = te.accesskit_node().bounding_box().expect("editor rect");
+        let (x0, x1) = (rect.x0 as f32, rect.x1 as f32);
+        // The TextEdit has a minimum width of its own; the editor starts at the cell's left
+        // edge (the whole cell is the editor) and what is drawn stays inside the cell.
+        assert!((x0 - cell.left()).abs() < 1.0, "editor left {x0:.2} != cell left {:.2}", cell.left());
+        assert!(x0 <= x1, "inverted editor rect {x0:.2}..{x1:.2}");
+    }
+
+    /// Regression (issue 69, found while fixing it): the editor fills the cell up to its right
+    /// padding, so right-aligned and centered columns keep their alignment while editing (the
+    /// text used to jump to the left, and then, with an editor that ran to the cell's edge, to
+    /// touch the border). The editor's rect is read from the accessibility tree.
+    #[test]
+    fn edit_mode_keeps_right_alignment() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{By, NodeT, Queryable};
+        let center = ColumnDef::new("Centered", 120.0).center();
+        let mut h = harness(vec![ColumnDef::new("Duration", 120.0).right(), center], 3, None);
+        for col in [0, 1] {
+            focus(&mut h, (1, col));
+            h.key_press(Key::F2);
+            h.run_steps(3);
+            assert!(h.state().grid.editing.is_some(), "column {col}");
+
+            // The editor (a TextInput) spans from the cell's padding to its right padding.
+            let body = h.state().grid.body.expect("the grid was drawn");
+            let cell = Rect::from_min_max(
+                pos2(body.left() + 120.0 * col as f32, body.top() + 24.0 + 22.0),
+                pos2(body.left() + 120.0 * (col + 1) as f32, body.top() + 24.0 + 44.0),
+            );
+            let te = h.query_all(By::new()).find(|n| n.accesskit_node().role() == Role::TextInput).expect("editor");
+            let rect = te.accesskit_node().bounding_box().expect("editor rect");
+            let (x0, x1) = (rect.x0 as f32, rect.x1 as f32);
+            assert!(
+                (x0 - (cell.left() + 5.0)).abs() < 1.0,
+                "column {col}: editor left {x0:.2} != cell.left + 5 ({:.2})",
+                cell.left() + 5.0
+            );
+            assert!(
+                (x1 - (cell.right() - 5.0)).abs() < 1.0,
+                "column {col}: editor right {x1:.2} != cell.right - 5 ({:.2})",
+                cell.right() - 5.0
+            );
+            h.key_press(Key::Escape);
+            h.run_steps(2);
+            assert!(h.state().grid.editing.is_none(), "column {col} closed");
+        }
     }
 }
