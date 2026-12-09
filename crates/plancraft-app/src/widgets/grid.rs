@@ -775,14 +775,18 @@ pub fn show(
                 // `tx` (after the cell's padding, indent, expander and icons, which stay visible)
                 // to the cell's right padding. The editor fills that rect with no margin of its
                 // own, so right and center aligned columns keep their alignment too (issue 69).
-                // A narrow column with a deep indent leaves no room: the editor gets at least a
-                // sliver rather than an inverted rect.
-                let text_right = r.right() - 5.0;
-                let te_rect = Rect::from_min_max(pos2(tx, r.top()), pos2(text_right.max(tx + 1.0), r.bottom()));
+                // A narrow column whose indent, expander and icons leave no room for the text:
+                // the editor takes the whole cell instead (the expander and icons are covered,
+                // as they were before issue 69's fix), rather than an invisible sliver.
+                let (te_rect, clip_rect) = if tx < r.right() - 5.0 {
+                    (Rect::from_min_max(pos2(tx, r.top()), pos2(r.right() - 5.0, r.bottom())), clip)
+                } else {
+                    (r, clip)
+                };
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(te_rect).layout(egui::Layout::left_to_right(Align::Center)));
                 // No gap before the editor: the layout's item spacing would shift it right.
                 child.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-                child.set_clip_rect(clip);
+                child.set_clip_rect(clip_rect);
                 let te = egui::TextEdit::singleline(&mut edit.text)
                     .id(id)
                     .frame(egui::Frame::NONE)
@@ -1243,6 +1247,64 @@ mod tests {
         h.run_steps(2);
         assert!(h.state().grid.editing.is_none(), "a click outside the editor closes it");
         assert!(!h.state().events.iter().any(|e| matches!(e, GridEvent::ToggleExpand(_))), "{:?}", h.state().events);
+    }
+
+    /// Regression (issue 69 review): a column narrower than its indent, expander and icon
+    /// leaves the editor no room; it must still be placed (not panic, not an inverted rect)
+    /// and never run past the cell's right edge.
+    #[test]
+    fn edit_mode_in_a_column_narrower_than_its_inset() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{By, NodeT, Queryable};
+        struct T {
+            grid: GridState,
+            columns: Vec<ColumnDef>,
+        }
+        let state = T { grid: GridState::default(), columns: vec![ColumnDef::new("Name", 30.0), ColumnDef::new("B", 100.0)] };
+        let mut h = Harness::builder().with_size(vec2(800.0, 400.0)).build_ui_state(
+            |ui, t: &mut T| {
+                let cfg = GridConfig {
+                    id: Id::new("test_grid"),
+                    columns: &t.columns,
+                    row_count: 3,
+                    blank_rows: 0,
+                    row_numbers: false,
+                    row_label: None,
+                    show_vscroll: false,
+                    header_height: 24.0,
+                    row_height: 22.0,
+                    row_key: None,
+                    row_drag: false,
+                };
+                // 5 + 20 indent + 14 expander + 16 icon = 55 of a 30-pixel cell.
+                let mut cell = |r: usize, c: usize| Cell {
+                    text: format!("{r}:{c}"),
+                    indent: 20.0,
+                    expander: Some(true),
+                    icons: vec![("i".into(), theme::pal().TEXT_WEAK, String::new())],
+                    ..Default::default()
+                };
+                let _ = show(ui, ui.max_rect(), &mut t.grid, &cfg, &|_| false, &mut cell);
+            },
+            state,
+        );
+        h.run_steps(2);
+        h.state_mut().grid.cursor = Some((1, 0));
+        h.ctx.memory_mut(|m| m.request_focus(Id::new("test_grid").with("body")));
+        h.run_steps(2);
+        h.key_press(Key::F2);
+        h.run_steps(3);
+        assert!(h.state().grid.editing.is_some());
+
+        let body = h.state().grid.body.expect("the grid was drawn");
+        let cell = Rect::from_min_max(pos2(body.left(), body.top() + 24.0 + 22.0), pos2(body.left() + 30.0, body.top() + 24.0 + 44.0));
+        let te = h.query_all(By::new()).find(|n| n.accesskit_node().role() == Role::TextInput).expect("editor");
+        let rect = te.accesskit_node().bounding_box().expect("editor rect");
+        let (x0, x1) = (rect.x0 as f32, rect.x1 as f32);
+        // The TextEdit has a minimum width of its own; the editor starts at the cell's left
+        // edge (the whole cell is the editor) and what is drawn stays inside the cell.
+        assert!((x0 - cell.left()).abs() < 1.0, "editor left {x0:.2} != cell left {:.2}", cell.left());
+        assert!(x0 <= x1, "inverted editor rect {x0:.2}..{x1:.2}");
     }
 
     /// Regression (issue 69, found while fixing it): the editor fills the cell up to its right
