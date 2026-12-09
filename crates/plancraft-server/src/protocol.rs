@@ -2,6 +2,7 @@
 //! `type`. Frames from the other side are hostile input: their size is capped before they are
 //! read, and anything that does not parse is refused.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use plancraft_core::ids::{IdCounters, TaskId};
@@ -60,10 +61,10 @@ pub enum Role {
     None,
     /// Opens the plan and sees changes as they come in.
     Viewer,
-    /// Also changes it.
+    /// Also changes it, and (for the whole folder) adds plans to it.
     Editor,
-    /// Also manages people and their access (for now: whoever runs the server, in *Share Folder*
-    /// or on the command line, whatever their role).
+    /// Also manages people and their access, from their own PlanCraft (whoever runs the server
+    /// manages them too, in *Share Folder* or on the command line, whatever their role).
     Admin,
 }
 
@@ -90,6 +91,67 @@ impl Role {
     pub fn can_edit(self) -> bool {
         self >= Role::Editor
     }
+}
+
+/// What a server offers beyond opening plans, said in its welcome. Servers that say nothing
+/// (before PlanCraft 0.12) offer none of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Features {
+    /// Admins manage who may sign in ([`ClientMsg::Users`], [`ClientMsg::ChangeUser`]).
+    #[serde(default)]
+    pub people: bool,
+    /// People change their own password ([`ClientMsg::ChangePassword`]).
+    #[serde(default)]
+    pub password: bool,
+    /// Editors add plans to the folder ([`ClientMsg::AddPlan`]).
+    #[serde(default)]
+    pub add_plans: bool,
+}
+
+impl Features {
+    /// Everything this version offers.
+    pub const ALL: Features = Features { people: true, password: true, add_plans: true };
+}
+
+/// A change to who may sign in, made by an admin. (Its passwords never show in debug output.)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum UserChange {
+    Add {
+        name: String,
+        password: Secret,
+        role: Role,
+    },
+    Password {
+        name: String,
+        password: Secret,
+    },
+    /// The role for the whole folder, or (with `plan`) for that plan only.
+    Role {
+        name: String,
+        role: Role,
+        #[serde(default)]
+        plan: Option<String>,
+    },
+    /// Takes away the rule for one plan: the role for the whole folder applies to it again.
+    ClearPlan {
+        name: String,
+        plan: String,
+    },
+    Remove {
+        name: String,
+    },
+}
+
+/// Someone who may sign in, as admins see them: never their password's hash.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserInfo {
+    pub name: String,
+    /// The role for every plan in the folder.
+    pub role: Role,
+    /// Other roles for single plans, by file name.
+    #[serde(default)]
+    pub plans: BTreeMap<String, Role>,
 }
 
 /// The plan version a client already has.
@@ -142,6 +204,26 @@ pub enum ClientMsg {
         task: Option<TaskId>,
     },
     Ping,
+    /// Who may sign in, and the folder's plans (admins, before opening a plan).
+    Users,
+    /// Changes who may sign in (admins, before opening a plan); answered with the list as it is
+    /// then.
+    ChangeUser {
+        change: UserChange,
+    },
+    /// Changes this person's own password (before opening a plan).
+    ChangePassword {
+        old: Secret,
+        new: Secret,
+    },
+    /// Adds a plan to the shared folder, never in place of one that is there (editors and
+    /// admins of the whole folder, before opening a plan).
+    AddPlan {
+        /// Its file name, e.g. "Office move.plancraft".
+        name: String,
+        /// The plan as saved in a file (compact JSON keeps the frame small).
+        plan: String,
+    },
 }
 
 /// A plan the server offers.
@@ -210,9 +292,16 @@ pub enum ServerMsg {
         protocol: u32,
         /// The server's name (its computer's name).
         server: String,
+        /// What it offers beyond opening plans (none, from servers that do not say).
+        #[serde(default)]
+        features: Features,
     },
     LoggedIn {
         user: String,
+        /// This person's role for the whole folder: an admin manages people, an editor adds
+        /// plans (`none` from servers that do not say).
+        #[serde(default)]
+        role: Role,
     },
     LoginFailed {
         message: String,
@@ -261,6 +350,19 @@ pub enum ServerMsg {
         people: Vec<Person>,
     },
     Pong,
+    /// Who may sign in, and the plans in the folder (to set rules for), after
+    /// [`ClientMsg::Users`] or [`ClientMsg::ChangeUser`]; `done` says what the change did.
+    Users {
+        users: Vec<UserInfo>,
+        plans: Vec<String>,
+        #[serde(default)]
+        done: Option<String>,
+    },
+    PasswordChanged,
+    /// The plan was added to the folder, as `name`.
+    PlanAdded {
+        name: String,
+    },
     /// A request was refused (not signed in, not allowed, not understood).
     Error {
         message: String,
@@ -276,4 +378,41 @@ pub enum ServerMsg {
         #[serde(default)]
         for_good: bool,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server or app from before 0.12 leaves the new fields out; one from after adds them. Both
+    /// read each other's messages.
+    #[test]
+    fn older_and_newer_messages_read_both_ways() {
+        let old_welcome = r#"{"type":"welcome","protocol":1,"server":"office-pc"}"#;
+        let ServerMsg::Welcome { features, .. } = serde_json::from_str(old_welcome).unwrap() else { panic!() };
+        assert_eq!(features, Features::default(), "an older server offers none of it");
+        let old_login = r#"{"type":"logged_in","user":"ana"}"#;
+        let ServerMsg::LoggedIn { role, .. } = serde_json::from_str(old_login).unwrap() else { panic!() };
+        assert_eq!(role, Role::None);
+        // Fields an older app does not know are passed over (no `deny_unknown_fields`).
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Older {
+            Welcome { protocol: u32, server: String },
+        }
+        let new = serde_json::to_string(&ServerMsg::Welcome { protocol: PROTOCOL, server: "x".into(), features: Features::ALL }).unwrap();
+        let Older::Welcome { protocol, server } = serde_json::from_str(&new).unwrap();
+        assert_eq!((protocol, server.as_str()), (PROTOCOL, "x"));
+    }
+
+    #[test]
+    fn passwords_in_changes_never_show() {
+        let change = UserChange::Add { name: "ben".into(), password: Secret("correct horse".into()), role: Role::Editor };
+        let msg = ClientMsg::ChangeUser { change };
+        assert!(!format!("{msg:?}").contains("horse"));
+        let msg = ClientMsg::ChangePassword { old: Secret("old horse".into()), new: Secret("new horse".into()) };
+        assert!(!format!("{msg:?}").contains("horse"));
+        let back: ClientMsg = serde_json::from_str(&serde_json::to_string(&msg).unwrap()).unwrap();
+        assert_eq!(back, msg);
+    }
 }

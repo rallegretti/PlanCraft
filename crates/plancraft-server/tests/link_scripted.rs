@@ -48,9 +48,9 @@ fn handshake(l: &TcpListener, keys: &Keys) -> (Sender, Receiver, ClientMsg) {
     let (mut s, mut r) = wire::accept(stream, keys).unwrap();
     r.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     assert!(matches!(recv(&mut r), Some(ClientMsg::Hello { .. })));
-    send(&mut s, &ServerMsg::Welcome { protocol: PROTOCOL, server: "scripted".into() });
+    send(&mut s, &ServerMsg::Welcome { protocol: PROTOCOL, server: "scripted".into(), features: Default::default() });
     assert!(matches!(recv(&mut r), Some(ClientMsg::Login { .. })));
-    send(&mut s, &ServerMsg::LoggedIn { user: "ana".into() });
+    send(&mut s, &ServerMsg::LoggedIn { user: "ana".into(), role: Role::Editor });
     let open = recv(&mut r).unwrap();
     (s, r, open)
 }
@@ -223,7 +223,7 @@ fn an_absurd_wait_before_signing_in_again_is_not_taken_as_none() {
         let (mut s, mut r) = wire::accept(stream, &keys).unwrap();
         r.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         assert!(matches!(recv(&mut r), Some(ClientMsg::Hello { .. })));
-        send(&mut s, &ServerMsg::Welcome { protocol: PROTOCOL, server: "scripted".into() });
+        send(&mut s, &ServerMsg::Welcome { protocol: PROTOCOL, server: "scripted".into(), features: Default::default() });
         assert!(matches!(recv(&mut r), Some(ClientMsg::Login { .. })));
         send(&mut s, &ServerMsg::LoginFailed { message: "wait".into(), retry_after_secs: u64::MAX, credentials: false });
         drop((s, r));

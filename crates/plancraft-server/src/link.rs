@@ -166,6 +166,7 @@ pub enum Event {
 enum Input {
     Edited { number: u64, before: Box<Project>, after: Box<Project>, label: String },
     Presence(Option<TaskId>),
+    Password(Secret),
     Close,
     Server { generation: u64, msg: Box<ServerMsg> },
     Lost { generation: u64, why: String },
@@ -268,6 +269,12 @@ impl Link {
     /// The task this person is on, shown to the others.
     pub fn presence(&self, task: Option<TaskId>) {
         let _ = self.inputs.send(Input::Presence(task));
+    }
+
+    /// The password to sign in with from now on (this person changed it), so a connection that
+    /// drops later comes back.
+    pub fn set_password(&self, password: Secret) {
+        let _ = self.inputs.send(Input::Password(password));
     }
 
     /// The events since last asked; the latest plan, if a new one came, last.
@@ -529,6 +536,7 @@ impl Session {
                 self.presence = task;
                 self.send(&ClientMsg::Presence { task });
             }
+            Input::Password(password) => self.account.password = password,
             Input::Server { generation, msg } if generation == self.generation => self.server(*msg),
             Input::Lost { generation, why } if generation == self.generation && self.conn.is_some() => self.lost(&why),
             Input::Server { .. } | Input::Lost { .. } | Input::Close => {}
@@ -727,6 +735,9 @@ impl Session {
             ServerMsg::Pong
             | ServerMsg::Welcome { .. }
             | ServerMsg::LoggedIn { .. }
+            | ServerMsg::Users { .. }
+            | ServerMsg::PasswordChanged
+            | ServerMsg::PlanAdded { .. }
             | ServerMsg::LoginFailed { .. }
             | ServerMsg::Plans { .. }
             | ServerMsg::Opened(_) => {}

@@ -213,6 +213,29 @@ fn the_link_stops_trying_when_the_password_changed() {
     server.stop();
 }
 
+/// A password changed from this PlanCraft is handed to its plans' links, which sign in with it
+/// when they reconnect.
+#[test]
+fn a_link_given_the_new_password_comes_back_with_it() {
+    let s = setup();
+    let server = s.start();
+    let addr = server.addr();
+    let mut ana = Mirror::open(&server, "ana", "Plan.plancraft");
+    ana.wait("connected", Mirror::connected_and_confirmed);
+    signed_in(&server, "ana").change_password(PASSWORD, "a new password").unwrap();
+    ana.link.set_password(Secret("a new password".into()));
+    server.stop();
+    ana.wait("offline", |m| m.status.as_ref().is_some_and(|s| matches!(s.state, State::Offline(_) | State::Connecting)));
+    ana.edit(|p| {
+        p.add_task("Written offline", None);
+    });
+    let server = restart(&s, addr);
+    ana.wait("back with the new password", Mirror::connected_and_confirmed);
+    let ben = Mirror::open(&server, "ben", "Plan.plancraft");
+    assert!(ben.has_task("Written offline"));
+    server.stop();
+}
+
 #[test]
 fn new_ids_are_topped_up_and_too_many_at_once_are_refused() {
     let s = setup();

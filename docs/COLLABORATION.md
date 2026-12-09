@@ -9,7 +9,8 @@ any PlanCraft can be the host.
 Status: phase 1 (the sync engine, `plancraft_core::sync`), phase 2 (the server, `plancraft-server`),
 phase 3 (PlanCraft as a client) and phase 4 (discovery and *Share Folder*) are built. Of phase 5,
 the server program in every package and *Keep sharing* (from every login on) are built; the
-system-wide service is planned below.
+system-wide service is planned below. Phase 6 (managing a server from PlanCraft: people,
+passwords, and moving plans onto it) is built.
 
 ## Off unless someone turns it on
 
@@ -17,13 +18,13 @@ Shared editing is entirely optional and opt-in. Out of the box:
 
 - nothing listens on the network (no server, no port);
 - nothing announces itself or looks for servers on the network (no mDNS until someone shares a
-  folder, or opens the *Open from Server* dialog);
+  folder, or opens the *Open from Server* or *Move to Server* window);
 - no service is installed or started;
 - plans open, edit and save exactly as they do now.
 
 A host runs only when someone starts one (*Share Folder…*, `plancraft serve <folder>` or
 `plancraft-server <folder>`). Their PlanCraft connects only when they open a plan from a
-server. The service installers run only when chosen, and say what they install and how to
+server, move one onto it, or manage it. The service installers run only when chosen, and say what they install and how to
 remove it. `plancraft_core::sync` is plain logic with no networking; nothing calls it for a plan
 opened from a file.
 
@@ -338,17 +339,21 @@ task with an id from someone else's block. Each copy refuses ids outside its own
 One JSON object per frame, tagged by `type`; see the types for the fields.
 
 - From PlanCraft: `hello`, `login`, `list`, `open` (with the version it already has and the change
-  whose reply went missing), `change`, `lease`, `resync`, `presence`, `ping`.
-- From the server: `welcome`, `logged_in`, `login_failed` (with how long to wait, and whether the name or password was wrong), `plans`,
+  whose reply went missing), `change`, `lease`, `resync`, `presence`, `ping`; and, before opening
+  a plan, `users`, `change_user`, `change_password` and `add_plan` (phase 6).
+- From the server: `welcome` (with what it offers, phase 6), `logged_in` (with the person's role
+  for the whole folder), `login_failed` (with how long to wait, and whether the name or password was wrong), `plans`,
   `opened` (the whole plan or only the missed changes, a lease for editors, whether the in-flight
   change went in, who is there), `entry` (to everyone, its author included), `rejected` (conflicts
-  or a reason), `snapshot`, `leased`, `people`, `pong`, `error`, `closing`.
+  or a reason), `snapshot`, `leased`, `people`, `pong`, `error`, `closing`; and `users`,
+  `password_changed` and `plan_added` (phase 6).
 - A connection serves one plan once it has opened it. Its requests are handled one at a time, in
   order, under the plan's lock. A copy that reconnects (same `ClientId`) replaces its old
   connection, which is closed, and requests the old one still sends are dropped; so the answer to
   "did my change go in?" is final.
 - Frames are capped before they are read: 64 KiB, except 65 MiB from an editor with a plan open
-  (a plan's worth of new items), and 128 MiB from the server. Missed changes beyond 32 MB are sent
+  (a plan's worth of new items) or from an editor of the whole folder before opening one (a plan
+  to add), and 128 MiB from the server. Missed changes beyond 32 MB are sent
   as the whole plan instead.
 - Signing in must take under 30 seconds in all (checked by upkeep, however slowly bytes trickle
   in) and 10 requests; at most half the connections may be waiting to sign in, and at most 4 from
@@ -370,8 +375,9 @@ One JSON object per frame, tagged by `type`; see the types for the fields.
   output. The file is read again when it changes, so user commands take effect without a restart,
   on open connections too: someone removed or no longer allowed is disconnected within a moment,
   even if they only listen or ping.
-- Roles: `viewer` (opens and watches), `editor` (also changes), `admin` (meant to manage people
-  from their own PlanCraft later; for now people are managed where the server runs), and `none`; one for the whole folder plus any per plan. A plan someone may
+- Roles: `viewer` (opens and watches), `editor` (also changes; for the whole folder, also adds
+  plans), `admin` (also manages people from their own PlanCraft, phase 6; whoever runs the server
+  manages them too, wherever it runs), and `none`; one for the whole folder plus any per plan. A plan someone may
   not open is not listed, and opening it gives the same answer as a plan that does not exist.
 - Per-plan rules match plan names ignoring case and Unicode form (macOS stores accented names
   decomposed, people type them composed), one rule per plan: `--plan` must be a plan file name,
@@ -742,9 +748,9 @@ the `Replica` and the connection. Merging never runs on the app's thread.
 
 ### Left for later
 
-- Managing people from another computer (an `admin` signed in from their own PlanCraft): for now
-  people are managed where the server runs, in *Share Folder* or with `plancraft serve user …`.
-- Moving the plans open here onto the server in one step (closing them and opening them from it).
+- Moving the plans of the shared folder open here onto its server in one step (closing them here
+  and opening them from it). *Move to Server* (phase 6) moves plans from anywhere else, but
+  refuses a name the folder already has.
 
 ## Phase 5: packaging and services
 
@@ -837,3 +843,112 @@ rights, removed from the same place it was installed from:
 It needs an account to run as, with access to the shared folder (on Windows, a virtual service
 account and access rights on the folder), and owner-only access lists for the server's key and
 users files on Windows.
+
+## Phase 6: managing a server from PlanCraft
+
+For a server nobody sits at (a container, a computer in a cupboard): admins manage people, and
+anyone may change their password and editors put plans on it, from their own PlanCraft over the
+server's encrypted connection. Nothing new listens anywhere. The command line and *Share Folder*
+work as before, on the same users file.
+
+### What a server offers
+
+- `welcome` says what the server offers (`features`: `people`, `password`, `add_plans`); a server
+  from before says nothing, and PlanCraft offers none of it there. The protocol number is
+  unchanged: an older PlanCraft passes over the new fields, and PlanCraft never sends the new
+  requests to a server that does not offer them.
+- `logged_in` says the person's role for the whole folder, so PlanCraft offers only what they may
+  do.
+- Everything here happens on a connection that has signed in but not opened a plan (one with a
+  plan open refuses it), one request at a time, each checked against the users file as it is
+  now: someone demoted a moment ago is refused at their next request.
+
+### People (`users`, `change_user`: admins)
+
+- Only an admin of the whole folder (not of one plan) may see or change who may sign in. `users`
+  answers with every person (name, role, rules for single plans; never a hash) and the folder's
+  plans, to set rules for. `change_user` adds someone, changes a role (for the folder or for one
+  plan, named as the folder lists it), takes a rule away, sets a password or removes someone, and
+  answers with the list as it is then and what the change did.
+- Changes go through `users::Users::change`, as the command line's and *Share Folder*'s do, so
+  none is saved over by another made at the same moment. New passwords are checked and hashed
+  first (two hashes at once at most, sign-ins included), and the admin's own role is checked
+  again under the lock (`manage::change_users`).
+- A server always keeps an admin: removing or demoting the last one is refused, so nobody locks
+  everyone out of managing it from PlanCraft.
+- After its own change the server reads the users file again at once, so access taken away
+  applies to open plans at once, as for any change to the file (a change at the same length
+  within the file system's time resolution would keep the file's stamp).
+- The log says who changed what ("ada changed who may sign in: Added cleo (viewer).") and never a
+  password.
+- In PlanCraft: *Open from Server › Manage People…*, shown to admins once signed in: the same
+  list and forms as *Share Folder* (`dialogs::people`), with *Refresh* for changes made elsewhere.
+
+### Passwords (`change_password`: everyone)
+
+- Anyone signed in may change their own password, giving the current one. A new one that is too
+  short or too long is refused before the current one is checked; checking the current one
+  counts like a sign-in (`Throttle::begin`), so guessing it there is as slow as at sign-in.
+- In PlanCraft: *Open from Server › Change Password…* (the new one twice). The plans open from
+  that server are given the new password (`Link::set_password`), so they sign in with it after a
+  dropped connection; so are they when an admin changes their own password in *Manage People*.
+
+### Adding plans (`add_plan`: editors)
+
+- An editor or admin of the whole folder may add a plan under a new name, unless a rule keeps
+  them from that name. The server reads it as it reads any file (limits apply, values out of
+  range are clamped and logged), saves it as it saves plans, and lists it like the others.
+- Never in place of anything (`manage::PlanToAdd::put`): not over a file, folder or link of that name;
+  nor one differing only in case or Unicode form (one plan's rules cover both, and Windows and
+  the Mac take them for one file); nor a plan shared now whose file was taken away by hand (its
+  next save would land there); nor where the journal of a plan by that name was left (the server
+  would take its changes for the new plan's). An empty file takes the name first (`create_new`,
+  which also works on network shares without hard links), then the plan replaces it in one step:
+  a crash leaves the plan or an empty file, never half a plan. New plan files are owner-only, as
+  everywhere.
+- Additions take turns in the server (after the plan is read), so two cannot take one name. A plan may save at 56 MB at
+  most (as for sharing it), the folder may hold 10,000 plans, and each person may add 20 in a
+  row, then one a minute (disk space).
+- The plan travels as compact JSON inside the message: a string doubles every quote, so a
+  pretty-printed plan near 56 MB would not fit in a frame. PlanCraft refuses a plan too large
+  before sending it.
+- An editor of the whole folder may send a frame a plan's size before opening a plan; a viewer
+  still may not.
+
+### Move to Server (PlanCraft)
+
+*File › Move to Server…* is *Open from Server* for the plan open here: sign in, give it a name
+on the server (its file's name, or else the plan's), *Move Here*. It goes as it is now, unsaved
+changes included, opens from the server, and takes the place of the plan here, which closes
+without asking: everything it held went to the server. Its file, if it has one, stays as it was
+last saved. If the plan went but could not be opened from the server, the plan here stays open
+and the window says so. A plan opened from a server is on one already, and is not offered.
+
+### Tests
+
+- `manage` unit tests: a plan is added but never over anything (any case, either Unicode form, a
+  folder, a link, an old journal), odd names and plans leave nothing behind, an admin changes
+  people but never leaves the server without one.
+- `tests/manage.rs`, against a real server: what it offers and each person's role; an admin
+  adds, changes and removes someone, who is shut out of open plans at once, and the log names
+  who did it and never a password; only admins manage people, the last stays one, and a
+  connection with a plan open refuses it; people change their own password, and guessing the
+  current one is slowed down; editors add plans that others then open, never over one that is
+  there or under a name a rule keeps them from; adding is rationed per person; a viewer cannot
+  send a frame a plan's size.
+- `tests/garbage.rs`: the new requests with junk in every field at every stage (an admin's
+  connection is a stage of its own), changes to people with junk in one field at a time, plans
+  to add with junk names and junk plans; the admin still manages people afterwards.
+- `tests/server.rs`: viewers may only send small frames, also before opening a plan; an editor
+  sends a plan's worth. `tests/link.rs`: a link given a new password signs in with it when it
+  reconnects.
+- The app: `dialogs::server` tests (an admin adds someone and changes their own password, only
+  admins are offered Manage People, a plan moves and opens, the name it gets) and `shared_tests`
+  (a moved plan takes the place of the one here); `dialogs::share` tests the shared list of
+  people.
+
+### Left for later
+
+- A changed password ending that person's other connections: they stay until they drop, as with
+  `plancraft serve user passwd` (a link then signs in with the new password, if it was told).
+- Removing and renaming plans on the server from PlanCraft.

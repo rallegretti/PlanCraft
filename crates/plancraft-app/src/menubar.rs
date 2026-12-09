@@ -29,6 +29,8 @@ use crate::theme;
 
 pub struct MenuInfo {
     pub has_doc: bool,
+    /// The active plan was opened from a server.
+    pub shared: bool,
     pub title: String,
     pub can_undo: bool,
     pub can_redo: bool,
@@ -226,6 +228,16 @@ fn file_menu(ui: &mut Ui, info: &MenuInfo, settings: &AppSettings, push: &dyn Fn
     item(ui, "New from Sample", "", true, Command::NewDemo);
     item(ui, "Open…", "Ctrl+O", true, Command::Open);
     item(ui, "Open from Server…", "", true, Command::OpenFromServer);
+    let moving = ui.add_enabled(doc && !info.shared, egui::Button::new("Move to Server…"));
+    let moving = if info.shared {
+        moving.on_disabled_hover_text("This plan is on a server already")
+    } else {
+        moving.on_hover_text("Put this plan on a PlanCraft Server, so people can work on it together")
+    };
+    if moving.clicked() {
+        push(Command::MoveToServer);
+        ui.close();
+    }
     item(ui, "Share Folder…", "", true, Command::ShareFolder);
     ui.menu_button("Open Recent", |ui| {
         if settings.recent.is_empty() {

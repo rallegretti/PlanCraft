@@ -167,6 +167,17 @@ impl Remotes {
         notices
     }
 
+    /// The password `user` signs in to `server` with from now on (they changed it), for the
+    /// plans open from there: their links sign in with it whenever their connection drops.
+    pub fn set_password(&self, server: &str, user: &str, password: &plancraft_server::protocol::Secret) {
+        let user = user.trim().to_lowercase();
+        for r in self.map.values() {
+            if crate::settings::same_address(&r.server, server) && r.user.trim().to_lowercase() == user {
+                r.link.set_password(password.clone());
+            }
+        }
+    }
+
     /// The task this person is on in the plan `active` (none in the others, so a plan left for
     /// another tab does not keep showing them on a task); sent only when it changes.
     pub fn presence(&mut self, active: Option<u64>, task: Option<TaskId>) {
@@ -181,7 +192,7 @@ impl Remotes {
 }
 
 /// A PlanCraft Server on a free local port for the app's tests: a folder with `Plan.plancraft`,
-/// users ana and ben (editors) and vic (viewer), all with [`test_server::PASSWORD`].
+/// users ana and ben (editors), vic (viewer) and ada (admin), all with [`test_server::PASSWORD`].
 #[cfg(test)]
 pub mod test_server {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -215,6 +226,7 @@ pub mod test_server {
             users.add("ana", PASSWORD, Role::Editor).unwrap();
             users.add("ben", PASSWORD, Role::Editor).unwrap();
             users.add("vic", PASSWORD, Role::Viewer).unwrap();
+            users.add("ada", PASSWORD, Role::Admin).unwrap();
             users.save().unwrap();
             let mut o = Options::new(folder, config, "127.0.0.1:0".parse().unwrap(), plancraft_server::quiet());
             o.not_signed_in_per_address = 64;
@@ -223,6 +235,11 @@ pub mod test_server {
 
         pub fn address(&self) -> String {
             self.running.addr().to_string()
+        }
+
+        /// The shared folder.
+        pub fn folder(&self) -> std::path::PathBuf {
+            self._dir.0.join("shared")
         }
     }
 

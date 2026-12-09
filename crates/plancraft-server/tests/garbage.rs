@@ -104,6 +104,16 @@ fn junk_changes() -> Vec<Value> {
     out
 }
 
+/// The common setup, with ada as an admin.
+fn admin_setup() -> Setup {
+    let s = setup();
+    plancraft_server::users::Users::change(&plancraft_server::server::users_path(&s.config), |u| {
+        u.add("ada", PASSWORD, plancraft_server::protocol::Role::Admin)
+    })
+    .unwrap();
+    s
+}
+
 /// Every message type with junk in each field, and some frames that are no message at all.
 fn junk_messages() -> Vec<Vec<u8>> {
     let fields: Vec<(&str, Vec<&str>)> = vec![
@@ -116,6 +126,10 @@ fn junk_messages() -> Vec<Vec<u8>> {
         ("resync", vec![]),
         ("presence", vec!["task"]),
         ("ping", vec![]),
+        ("users", vec![]),
+        ("change_user", vec!["change"]),
+        ("change_password", vec!["old", "new"]),
+        ("add_plan", vec!["name", "plan"]),
         ("no_such_type", vec!["x"]),
     ];
     let mut out = Vec::new();
@@ -130,23 +144,57 @@ fn junk_messages() -> Vec<Vec<u8>> {
     for change in junk_changes() {
         out.push(serde_json::to_vec(&json!({"type": "change", "change": change})).unwrap());
     }
+    // Changes to who may sign in that look nearly right: junk in one field at a time.
+    let ops: Vec<(&str, Vec<(&str, Value)>)> = vec![
+        ("add", vec![("name", json!("junk person")), ("password", json!("correct horse battery")), ("role", json!("viewer"))]),
+        ("password", vec![("name", json!("junk person")), ("password", json!("correct horse battery"))]),
+        ("role", vec![("name", json!("junk person")), ("role", json!("editor")), ("plan", json!("Plan.plancraft"))]),
+        ("clear_plan", vec![("name", json!("junk person")), ("plan", json!("Plan.plancraft"))]),
+        ("remove", vec![("name", json!("junk person"))]),
+        ("no_such_op", vec![("name", json!("junk person"))]),
+    ];
+    for (op, fields) in &ops {
+        for junk_at in 0..fields.len() {
+            for junk in junk_values() {
+                let mut change = serde_json::Map::new();
+                change.insert("op".into(), json!(op));
+                for (i, (k, v)) in fields.iter().enumerate() {
+                    change.insert((*k).into(), if i == junk_at { junk.clone() } else { v.clone() });
+                }
+                out.push(serde_json::to_vec(&json!({"type": "change_user", "change": change})).unwrap());
+            }
+        }
+    }
+    // Plans to add with a junk name, and junk for a plan; a junk current password (with a new
+    // one too short, so the tries never slow down the sweep's own sign-ins).
+    let plan = serde_json::to_string(&plancraft_core::sample::demo_project(plancraft_core::dates::ymd(2026, 1, 5).unwrap())).unwrap();
+    for junk in junk_values() {
+        out.push(serde_json::to_vec(&json!({"type": "add_plan", "name": junk, "plan": plan})).unwrap());
+        out.push(serde_json::to_vec(&json!({"type": "add_plan", "name": "Junk.plancraft", "plan": junk})).unwrap());
+        out.push(serde_json::to_vec(&json!({"type": "change_password", "old": junk, "new": "short"})).unwrap());
+    }
     for raw in [&b""[..], b"null", b"[]", b"{", b"\xff\xfe", b"{\"type\":", b"{\"type\":\"ping\"}trailing"] {
         out.push(raw.to_vec());
     }
     out
 }
 
-/// A connection at each stage: fresh, signed in, and with the plan open.
+/// A connection at each stage: fresh, signed in (an editor, and an admin), and with the plan
+/// open.
 fn connections(server: &Running) -> Vec<(&'static str, Client)> {
     let fresh = Client::connect(server.addr(), &plancraft_server::wire::Trust::FirstUse, "junk").unwrap();
     let signed = signed_in(server, "ana");
+    let admin = signed_in(server, "ada");
     let mut open = signed_in(server, "ben");
     open.open("Plan.plancraft", ClientId::new(), None, None).unwrap();
-    vec![("fresh", fresh), ("signed in", signed), ("open", open)]
+    vec![("fresh", fresh), ("signed in", signed), ("admin", admin), ("open", open)]
 }
 
-/// The server answers, the plan still opens, and it reads back as a valid plan.
+/// The server answers, the plan still opens, and it reads back as a valid plan; the admin still
+/// manages people.
 fn still_fine(server: &Running) {
+    let mut ada = signed_in(server, "ada");
+    assert!(ada.users().unwrap().users.iter().any(|u| u.name == "ana"));
     let mut c = signed_in(server, "ana");
     assert!(matches!(c.request(&ClientMsg::Ping).unwrap(), ServerMsg::Pong));
     let opened = c.open("Plan.plancraft", ClientId::new(), None, None).unwrap();
@@ -161,7 +209,7 @@ fn still_fine(server: &Running) {
 #[test]
 fn junk_in_every_field_at_every_stage() {
     count_panics();
-    let s = setup();
+    let s = admin_setup();
     let server = s.start();
     let messages = junk_messages();
     for (stage, _) in connections(&server) {
@@ -225,7 +273,7 @@ proptest! {
     #[test]
     fn random_changes_never_break_the_server(patches in prop::collection::vec(json_value(), 1..8)) {
         count_panics();
-        let s = setup();
+        let s = admin_setup();
         let server = s.start();
         let mut c = signed_in(&server, "ana");
         c.open("Plan.plancraft", ClientId::new(), None, None).unwrap();
