@@ -83,6 +83,19 @@ impl Cell {
     }
 }
 
+/// Where a cell's text of `width` starts: after the padding, indent, expander and icons
+/// (`text_left`) when the column is left aligned, ending at the right padding when right
+/// aligned, and about the cell's center when centered. Read mode and the editors (the text
+/// editor's rect and the choice editor's value) all take their x from here, so the text
+/// doesn't move between them (issue 69).
+fn text_x(align: Align, text_left: f32, r: Rect, width: f32) -> f32 {
+    match align {
+        Align::Max => r.right() - 5.0 - width,
+        Align::Center => r.center().x - width / 2.0,
+        Align::Min => text_left,
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Edit {
     pub row: usize,
@@ -519,11 +532,7 @@ pub fn show(
                 let color = content.color.unwrap_or(theme::pal().TEXT);
                 // Right-to-left text (Hebrew, Arabic) shows in display order.
                 let galley = cp.layout_no_wrap(plancraft_core::bidi::display(&content.text).into_owned(), cell_font.clone(), color);
-                let gx = match def.align {
-                    Align::Max => r.right() - 5.0 - galley.size().x,
-                    Align::Center => r.center().x - galley.size().x / 2.0,
-                    Align::Min => tx,
-                };
+                let gx = text_x(def.align, tx, r, galley.size().x);
                 let gpos = pos2(gx, r.center().y - galley.size().y / 2.0);
                 let width = galley.size().x;
                 if content.bold {
@@ -726,13 +735,15 @@ pub fn show(
             Editor::Choice(options) => {
                 body_painter.rect_filled(r, 0.0, theme::pal().BG);
                 body_painter.rect_stroke(r.shrink(0.5), 0.0, Stroke::new(1.5, theme::pal().ACCENT), StrokeKind::Inside);
-                body_painter.text(
-                    pos2(r.left() + 5.0, r.center().y),
-                    Align2::LEFT_CENTER,
-                    &edit.text,
+                // The chosen value sits where read mode paints the cell's text: after the
+                // padding, indent, expander and icons, aligned as the column is (issue 69).
+                let galley = body_painter.layout_no_wrap(
+                    plancraft_core::bidi::display(&edit.text).into_owned(),
                     cell_font.clone(),
                     theme::pal().TEXT,
                 );
+                let gx = text_x(def.align, tx, r, galley.size().x);
+                body_painter.galley(pos2(gx, r.center().y - galley.size().y / 2.0), galley, theme::pal().TEXT);
                 let area = egui::Area::new(cfg.id.with("choice"))
                     .order(egui::Order::Foreground)
                     .fixed_pos(pos2(r.left(), r.bottom()))
@@ -1158,6 +1169,46 @@ mod tests {
         h.event(press(false));
         h.run_steps(2);
         assert!(h.state().events.contains(&GridEvent::Commit { row: 0, col: 1, text: "Choice 39".into() }), "{:?}", h.state().events);
+    }
+
+    /// Regression (issue 69, found while fixing it): the choice editor's value is placed like
+    /// the read-mode text, through the same `text_x`, so a centered or right-aligned choice
+    /// column (Mode, Show on Board, flag fields) keeps its alignment while open. Before, the
+    /// value was painted at the cell's left edge whatever the column's alignment or inset.
+    #[test]
+    fn text_x_follows_the_column_alignment() {
+        // A cell 100..300 with an indent and an expander: the text starts at 100 + 5 + 20 + 14.
+        let r = Rect::from_min_max(pos2(100.0, 10.0), pos2(300.0, 32.0));
+        let text_left = 139.0;
+        let width = 40.0;
+        // Left aligned: at the text's start, after the padding, indent and expander.
+        assert_eq!(text_x(Align::Min, text_left, r, width), 139.0);
+        // Right aligned: ending at the right padding.
+        assert_eq!(text_x(Align::Max, text_left, r, width), 300.0 - 5.0 - width);
+        // Centered: about the cell's center.
+        assert_eq!(text_x(Align::Center, text_left, r, width), 200.0 - width / 2.0);
+    }
+
+    /// Regression (issue 69): the choice editor opens and works on a centered column, where its
+    /// value is now centered like the read-mode text.
+    #[test]
+    fn a_centered_choice_column_edits_and_picks() {
+        let mut h = harness(vec![ColumnDef::new("Mode", 120.0).center().choice(&["Auto", "Manual"])], 3, None);
+        focus(&mut h, (1, 0));
+        h.key_press(Key::F2);
+        h.run_steps(3);
+        assert_eq!(h.state().grid.editing.as_ref().map(|e| (e.row, e.col)), Some((1, 0)));
+        use egui_kittest::kittest::Queryable;
+        let item = h.get_by_label("Manual").rect().center();
+        let press =
+            |pressed| egui::Event::PointerButton { pos: item, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        h.event(egui::Event::PointerMoved(item));
+        h.run_steps(2);
+        h.event(press(true));
+        h.run_steps(1);
+        h.event(press(false));
+        h.run_steps(2);
+        assert!(h.state().events.contains(&GridEvent::Commit { row: 1, col: 0, text: "Manual".into() }), "{:?}", h.state().events);
     }
 
     /// Regression (issue 69): the editor's text must start exactly where read mode paints the
