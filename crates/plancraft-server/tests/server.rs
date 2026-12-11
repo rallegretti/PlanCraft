@@ -376,7 +376,7 @@ fn a_viewer_sending_refused_requests_without_reading_holds_nobody_up() {
 }
 
 #[test]
-fn viewers_and_people_without_a_plan_may_only_send_small_frames() {
+fn viewers_may_only_send_small_frames() {
     let s = setup();
     let server = s.start();
     let mut vic = signed_in(&server, "vic");
@@ -389,9 +389,16 @@ fn viewers_and_people_without_a_plan_may_only_send_small_frames() {
             Err(_) => break,
         }
     }
+    // Before opening a plan too.
+    let mut vic = signed_in(&server, "vic");
+    let _ = vic.send_raw(&vec![b' '; 200_000]);
+    assert!(vic.recv().is_err());
+    // An editor of the whole folder may send a plan's worth before opening one (to add a plan).
     let mut ana = signed_in(&server, "ana");
-    let _ = ana.send_raw(&vec![b' '; 200_000]);
-    assert!(ana.recv().is_err());
+    let mut large = vec![b' '; 200_000];
+    large.extend_from_slice(&serde_json::to_vec(&ClientMsg::Ping).unwrap());
+    ana.send_raw(&large).unwrap();
+    assert!(matches!(ana.recv().unwrap(), ServerMsg::Pong));
     server.stop();
 }
 

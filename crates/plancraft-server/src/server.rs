@@ -17,11 +17,11 @@ use std::time::{Duration, Instant};
 use plancraft_core::guard;
 use plancraft_core::io::DiskStamp;
 
-use crate::Log;
 use crate::plan::{Allowances, Broken, Budget, ConnId, Joined, Out, Outbox, SharedPlan, Subscriber};
-use crate::protocol::{ClientMsg, MAX_CLIENT_FRAME, MAX_LOGIN_FRAME, PROTOCOL, PlanInfo, Role, ServerMsg};
-use crate::users::{Gate, Throttle, User, Users};
+use crate::protocol::{ClientMsg, Features, MAX_CLIENT_FRAME, MAX_LOGIN_FRAME, PROTOCOL, PlanInfo, Role, ServerMsg};
+use crate::users::{Gate, NewPassword, Throttle, User, Users};
 use crate::wire::{self, Fingerprint, Keys};
+use crate::{Log, manage};
 
 /// Most connections at once. The target is 5–10 people, each with a few plans open; each
 /// connection takes three file handles, and macOS gives a program 256 by default.
@@ -55,6 +55,10 @@ const MAX_PLAN_NAME_BYTES: usize = 255;
 const HASHING_AT_ONCE: usize = 2;
 /// How long stopping waits for connections to end.
 const STOP_WAIT: Duration = Duration::from_secs(5);
+/// Plans one person may add in a row ...
+const ADD_BURST: f64 = 20.0;
+/// ... then one every minute: each takes disk space.
+const ADD_REFILL: Duration = Duration::from_secs(60);
 
 /// How to run a server.
 #[derive(Clone)]
@@ -160,6 +164,10 @@ struct Shared {
     /// connections) cannot take the whole budget.
     large_senders: Mutex<HashSet<String>>,
     allowances: Allowances,
+    /// Plans being added take turns, so two cannot both take one name.
+    adding: Mutex<()>,
+    /// Plans each person may still add now, by account (see [`ADD_BURST`]).
+    add_allowances: Mutex<HashMap<String, (f64, Instant)>>,
     /// Counts up whenever the users file was read again.
     users_generation: AtomicU64,
     /// The server's announcement on the network, withdrawn first thing when stopping.
@@ -192,6 +200,35 @@ impl Shared {
     /// `user` as the users file has them now (`None`: removed).
     fn fresh(&self, user: &User) -> Option<User> {
         self.users().ok()?.get(&user.name).cloned()
+    }
+
+    /// Reads the users file again at the next look, after the server changed it: a change saved
+    /// within the file system's time resolution, at the same length (`editor` to `viewer`),
+    /// would keep the stamp.
+    fn users_changed(&self) {
+        *lock(&self.users_cache) = None;
+        // Upkeep takes away access that is gone now, on open plans too.
+        let _ = self.users();
+    }
+
+    /// Whether `user` may add another plan now; `take` uses one up.
+    fn may_add(&self, user: &str, take: bool) -> bool {
+        let now = Instant::now();
+        let mut all = lock(&self.add_allowances);
+        let refill = |(left, since): (f64, Instant)| {
+            (left + now.saturating_duration_since(since).as_secs_f64() / ADD_REFILL.as_secs_f64()).min(ADD_BURST)
+        };
+        // Full allowances need no entry: forget them, so the map stays small.
+        all.retain(|_, a| refill(*a) < ADD_BURST);
+        let key = user.to_lowercase();
+        let left = all.get(&key).copied().map_or(ADD_BURST, refill);
+        if left < 1.0 {
+            return false;
+        }
+        if take {
+            all.insert(key, (left - 1.0, now));
+        }
+        true
     }
 }
 
@@ -241,6 +278,8 @@ pub fn start(options: Options) -> Result<Running, String> {
         large_senders: Mutex::new(HashSet::new()),
         max_inbound: options.max_inbound_bytes,
         allowances: Allowances::default(),
+        adding: Mutex::new(()),
+        add_allowances: Mutex::new(HashMap::new()),
         users_generation: AtomicU64::new(0),
         announcer: Mutex::new(None),
         stop: AtomicBool::new(false),
@@ -562,6 +601,8 @@ fn serve(shared: &Arc<Shared>, conn: ConnId, stream: TcpStream, socket: Option<A
         // Small frames only, except from an editor with a plan open (a change can be large).
         let max = match &stage {
             Stage::Open { role, .. } if role.can_edit() => MAX_CLIENT_FRAME,
+            // An editor of the whole folder may add a plan: a whole plan in one frame.
+            Stage::SignedIn(user) if user.role.can_edit() => MAX_CLIENT_FRAME,
             _ => MAX_LOGIN_FRAME,
         };
         // A large frame (a big change) needs room in the budget for all connections: one editor
@@ -570,7 +611,7 @@ fn serve(shared: &Arc<Shared>, conn: ConnId, stream: TcpStream, socket: Option<A
         // keep it.
         let reserved = std::cell::Cell::new(0usize);
         let sender_name = match &stage {
-            Stage::Open { user, .. } => Some(user.name.to_lowercase()),
+            Stage::Open { user, .. } | Stage::SignedIn(user) => Some(user.name.to_lowercase()),
             _ => None,
         };
         let holds_place = std::cell::Cell::new(false);
@@ -679,7 +720,7 @@ fn handle(ctx: &Ctx, stage: &mut Stage, msg: ClientMsg) -> bool {
                 ));
                 return false;
             }
-            out.push(&ServerMsg::Welcome { protocol: PROTOCOL, server: shared.name.clone() });
+            out.push(&ServerMsg::Welcome { protocol: PROTOCOL, server: shared.name.clone(), features: Features::ALL });
             *stage = Stage::SignIn;
         }
         (Stage::Hello, _) => {
@@ -690,7 +731,7 @@ fn handle(ctx: &Ctx, stage: &mut Stage, msg: ClientMsg) -> bool {
             if let Some(u) = sign_in(shared, ip, out, &user, &password.0) {
                 let _ = receiver.set_read_timeout(Some(IDLE_TIMEOUT));
                 (shared.log)(&format!("{} signed in from {}", u.name, ip.map(|i| i.to_string()).unwrap_or_default()));
-                out.push(&ServerMsg::LoggedIn { user: u.name.clone() });
+                out.push(&ServerMsg::LoggedIn { user: u.name.clone(), role: u.role });
                 lock(&shared.not_signed_in).remove(&conn);
                 *stage = Stage::SignedIn(u);
             }
@@ -704,6 +745,8 @@ fn handle(ctx: &Ctx, stage: &mut Stage, msg: ClientMsg) -> bool {
             match msg {
                 ClientMsg::List => {
                     out.push(&ServerMsg::Plans { plans: list(shared, &user) });
+                    // A role changed meanwhile decides how large the next frame may be.
+                    *stage = Stage::SignedIn(user);
                 }
                 ClientMsg::Open { plan, client, known, in_flight } => {
                     let role = user.role_for(&plan);
@@ -721,8 +764,30 @@ fn handle(ctx: &Ctx, stage: &mut Stage, msg: ClientMsg) -> bool {
                 _ => {}
             }
         }
+        (
+            Stage::SignedIn(user),
+            msg @ (ClientMsg::Users | ClientMsg::ChangeUser { .. } | ClientMsg::ChangePassword { .. } | ClientMsg::AddPlan { .. }),
+        ) => {
+            let Some(user) = shared.fresh(user) else {
+                out.push(&ServerMsg::Closing { message: "you can no longer sign in to this server".into(), for_good: true });
+                return false;
+            };
+            manage_request(ctx, &user, msg);
+            // A role changed meanwhile decides how large the next frame may be.
+            *stage = Stage::SignedIn(user);
+        }
         (Stage::SignedIn(_), _) => error("open a plan first"),
-        (Stage::Open { .. }, ClientMsg::Hello { .. } | ClientMsg::Login { .. } | ClientMsg::List | ClientMsg::Open { .. }) => {
+        (
+            Stage::Open { .. },
+            ClientMsg::Hello { .. }
+            | ClientMsg::Login { .. }
+            | ClientMsg::List
+            | ClientMsg::Open { .. }
+            | ClientMsg::Users
+            | ClientMsg::ChangeUser { .. }
+            | ClientMsg::ChangePassword { .. }
+            | ClientMsg::AddPlan { .. },
+        ) => {
             error("this connection already has a plan open");
         }
         (Stage::Open { user, name, slot, .. }, msg) => {
@@ -823,7 +888,123 @@ fn sign_in(shared: &Arc<Shared>, ip: Option<IpAddr>, out: &Outbox, user: &str, p
 
 /// A name from the network, safe to show in a log or message.
 fn printable(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).take(80).collect()
+    manage::printable(s, 80)
+}
+
+/// Managing the server from PlanCraft (docs/COLLABORATION.md › Phase 6), for `user` as the users
+/// file has them now: admins see and change who may sign in, everyone changes their own password,
+/// editors of the whole folder add plans.
+fn manage_request(ctx: &Ctx, user: &User, msg: ClientMsg) {
+    let Ctx { shared, ip, out, .. } = *ctx;
+    // Not allowed: asking again will not change that.
+    let refuse = |message: String| {
+        out.push(&ServerMsg::Error { message, for_good: true });
+    };
+    let failed = |message: String| {
+        out.push(&ServerMsg::Error { message, for_good: false });
+    };
+    let who = printable(&user.name);
+    let user_list = |done: Option<String>| match shared.users() {
+        Ok(users) => {
+            out.push(&ServerMsg::Users { users: manage::user_infos(&users), plans: manage::plan_names(&shared.folder), done });
+        }
+        Err(e) => {
+            (shared.log)(&format!("cannot read the users file: {e}"));
+            failed("the server cannot read its users file".into());
+        }
+    };
+    match msg {
+        ClientMsg::Users if user.role == Role::Admin => user_list(None),
+        ClientMsg::ChangeUser { change } if user.role == Role::Admin => {
+            let hashed = match shared.gate.run(|| manage::hash_for(&change)) {
+                Ok(h) => h,
+                Err(e) => return refuse(e),
+            };
+            match manage::change_users(&shared.users, &user.name, &change, hashed.as_ref()) {
+                Ok(done) => {
+                    (shared.log)(&format!("{who} changed who may sign in: {done}"));
+                    shared.users_changed();
+                    user_list(Some(done));
+                }
+                Err(e) => failed(e),
+            }
+        }
+        ClientMsg::Users | ClientMsg::ChangeUser { .. } => refuse(manage::ONLY_ADMINS.into()),
+        ClientMsg::ChangePassword { old, new } => {
+            // Checked before the current password, so a too-short new one costs no try.
+            if let Err(e) = crate::users::check_password(&new.0) {
+                return refuse(e);
+            }
+            // The current password counts like a sign-in: guessing it here is as slow as there.
+            if let Err(wait) = lock(&shared.throttle).begin(&user.name, ip) {
+                return failed(format!("too many wrong passwords; try again in {} seconds", wait.as_secs().max(1)));
+            }
+            let right = match shared.users() {
+                Ok(users) => shared.gate.run(|| users.verify(&user.name, &old.0).is_some()),
+                Err(e) => {
+                    (shared.log)(&format!("cannot read the users file: {e}"));
+                    return failed("the server cannot read its users file".into());
+                }
+            };
+            if !right {
+                (shared.log)(&format!("{who} gave a wrong current password when changing it"));
+                return failed("your current password is wrong".into());
+            }
+            lock(&shared.throttle).succeeded(&user.name, ip);
+            let hashed = match shared.gate.run(|| NewPassword::new(&new.0)) {
+                Ok(h) => h,
+                Err(e) => return refuse(e),
+            };
+            match Users::change(&shared.users, |u| u.set_password_with(&user.name, &hashed)) {
+                Ok(()) => {
+                    (shared.log)(&format!("{who} changed their password"));
+                    shared.users_changed();
+                    out.push(&ServerMsg::PasswordChanged);
+                }
+                Err(e) => failed(manage::printable(&e, 300)),
+            }
+        }
+        ClientMsg::AddPlan { name, plan } => {
+            if !user.role.can_edit() {
+                return refuse("only editors and admins can add plans to this server".into());
+            }
+            if valid_plan_name(&name) && !user.role_for(&name).can_edit() {
+                return refuse(format!("you may not add a plan named {}", printable(&name)));
+            }
+            let rationed = "you added many plans in a short time; try again in a minute";
+            if !shared.may_add(&user.name, false) {
+                return failed(rationed.into());
+            }
+            // Read before taking turns: a large plan takes a moment.
+            let to_add = match manage::PlanToAdd::read(&name, &plan, crate::plan::MAX_SHARED_BYTES) {
+                Ok(p) => p,
+                Err(e) => return failed(e),
+            };
+            drop(plan);
+            // One at a time: the name is free when looked at, and still free when taken.
+            let _turn = lock(&shared.adding);
+            if !shared.may_add(&user.name, false) {
+                return failed(rationed.into());
+            }
+            let key = crate::users::plan_key(&name);
+            // A plan shared now whose file went (removed by hand): its next save would land there.
+            if lock(&shared.plans).keys().any(|k| crate::users::plan_key(k) == key) {
+                return failed(format!("there is already a plan named {} on the server", printable(&name)));
+            }
+            match to_add.put(&shared.folder, &name) {
+                Ok(()) => {
+                    shared.may_add(&user.name, true);
+                    (shared.log)(&format!("{who} added the plan {name} ({} tasks)", to_add.tasks));
+                    for note in &to_add.notes {
+                        (shared.log)(&format!("{name}: {note}"));
+                    }
+                    out.push(&ServerMsg::PlanAdded { name });
+                }
+                Err(e) => failed(e),
+            }
+        }
+        _ => {}
+    }
 }
 
 /// A plan file directly in the shared folder: no folders, no hidden files, no way out.

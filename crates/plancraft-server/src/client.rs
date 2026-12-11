@@ -4,7 +4,10 @@
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-use crate::protocol::{ClientId, ClientMsg, Known, MAX_SERVER_FRAME, Opened, PROTOCOL, PlanInfo, Secret, ServerMsg};
+use crate::protocol::{
+    ClientId, ClientMsg, Features, Known, MAX_CLIENT_FRAME, MAX_SERVER_FRAME, Opened, PROTOCOL, PlanInfo, Role, Secret, ServerMsg,
+    UserChange, UserInfo,
+};
 use crate::wire::{self, Fingerprint, Trust, WireError};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -34,6 +37,21 @@ pub struct Client {
     pub fingerprint: Fingerprint,
     /// The server's name.
     pub server: String,
+    /// What the server offers beyond opening plans.
+    pub features: Features,
+    /// This person's role for the whole folder, once signed in (`None` before, and from servers
+    /// that do not say).
+    pub role: Role,
+}
+
+/// Who may sign in, as an admin sees them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UserList {
+    pub users: Vec<UserInfo>,
+    /// The plans in the folder, for rules about single plans.
+    pub plans: Vec<String>,
+    /// What the change just made did.
+    pub done: Option<String>,
 }
 
 fn unexpected(msg: &ServerMsg) -> ClientError {
@@ -67,9 +85,12 @@ impl Client {
         let stream = stream.ok_or_else(|| WireError::Io(last.unwrap_or_else(|| std::io::Error::other("no address to connect to"))))?;
         stream.set_read_timeout(Some(CONNECT_TIMEOUT)).map_err(WireError::Io)?;
         let (sender, receiver, fingerprint) = wire::connect(stream, trust)?;
-        let mut client = Client { sender, receiver, fingerprint, server: String::new() };
+        let mut client = Client { sender, receiver, fingerprint, server: String::new(), features: Features::default(), role: Role::None };
         match client.request(&ClientMsg::Hello { protocol: PROTOCOL, app: app.into() })? {
-            ServerMsg::Welcome { server, .. } => client.server = server,
+            ServerMsg::Welcome { server, features, .. } => {
+                client.server = server;
+                client.features = features;
+            }
             other => return Err(unexpected(&other)),
         }
         Ok(client)
@@ -118,9 +139,10 @@ impl Client {
 
     pub fn login(&mut self, user: &str, password: &str) -> Result<String, ClientError> {
         match self.request(&ClientMsg::Login { user: user.into(), password: Secret(password.into()) })? {
-            ServerMsg::LoggedIn { user } => {
+            ServerMsg::LoggedIn { user, role } => {
                 // Signed in: the server allows two minutes between messages from now on.
                 self.set_read_timeout(None)?;
+                self.role = role;
                 Ok(user)
             }
             other => Err(unexpected(&other)),
@@ -130,6 +152,51 @@ impl Client {
     pub fn list(&mut self) -> Result<Vec<PlanInfo>, ClientError> {
         match self.request(&ClientMsg::List)? {
             ServerMsg::Plans { plans } => Ok(plans),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Who may sign in (admins).
+    pub fn users(&mut self) -> Result<UserList, ClientError> {
+        match self.request(&ClientMsg::Users)? {
+            ServerMsg::Users { users, plans, done } => Ok(UserList { users, plans, done }),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Changes who may sign in (admins): the list as it is then, saying what the change did.
+    pub fn change_user(&mut self, change: UserChange) -> Result<UserList, ClientError> {
+        match self.request(&ClientMsg::ChangeUser { change })? {
+            ServerMsg::Users { users, plans, done } => Ok(UserList { users, plans, done }),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Changes this person's own password.
+    pub fn change_password(&mut self, old: &str, new: &str) -> Result<(), ClientError> {
+        match self.request(&ClientMsg::ChangePassword { old: Secret(old.into()), new: Secret(new.into()) })? {
+            ServerMsg::PasswordChanged => Ok(()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Adds `plan` to the server's folder as `name` (editors of the whole folder); returns the
+    /// name it was added as. Refused before sending when it would not fit in one frame.
+    pub fn add_plan(&mut self, name: &str, plan: &plancraft_core::model::Project) -> Result<String, ClientError> {
+        // Compact: a plan inside a message is a string, and every quote in it doubles.
+        let text = serde_json::to_string(plan).map_err(|e| ClientError::Unexpected(e.to_string()))?;
+        let bytes = serde_json::to_vec(&ClientMsg::AddPlan { name: name.into(), plan: text })
+            .map_err(|e| ClientError::Unexpected(e.to_string()))?;
+        if bytes.len() > MAX_CLIENT_FRAME {
+            return Err(ClientError::Refused(format!(
+                "the plan is too large to move to a server ({} MB; at most {} MB)",
+                bytes.len() / (1024 * 1024),
+                MAX_CLIENT_FRAME / (1024 * 1024)
+            )));
+        }
+        self.sender.send(&bytes)?;
+        match self.recv()? {
+            ServerMsg::PlanAdded { name } => Ok(name),
             other => Err(unexpected(&other)),
         }
     }

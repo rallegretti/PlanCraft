@@ -35,6 +35,8 @@
 - *Share Folder › Keep sharing* (`plancraft_server::background` and `login`) installs the person's own login item (systemd user unit, LaunchAgent, `Run` key) only when ticked, and Stop Sharing takes it away. A background server is asked to stop with its stop-request file, never killed, before its login item is taken away (on macOS only once it has stopped: taking a LaunchAgent away signals it); tests of the real login items stay `#[ignore]` (`tests/login.rs`) and never touch one that is already installed.
 - The server (`plancraft-server`) writes every accepted change and id lease to the plan's journal (fsync) before anyone hears of it, and never overwrites a plan file changed outside it. Its crypto is Noise via `snow` with pure-Rust primitives (TLS crates need C). Extend `plan/tests.rs` (crash points) and `tests/garbage.rs` (every message × junk) with any new record or message.
 
+- Managing a server from PlanCraft (docs/COLLABORATION.md › Phase 6: people, passwords, adding plans) happens on a connection signed in without a plan open, each request checked against the users file as it is now. `plancraft_server::manage` never leaves a server without an admin and never adds a plan in place of anything in the folder. New requests are advertised in `Features` (the protocol number stays), and need tests in `tests/manage.rs` and the `tests/garbage.rs` sweep.
+
 ## MCP security
 - The HTTP server requires `Authorization: Bearer <token>` with a fresh random token per server start (`plancraft_mcp::session`), on top of the Origin/Host checks. The desktop app publishes URL + token in the owner-only `mcp-session.json`; `plancraft mcp --attach` relays stdio to the app using it (the recommended Claude Code setup). Never log the token or put it in a URL.
 

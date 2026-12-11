@@ -112,7 +112,8 @@ fn same_name(a: &str, b: &str) -> bool {
     a.trim().to_lowercase() == b.trim().to_lowercase()
 }
 
-fn check_password(password: &str) -> Result<(), String> {
+/// Whether a new password is long enough, and not absurdly long.
+pub fn check_password(password: &str) -> Result<(), String> {
     let n = password.chars().count();
     if n < MIN_PASSWORD_CHARS {
         return Err(format!("a password needs at least {MIN_PASSWORD_CHARS} characters"));

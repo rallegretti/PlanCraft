@@ -42,7 +42,8 @@ Usage:
   plancraft-server user remove NAME
   plancraft-server user list
       Manages who may sign in (each command also takes --config DIR).
-      Roles: viewer (opens plans), editor (also changes them), admin.
+      Roles: viewer (opens plans), editor (also changes them, and adds plans),
+      admin (also manages people from their own PlanCraft).
       With --plan, the role applies to that plan only ('none' hides it).
 
   plancraft-server fingerprint [--config DIR]

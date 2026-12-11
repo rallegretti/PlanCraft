@@ -1398,6 +1398,7 @@ impl PlanCraftApp {
                     self.server_dialog = Some(dialogs::server::OpenFromServer::new_with(&self.settings, browse));
                 }
             }
+            Command::MoveToServer => self.move_to_server(),
             Command::ShareFolder => {
                 if self.share_dialog.is_none() {
                     match plancraft_server::server::default_config() {
@@ -2049,6 +2050,7 @@ impl PlanCraftApp {
             .unwrap_or_default();
         MenuInfo {
             has_doc: doc.is_some(),
+            shared: doc.is_some_and(|d| d.shared.is_some()),
             title: doc.map(|d| d.title()).unwrap_or_default(),
             can_undo: doc.is_some_and(|d| d.can_undo()),
             can_redo: doc.is_some_and(|d| d.can_redo()),
@@ -2496,6 +2498,18 @@ impl PlanCraftApp {
                     "Statistics" => Command::Statistics,
                     "Mcp" => Command::McpPanel,
                     "OpenServer" => Command::OpenFromServer,
+                    "MoveServer" => Command::MoveToServer,
+                    // Made-up states of the server window (no server contacted).
+                    "ServerPlans" | "ServerPeople" | "MoveServerSignedIn" => {
+                        let moving = (name == "MoveServerSignedIn")
+                            .then(|| {
+                                let ws = lock(&self.ws);
+                                ws.active_doc().map(|d| dialogs::server::Moving::new(d.handle, &d.title(), d.path.as_deref()))
+                            })
+                            .flatten();
+                        self.server_dialog = Some(dialogs::server::OpenFromServer::sample(&self.settings, name == "ServerPeople", moving));
+                        continue;
+                    }
                     "Share" => Command::ShareFolder,
                     "Assign" => Command::AssignResources,
                     "External" => Command::ExternalLinks,
@@ -3497,12 +3511,19 @@ impl PlanCraftApp {
             dialogs::mcp_panel::show(&ctx, &mut self.dialogs.mcp, &mut self.mcp, &mut self.settings, &ws);
         }
         if let Some(d) = self.server_dialog.as_mut() {
-            match d.show(&ctx, &mut self.settings) {
+            let ws = self.ws.clone();
+            // The plan being moved to the server, as it is when Move Here is clicked.
+            let plan_of =
+                move |h: u64| lock(&ws).docs.iter().find(|d| d.handle == h && d.shared.is_none()).map(|d| (d.project.clone(), d.revision));
+            match d.show(&ctx, &mut self.settings, &plan_of) {
                 dialogs::server::Outcome::Open => {}
                 dialogs::server::Outcome::Closed => self.server_dialog = None,
                 dialogs::server::Outcome::Opened(opened) => {
                     self.server_dialog = None;
                     self.add_remote(*opened);
+                }
+                dialogs::server::Outcome::PasswordChanged { address, user, password } => {
+                    self.remotes.set_password(&address, &user, &password);
                 }
             }
         }
@@ -3570,9 +3591,37 @@ impl PlanCraftApp {
         self.remotes.presence(active, self.st.sel.tasks.iter().next().copied());
     }
 
-    /// Shows a plan just opened from a server (or the one already open, if it is).
+    /// File › Move to Server…: the window moving the active plan to a server.
+    fn move_to_server(&mut self) {
+        let moving = {
+            let ws = lock(&self.ws);
+            match ws.active_doc() {
+                None => return,
+                Some(d) if d.shared.is_some() => {
+                    drop(ws);
+                    return self.st.toast(ToastKind::Info, "This plan is on a server already: every change is saved there.");
+                }
+                Some(d) => dialogs::server::Moving::new(d.handle, &d.title(), d.path.as_deref()),
+            }
+        };
+        if self.server_dialog.as_ref().is_some_and(dialogs::server::OpenFromServer::is_busy) {
+            // Not over a sign-in or an opening still going on there.
+            return self.st.toast(ToastKind::Info, "Open from Server is busy: try again once it is done.");
+        }
+        // Screenshots never look for servers on the network.
+        let browse = self.shot.is_none();
+        self.server_dialog = Some(dialogs::server::OpenFromServer::for_move(&self.settings, browse, moving));
+        self.st.start_page = false;
+    }
+
+    /// Shows a plan just opened from a server (or the one already open, if it is). One moved
+    /// there from here replaces the plan it was moved from.
     fn add_remote(&mut self, opened: dialogs::server::Opened) {
-        let dialogs::server::Opened { opened, address, user, plan } = opened;
+        let dialogs::server::Opened { opened, address, user, plan, moved_from } = opened;
+        if let Some((h, revision)) = moved_from {
+            self.add_moved(opened, &address, &user, &plan, h, revision);
+            return;
+        }
         let mut ws = lock(&self.ws);
         if let Some(h) = self.remotes.find(&ws, &address, &plan) {
             ws.active = ws.index_of(h);
@@ -3589,6 +3638,43 @@ impl PlanCraftApp {
         self.st.gantt.initialized_for = None;
         let viewer = if opened.role.can_edit() { "" } else { " (view only)" };
         self.set_status(format!("Opened {plan} from {address}{viewer}. Every change is saved on the server."));
+    }
+
+    /// A plan moved to a server and opened from there: it takes the place of the plan it was
+    /// moved from if that plan still stands at `revision` (all it held went to the server; its
+    /// file, if it has one, stays as it was last saved). If it changed while the upload and opening
+    /// ran in the background, it stays open beside the server copy: those later edits did not move.
+    fn add_moved(&mut self, opened: plancraft_server::link::OpenedLink, address: &str, user: &str, plan: &str, from: u64, revision: u64) {
+        let unchanged = {
+            let ws = lock(&self.ws);
+            ws.index_of(from).and_then(|i| ws.docs.get(i)).is_some_and(|d| d.revision == revision)
+        };
+        let h = {
+            let mut ws = lock(&self.ws);
+            let h = ws.add_shared(opened.project, plan);
+            self.remotes.add(h, crate::remote::Remote::new(opened.link, address, user, opened.role, opened.people));
+            let _ = self.remotes.sync(&mut ws);
+            h
+        };
+        if unchanged {
+            self.close_doc(from);
+        }
+        let mut ws = lock(&self.ws);
+        ws.active = ws.index_of(h);
+        drop(ws);
+        self.st.start_page = false;
+        if unchanged {
+            self.set_status(format!(
+                "Moved the plan to {address} as {plan}. It opens from there now, and every change is saved on the server."
+            ));
+        } else {
+            self.st.toast(
+                ToastKind::Warning,
+                format!(
+                    "The plan changed while it was moving, so those later changes are not on the server. The plan here stays open beside {plan} from {address}; move it again if you want the latest version there."
+                ),
+            );
+        }
     }
 
     /// The bar above a shared plan: work of this person's the server's copy could not take.
@@ -7173,9 +7259,117 @@ mod shared_tests {
             address: server.address(),
             user: user.into(),
             plan: "Plan.plancraft".into(),
+            moved_from: None,
         });
         h.run_steps(2);
         h
+    }
+
+    /// Move to Server: the plan from the server takes the place of the one here, which closes
+    /// without asking although it had unsaved changes (they went to the server).
+    #[test]
+    fn a_plan_moved_to_a_server_takes_the_place_of_the_one_here() {
+        let server = TestServer::start();
+        let shared = Workspace::default().shared();
+        let mut h = Harness::builder().with_size(vec2(1440.0, 900.0)).build_eframe(move |cc| PlanCraftApp::new(cc, shared));
+        h.run_steps(2);
+        let mut project = plancraft_core::sample::demo_project(plancraft_core::dates::ymd(2026, 1, 5).unwrap());
+        project.tasks[0].name = "Changed here, not saved".into();
+        let local = {
+            let mut ws = lock(&h.state().ws);
+            let handle = ws.add(project.clone(), None);
+            let revision = ws.docs.iter().find(|d| d.handle == handle).unwrap().revision;
+            ws.docs.iter_mut().find(|d| d.handle == handle).unwrap().dirty = true;
+            (handle, revision)
+        };
+        let mut client = plancraft_server::client::Client::connect(
+            server.running.addr(),
+            &plancraft_server::wire::Trust::Pinned(server.running.fingerprint().clone()),
+            "test",
+        )
+        .unwrap();
+        client.login("ana", crate::remote::test_server::PASSWORD).unwrap();
+        let name = client.add_plan("Moved.plancraft", &project).unwrap();
+        let account = plancraft_server::link::Account {
+            address: server.address(),
+            fingerprint: server.running.fingerprint().clone(),
+            user: "ana".into(),
+            password: plancraft_server::protocol::Secret(crate::remote::test_server::PASSWORD.into()),
+        };
+        let opened = plancraft_server::link::Link::open(client, account, &name, std::sync::Arc::new(|| {})).unwrap();
+        h.state_mut().add_remote(dialogs::server::Opened {
+            opened,
+            address: server.address(),
+            user: "ana".into(),
+            plan: name,
+            moved_from: Some(local),
+        });
+        h.run_steps(2);
+        {
+            let ws = lock(&h.state().ws);
+            assert!(ws.index_of(local.0).is_none(), "the plan here closed");
+            assert_eq!(ws.docs.len(), 1);
+            let doc = ws.active_doc().unwrap();
+            assert_eq!(doc.shared.as_ref().unwrap().name, "Moved.plancraft");
+            assert!(doc.project.tasks.iter().any(|t| t.name == "Changed here, not saved"), "the unsaved change went with it");
+        }
+        until(&mut h, "connected", settled);
+        assert!(server.folder().join("Moved.plancraft").is_file());
+    }
+
+    /// Move to Server: if the plan changes while the upload runs, it stays open here. Closing it
+    /// would lose those later changes: only the snapshot handed to the server went there.
+    #[test]
+    fn a_plan_changed_while_moving_stays_open_here() {
+        let server = TestServer::start();
+        let mut h = app_on(&server, "ana");
+        let mut project = plancraft_core::sample::demo_project(plancraft_core::dates::ymd(2026, 1, 5).unwrap());
+        project.tasks[0].name = "What was uploaded".into();
+        let (local, revision) = {
+            let mut ws = lock(&h.state().ws);
+            let handle = ws.add(project.clone(), None);
+            (handle, ws.docs.iter().find(|d| d.handle == handle).unwrap().revision)
+        };
+        let mut client = plancraft_server::client::Client::connect(
+            server.running.addr(),
+            &plancraft_server::wire::Trust::Pinned(server.running.fingerprint().clone()),
+            "test",
+        )
+        .unwrap();
+        client.login("ana", crate::remote::test_server::PASSWORD).unwrap();
+        let name = client.add_plan("Moved.plancraft", &project).unwrap();
+        let account = plancraft_server::link::Account {
+            address: server.address(),
+            fingerprint: server.running.fingerprint().clone(),
+            user: "ana".into(),
+            password: plancraft_server::protocol::Secret(crate::remote::test_server::PASSWORD.into()),
+        };
+        let opened = plancraft_server::link::Link::open(client, account, &name, std::sync::Arc::new(|| {})).unwrap();
+        // While the background move was in flight, someone changed the local document.
+        {
+            let mut ws = lock(&h.state().ws);
+            let doc = ws.docs.iter_mut().find(|d| d.handle == local).unwrap();
+            doc.edit_as("Changed while moving", ChangeSource::User, |p| {
+                if let Some(t) = p.tasks.first_mut() {
+                    t.name = "Changed after the upload".into();
+                }
+            })
+            .unwrap();
+        }
+        h.state_mut().add_remote(dialogs::server::Opened {
+            opened,
+            address: server.address(),
+            user: "ana".into(),
+            plan: name,
+            moved_from: Some((local, revision)),
+        });
+        h.run_steps(2);
+        let ws = lock(&h.state().ws);
+        assert_eq!(ws.docs.len(), 3, "the original shared plan, the local plan and its server copy");
+        let kept = ws.docs.iter().find(|d| d.handle == local).unwrap();
+        assert!(kept.project.tasks.iter().any(|t| t.name == "Changed after the upload"), "the later edit is still here");
+        assert!(kept.dirty, "it still needs saving");
+        assert!(ws.active_doc().unwrap().shared.as_ref().is_some_and(|s| s.name == "Moved.plancraft"));
     }
 
     /// Runs frames until `done` holds.

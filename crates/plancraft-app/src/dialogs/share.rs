@@ -19,11 +19,12 @@ use plancraft_core::io::DiskStamp;
 use plancraft_server::background::{self, Background};
 use plancraft_server::cli::Ready;
 use plancraft_server::login;
-use plancraft_server::protocol::{DEFAULT_PORT, Role};
+use plancraft_server::protocol::{DEFAULT_PORT, UserChange, UserInfo};
 use plancraft_server::server::users_path;
 use plancraft_server::sharing::{Program, Sharing, State, Wake};
 use plancraft_server::users::{NewPassword, User, Users};
 
+use crate::dialogs::people::{self, Form, PeopleForm};
 use crate::settings::AppSettings;
 use crate::theme;
 
@@ -528,68 +529,34 @@ pub enum Outcome {
     },
 }
 
-/// A change to the users file, made on a background thread. (No `Debug`: it holds passwords.)
-#[derive(Clone)]
-enum UserOp {
-    Add { name: String, password: String, role: Role },
-    Password { name: String, password: String },
-    Role { name: String, role: Role, plan: Option<String> },
-    ClearPlan { name: String, plan: String },
-    Remove { name: String },
-}
-
-impl UserOp {
-    /// What the change was typed into (cleared once it is made).
-    fn form(&self) -> Form {
-        match self {
-            UserOp::Add { .. } => Form::Add,
-            UserOp::Password { .. } => Form::Password,
-            UserOp::Role { plan: Some(_), .. } => Form::Rule,
-            UserOp::Remove { name } => Form::Removed(name.clone()),
-            UserOp::Role { plan: None, .. } | UserOp::ClearPlan { .. } => Form::None,
-        }
-    }
-}
-
-/// The part of the window a change was typed into.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Form {
-    None,
-    Add,
-    Password,
-    Rule,
-    /// Someone was removed: forms naming them go too.
-    Removed(String),
-}
-
 /// Makes a change to the users file; returns what to say. New passwords are hashed first, then
 /// the file is changed while no one else changes it (`Users::change`: another window of this
 /// PlanCraft, a change still finishing after its window was closed, `plancraft serve user …`).
-fn apply(path: &Path, op: UserOp) -> Result<String, String> {
-    match op {
-        UserOp::Add { name, password, role } => {
-            let password = NewPassword::new(&password)?;
+fn apply(path: &Path, change: UserChange) -> Result<String, String> {
+    match change {
+        UserChange::Add { name, password, role } => {
+            let password = NewPassword::new(&password.0)?;
             Users::change(path, |u| u.add_with(&name, &password, role))?;
             Ok(format!("Added {} ({}).", name.trim(), role.name()))
         }
-        UserOp::Password { name, password } => {
-            let password = NewPassword::new(&password)?;
+        UserChange::Password { name, password } => {
+            let password = NewPassword::new(&password.0)?;
             Users::change(path, |u| u.set_password_with(&name, &password))?;
             Ok(format!("Changed the password of {name}."))
         }
-        UserOp::Role { name, role, plan: None } => {
+        UserChange::Role { name, role, plan: None } => {
             Users::change(path, |u| u.set_role(&name, role, None))?;
             Ok(format!("{name} is now {}.", role.name()))
         }
-        UserOp::Role { name, role, plan: Some(plan) } => {
+        UserChange::Role { name, role, plan: Some(plan) } => {
             Users::change(path, |u| u.set_role(&name, role, Some(&plan)))?;
             Ok(format!("{name} is now {} for {plan}.", role.name()))
         }
-        UserOp::ClearPlan { name, plan } => {
+        UserChange::ClearPlan { name, plan } => {
             Users::change(path, |u| u.clear_plan_role(&name, &plan))?;
             Ok(format!("{name} has the same access to {plan} as to the other plans again."))
         }
-        UserOp::Remove { name } => {
+        UserChange::Remove { name } => {
             Users::change(path, |u| u.remove(&name))?;
             Ok(format!("Removed {name}."))
         }
@@ -610,29 +577,6 @@ fn plans_in(folder: &Path) -> Vec<String> {
         .unwrap_or_default();
     names.sort_by_key(|n| n.to_lowercase());
     names
-}
-
-fn role_label(role: Role) -> &'static str {
-    match role {
-        Role::None => "No access",
-        Role::Viewer => "Viewer",
-        Role::Editor => "Editor",
-        Role::Admin => "Admin",
-    }
-}
-
-fn role_combo(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, role: &mut Role, with_none: bool, enabled: bool) -> bool {
-    let before = *role;
-    ui.add_enabled_ui(enabled, |ui| {
-        egui::ComboBox::from_id_salt(id).selected_text(role_label(*role)).width(96.0).show_ui(ui, |ui| {
-            let roles: &[Role] =
-                if with_none { &[Role::None, Role::Viewer, Role::Editor, Role::Admin] } else { &[Role::Viewer, Role::Editor, Role::Admin] };
-            for r in roles {
-                ui.selectable_value(role, *r, role_label(*r));
-            }
-        });
-    });
-    *role != before
 }
 
 /// A coloured dot (the "●" glyph is missing from the default fonts).
@@ -665,15 +609,8 @@ pub struct ShareFolder {
     /// The users file as last read, and its stamp then.
     users: Result<Vec<User>, String>,
     users_stamp: Option<Option<DiskStamp>>,
-    new_name: String,
-    new_password: String,
-    new_role: Role,
-    /// Someone whose password is being changed, and the new one.
-    password_for: Option<(String, String)>,
-    /// Someone the person asked to remove (asked again before it happens).
-    remove_asked: Option<String>,
-    /// A per-plan rule being added: who, the plan and the role.
-    new_rule: Option<(String, String, Role)>,
+    /// What was typed into the list of people's forms.
+    form: PeopleForm,
     /// A change being made to the users file, and where its answer arrives.
     busy: Option<(String, Form, Answer)>,
     /// What the last change said (`Err`: it failed).
@@ -699,12 +636,7 @@ impl ShareFolder {
             plans,
             users: Ok(Vec::new()),
             users_stamp: None,
-            new_name: String::new(),
-            new_password: String::new(),
-            new_role: Role::Editor,
-            password_for: None,
-            remove_asked: None,
-            new_rule: None,
+            form: PeopleForm::default(),
             busy: None,
             note: None,
             addresses: None,
@@ -729,12 +661,13 @@ impl ShareFolder {
         self.users_stamp = Some(stamp);
     }
 
-    fn change(&mut self, ctx: &Context, what: &str, op: UserOp) {
+    fn change(&mut self, ctx: &Context, op: UserChange) {
         if self.busy.is_some() {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        let form = op.form();
+        let what = people::describe(&op);
+        let form = Form::of(&op);
         let path = self.users_file();
         let repaint = ctx.clone();
         let started = std::thread::Builder::new().name("plancraft-share-users".into()).spawn(move || {
@@ -746,7 +679,7 @@ impl ShareFolder {
         match started {
             Ok(_) => {
                 self.note = None;
-                self.busy = Some((what.to_string(), form, rx));
+                self.busy = Some((what, form, rx));
             }
             Err(e) => self.note = Some(Err(format!("Cannot change who may sign in: {e}"))),
         }
@@ -763,26 +696,7 @@ impl ShareFolder {
         };
         self.busy = None;
         if done.is_ok() {
-            // Only the form the change came from: someone half-way through adding a person keeps
-            // what they typed when they change another person's role meanwhile.
-            match form {
-                Form::Add => {
-                    self.new_name.clear();
-                    self.new_password.clear();
-                }
-                Form::Password => self.password_for = None,
-                Form::Rule => self.new_rule = None,
-                Form::Removed(name) => {
-                    let gone = |n: &String| n.trim().eq_ignore_ascii_case(name.trim());
-                    if self.password_for.as_ref().is_some_and(|(n, _)| gone(n)) {
-                        self.password_for = None;
-                    }
-                    if self.new_rule.as_ref().is_some_and(|(n, _, _)| gone(n)) {
-                        self.new_rule = None;
-                    }
-                }
-                Form::None => {}
-            }
+            self.form.done(&form);
         }
         self.users_stamp = None;
         self.reload_users();
@@ -1064,8 +978,8 @@ impl ShareFolder {
     fn people(&mut self, ui: &mut egui::Ui, ctx: &Context, sharing: bool) {
         ui.label(RichText::new("People who may sign in").strong());
         let busy = self.busy.is_some();
-        let users = match &self.users {
-            Ok(u) => u.clone(),
+        let users: Vec<UserInfo> = match &self.users {
+            Ok(u) => u.iter().map(|u| UserInfo { name: u.name.clone(), role: u.role, plans: u.plans.clone() }).collect(),
             Err(e) => {
                 ui.colored_label(theme::pal().ERROR, format!("Cannot read the list of people: {e}"));
                 return;
@@ -1076,157 +990,11 @@ impl ShareFolder {
         } else if users.is_empty() {
             ui.label(RichText::new("Nobody yet.").color(theme::pal().TEXT_WEAK));
         }
-        let mut op: Option<(String, UserOp)> = None;
-        egui::ScrollArea::vertical().id_salt("share_people_scroll").max_height(280.0).show(ui, |ui| {
-            egui::Grid::new("share_people").num_columns(3).spacing([10.0, 6.0]).striped(true).show(ui, |ui| {
-                for u in &users {
-                    ui.label(&u.name);
-                    let mut role = u.role;
-                    if role_combo(ui, ("share_role", &u.name), &mut role, false, !busy) {
-                        op = Some((format!("Changing {}'s role…", u.name), UserOp::Role { name: u.name.clone(), role, plan: None }));
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.add_enabled(!busy, egui::Button::new("Password…").small()).clicked() {
-                            self.password_for = Some((u.name.clone(), String::new()));
-                        }
-                        if ui
-                            .add_enabled(!busy, egui::Button::new("Plans…").small())
-                            .on_hover_text("Other access to single plans")
-                            .clicked()
-                        {
-                            if let Some(f) = &self.folder {
-                                self.plans = plans_in(f);
-                            }
-                            self.new_rule = Some((u.name.clone(), self.plans.first().cloned().unwrap_or_default(), Role::None));
-                        }
-                        if self.remove_asked.as_deref() == Some(u.name.as_str()) {
-                            if ui
-                                .add_enabled(!busy, egui::Button::new(RichText::new("Remove for good").color(theme::pal().ERROR)).small())
-                                .clicked()
-                            {
-                                op = Some((format!("Removing {}…", u.name), UserOp::Remove { name: u.name.clone() }));
-                                self.remove_asked = None;
-                            }
-                            if ui.small_button("Keep").clicked() {
-                                self.remove_asked = None;
-                            }
-                        } else if ui.add_enabled(!busy, egui::Button::new("Remove").small()).clicked() {
-                            self.remove_asked = Some(u.name.clone());
-                        }
-                    });
-                    ui.end_row();
-                    for (plan, role) in &u.plans {
-                        ui.label(RichText::new(format!("    {plan}")).small().color(theme::pal().TEXT_WEAK));
-                        ui.label(RichText::new(role_label(*role)).small());
-                        if ui.add_enabled(!busy, egui::Button::new("Same as other plans").small()).clicked() {
-                            op = Some((
-                                format!("Changing {}'s access to {plan}…", u.name),
-                                UserOp::ClearPlan { name: u.name.clone(), plan: plan.clone() },
-                            ));
-                        }
-                        ui.end_row();
-                    }
-                }
-            });
-        });
-        if let Some((name, password)) = self.password_for.as_mut() {
-            ui.add_space(4.0);
-            let name = name.clone();
-            let mut submit = false;
-            let mut cancel = false;
-            ui.horizontal(|ui| {
-                ui.label(format!("New password for {name}:"));
-                let r = ui.add_enabled(!busy, egui::TextEdit::singleline(password).password(true).desired_width(160.0));
-                submit = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                submit |= ui.add_enabled(!busy && !password.is_empty(), egui::Button::new("Change")).clicked();
-                cancel = ui.button("Cancel").clicked();
-            });
-            if submit && !password.is_empty() {
-                op = Some((format!("Changing {name}'s password…"), UserOp::Password { name, password: password.clone() }));
-            } else if cancel {
-                self.password_for = None;
-            }
-        }
-        if let Some((name, plan, role)) = self.new_rule.as_mut() {
-            ui.add_space(4.0);
-            let mut add = false;
-            let mut cancel = false;
-            ui.horizontal(|ui| {
-                ui.label(format!("{name} for"));
-                ui.add_enabled_ui(!busy, |ui| {
-                    if self.plans.is_empty() {
-                        ui.add(egui::TextEdit::singleline(plan).hint_text("Plan.plancraft").desired_width(160.0));
-                    } else {
-                        egui::ComboBox::from_id_salt("share_rule_plan").selected_text(plan.as_str()).width(180.0).show_ui(ui, |ui| {
-                            for p in &self.plans {
-                                ui.selectable_value(plan, p.clone(), p);
-                            }
-                        });
-                    }
-                });
-                ui.label("is");
-                role_combo(ui, "share_rule_role", role, true, !busy);
-                let valid = plancraft_server::server::valid_plan_name(plan);
-                add = ui.add_enabled(!busy && valid, egui::Button::new("Set")).clicked();
-                cancel = ui.button("Cancel").clicked();
-            });
-            if add {
-                op = Some((
-                    format!("Changing {name}'s access to {plan}…"),
-                    UserOp::Role { name: name.clone(), role: *role, plan: Some(plan.clone()) },
-                ));
-            } else if cancel {
-                self.new_rule = None;
-            }
-        }
-        ui.add_space(6.0);
-        let mut submit = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Add:");
-            ui.add_enabled(!busy, egui::TextEdit::singleline(&mut self.new_name).hint_text("Name").desired_width(120.0));
-            let r = ui.add_enabled(
-                !busy,
-                egui::TextEdit::singleline(&mut self.new_password).hint_text("Password").password(true).desired_width(130.0),
-            );
-            submit = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let mut role = self.new_role;
-            if role_combo(ui, "share_new_role", &mut role, false, !busy) {
-                self.new_role = role;
-            }
-            submit |= ui
-                .add_enabled(!busy && !self.new_name.trim().is_empty() && !self.new_password.is_empty(), egui::Button::new("Add"))
-                .clicked();
-        });
-        if submit && !self.new_name.trim().is_empty() && !self.new_password.is_empty() && op.is_none() {
-            let name = self.new_name.trim().to_string();
-            op = Some((format!("Adding {name}…"), UserOp::Add { name, password: self.new_password.clone(), role: self.new_role }));
-        }
-        ui.label(
-            RichText::new(format!(
-                "Passwords need at least {} characters. Viewers open plans; editors also change them. Changes apply at once, also to \
-                 people signed in now.",
-                plancraft_server::users::MIN_PASSWORD_CHARS
-            ))
-            .small()
-            .color(theme::pal().TEXT_WEAK),
-        );
-        if let Some((what, _, _)) = &self.busy {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(what.as_str());
-            });
-        }
-        match &self.note {
-            Some(Ok(t)) => {
-                ui.colored_label(theme::pal().OK, t.as_str());
-            }
-            Some(Err(e)) => {
-                ui.colored_label(theme::pal().ERROR, e.as_str());
-            }
-            None => {}
-        }
-        if let Some((what, op)) = op {
-            self.change(ctx, &what, op);
+        let folder = self.folder.clone();
+        let op = self.form.show(ui, "share", &users, busy, &mut || folder.as_deref().map(plans_in).unwrap_or_default());
+        people::status(ui, self.busy.as_ref().map(|(what, _, _)| what.as_str()), self.note.as_ref());
+        if let Some(op) = op {
+            self.change(ctx, op);
         }
     }
 }
@@ -1271,6 +1039,7 @@ fn local_name_of(host: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plancraft_server::protocol::{Role, Secret};
 
     fn wait(w: &mut ShareFolder) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -1289,28 +1058,28 @@ mod tests {
         let mut w = ShareFolder::new(&AppSettings::default(), config.clone(), Some(dir.0.as_path().to_path_buf()));
         assert!(w.users.as_ref().unwrap().is_empty());
 
-        w.change(&ctx, "", UserOp::Add { name: "Ana".into(), password: "short".into(), role: Role::Editor });
+        w.change(&ctx, UserChange::Add { name: "Ana".into(), password: Secret("short".into()), role: Role::Editor });
         wait(&mut w);
         assert!(matches!(&w.note, Some(Err(e)) if e.contains("8 characters")), "{:?}", w.note);
 
-        w.new_name = "Ana".into();
-        w.new_password = "correct horse".into();
-        w.change(&ctx, "", UserOp::Add { name: "Ana".into(), password: "correct horse".into(), role: Role::Admin });
+        w.form.new_name = "Ana".into();
+        w.form.new_password = "correct horse".into();
+        w.change(&ctx, UserChange::Add { name: "Ana".into(), password: Secret("correct horse".into()), role: Role::Admin });
         wait(&mut w);
         assert!(matches!(&w.note, Some(Ok(_))), "{:?}", w.note);
-        assert!(w.new_password.is_empty(), "the password is not kept once used");
+        assert!(w.form.new_password.is_empty(), "the password is not kept once used");
         assert_eq!(w.users.as_ref().unwrap().len(), 1);
 
-        w.change(&ctx, "", UserOp::Role { name: "Ana".into(), role: Role::None, plan: Some("Secret.plancraft".into()) });
+        w.change(&ctx, UserChange::Role { name: "Ana".into(), role: Role::None, plan: Some("Secret.plancraft".into()) });
         wait(&mut w);
         let ana = w.users.as_ref().unwrap()[0].clone();
         assert_eq!(ana.role, Role::Admin);
         assert_eq!(ana.role_for("Secret.plancraft"), Role::None);
-        w.change(&ctx, "", UserOp::ClearPlan { name: "Ana".into(), plan: "Secret.plancraft".into() });
+        w.change(&ctx, UserChange::ClearPlan { name: "Ana".into(), plan: "Secret.plancraft".into() });
         wait(&mut w);
         assert_eq!(w.users.as_ref().unwrap()[0].role_for("Secret.plancraft"), Role::Admin);
 
-        w.change(&ctx, "", UserOp::Password { name: "Ana".into(), password: "battery staple".into() });
+        w.change(&ctx, UserChange::Password { name: "Ana".into(), password: Secret("battery staple".into()) });
         wait(&mut w);
         let users = Users::load(&users_path(&config)).unwrap();
         assert!(users.verify("ana", "battery staple").is_some());
@@ -1325,7 +1094,7 @@ mod tests {
         w.reload_users();
         assert_eq!(w.users.as_ref().unwrap().len(), 2);
 
-        w.change(&ctx, "", UserOp::Remove { name: "Ana".into() });
+        w.change(&ctx, UserChange::Remove { name: "Ana".into() });
         wait(&mut w);
         assert_eq!(w.users.as_ref().unwrap().iter().map(|u| u.name.as_str()).collect::<Vec<_>>(), ["Ben"]);
     }
@@ -1390,14 +1159,14 @@ mod tests {
         let config = dir.0.as_path().join("server");
         let ctx = Context::default();
         let mut w = ShareFolder::new(&AppSettings::default(), config, None);
-        w.change(&ctx, "", UserOp::Add { name: "Ana".into(), password: "correct horse".into(), role: Role::Editor });
+        w.change(&ctx, UserChange::Add { name: "Ana".into(), password: Secret("correct horse".into()), role: Role::Editor });
         wait(&mut w);
-        w.new_name = "Ben".into();
-        w.new_password = "half typed".into();
-        w.change(&ctx, "", UserOp::Role { name: "Ana".into(), role: Role::Viewer, plan: None });
+        w.form.new_name = "Ben".into();
+        w.form.new_password = "half typed".into();
+        w.change(&ctx, UserChange::Role { name: "Ana".into(), role: Role::Viewer, plan: None });
         wait(&mut w);
         assert!(matches!(&w.note, Some(Ok(_))), "{:?}", w.note);
-        assert_eq!((w.new_name.as_str(), w.new_password.as_str()), ("Ben", "half typed"));
+        assert_eq!((w.form.new_name.as_str(), w.form.new_password.as_str()), ("Ben", "half typed"));
     }
 
     #[test]
@@ -1440,8 +1209,8 @@ mod tests {
         h.run();
         assert!(h.state().2.log_watched(), "unfolded");
         assert!(h.query_by_label_contains("Add at least one person").is_some());
-        h.state_mut().0.new_name = "Ana".into();
-        h.state_mut().0.new_password = "correct horse".into();
+        h.state_mut().0.form.new_name = "Ana".into();
+        h.state_mut().0.form.new_password = "correct horse".into();
         h.get_by_label("Add").click();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {

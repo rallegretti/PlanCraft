@@ -8,6 +8,7 @@ pub mod find;
 pub mod import;
 pub mod mcp_panel;
 pub mod misc;
+pub mod people;
 pub mod print;
 pub mod project_info;
 pub mod recurring;
