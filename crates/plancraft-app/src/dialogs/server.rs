@@ -30,8 +30,9 @@ pub struct Opened {
     pub address: String,
     pub user: String,
     pub plan: String,
-    /// The document moved to the server to make it (Move to Server): the app closes it.
-    pub moved_from: Option<u64>,
+    /// The document moved to the server to make it (Move to Server), and its revision when the
+    /// move began: the app closes it only if it has not changed since.
+    pub moved_from: Option<(u64, u64)>,
 }
 
 pub enum Outcome {
@@ -448,7 +449,7 @@ impl OpenFromServer {
     }
 
     /// Adds `project` to the server as `name`, then opens it from there.
-    fn move_plan(&mut self, ctx: &Context, doc: u64, name: String, project: Project) {
+    fn move_plan(&mut self, ctx: &Context, doc: u64, revision: u64, name: String, project: Project) {
         let Some((address, fingerprint)) = self.signed_in_to() else { return };
         let (user, password) = (self.user.trim().to_string(), self.password.clone());
         let repaint = ctx.clone();
@@ -466,7 +467,7 @@ impl OpenFromServer {
             drop(project);
             let account = Account { address: address.clone(), fingerprint, user: user.clone(), password: Secret(password) };
             match Link::open(client, account, &name, waker) {
-                Ok(opened) => Done::Opened(Box::new(Opened { opened, address, user, plan: name, moved_from: Some(doc) })),
+                Ok(opened) => Done::Opened(Box::new(Opened { opened, address, user, plan: name, moved_from: Some((doc, revision)) })),
                 Err(e) => Done::MovedNotOpened(format!(
                     "{name} is on the server now, but it could not be opened from there: {e}. The plan here stays open; open \
                      {name} with Open from Server."
@@ -557,9 +558,10 @@ impl OpenFromServer {
         None
     }
 
-    /// Draws the window. `plan_of` gives the plan of a document open here, by handle (the one
-    /// being moved to the server, as it is when Move Here is clicked).
-    pub fn show(&mut self, ctx: &Context, settings: &mut AppSettings, plan_of: &dyn Fn(u64) -> Option<Project>) -> Outcome {
+    /// Draws the window. `plan_of` gives the plan of a document open here, by handle, with its
+    /// revision (the one being moved to the server, as it is when Move Here is clicked). If that
+    /// revision changes before the move completes, the document here is not closed.
+    pub fn show(&mut self, ctx: &Context, settings: &mut AppSettings, plan_of: &dyn Fn(u64) -> Option<(Project, u64)>) -> Outcome {
         if let Some(opened) = self.collect(settings) {
             return Outcome::Opened(opened);
         }
@@ -901,7 +903,7 @@ impl OpenFromServer {
 
     /// Moving the plan open here to this server: its name there. Returns true when the person
     /// goes back to the form.
-    fn move_here(&mut self, ui: &mut egui::Ui, ctx: &Context, busy: bool, plan_of: &dyn Fn(u64) -> Option<Project>) -> bool {
+    fn move_here(&mut self, ui: &mut egui::Ui, ctx: &Context, busy: bool, plan_of: &dyn Fn(u64) -> Option<(Project, u64)>) -> bool {
         let Stage::Plans { server, plans, role, features, .. } = &self.stage else { return false };
         let Some(moving) = self.moving.as_mut() else { return false };
         ui.label(format!("Signed in to {server} as {}.", self.user.trim()));
@@ -954,7 +956,7 @@ impl OpenFromServer {
         if go && problem.is_none() && !busy {
             let doc = moving.doc;
             match plan_of(doc) {
-                Some(project) => self.move_plan(ctx, doc, name, project),
+                Some((project, revision)) => self.move_plan(ctx, doc, revision, name, project),
                 None => self.error = Some("The plan is no longer open here.".into()),
             }
         }
@@ -1277,22 +1279,22 @@ mod tests {
         let d = OpenFromServer::for_move(&settings, false, moving);
         let mut d = signed_in(&server, &mut settings, "ana", Some(d));
         let project = plancraft_core::sample::demo_project(plancraft_core::dates::ymd(2026, 1, 5).unwrap());
-        d.move_plan(&ctx, 7, "Office move.plancraft".into(), project.clone());
+        d.move_plan(&ctx, 7, 1, "Office move.plancraft".into(), project.clone());
         let opened = settle(&mut d, &mut settings).expect("opened from the server");
-        assert_eq!((opened.plan.as_str(), opened.moved_from), ("Office move.plancraft", Some(7)));
+        assert_eq!((opened.plan.as_str(), opened.moved_from), ("Office move.plancraft", Some((7, 1))));
         assert_eq!(opened.opened.project.tasks.len(), project.tasks.len());
         assert!(server.folder().join("Office move.plancraft").is_file());
 
         // The same name again: refused, and nothing opens.
         let d = OpenFromServer::for_move(&settings, false, Moving::new(8, "Office move", None));
         let mut d = signed_in(&server, &mut settings, "ana", Some(d));
-        d.move_plan(&ctx, 8, "Office move.plancraft".into(), project.clone());
+        d.move_plan(&ctx, 8, 1, "Office move.plancraft".into(), project.clone());
         assert!(settle(&mut d, &mut settings).is_none());
         assert!(d.error.as_deref().unwrap_or_default().contains("already a plan named"), "{:?}", d.error);
         // A viewer cannot move plans to the server.
         let d = OpenFromServer::for_move(&settings, false, Moving::new(9, "Mine", None));
         let mut d = signed_in(&server, &mut settings, "vic", Some(d));
-        d.move_plan(&ctx, 9, "Mine.plancraft".into(), project);
+        d.move_plan(&ctx, 9, 1, "Mine.plancraft".into(), project);
         assert!(settle(&mut d, &mut settings).is_none());
         assert!(d.error.as_deref().unwrap_or_default().contains("Only editors and admins"), "{:?}", d.error);
     }

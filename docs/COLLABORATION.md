@@ -921,7 +921,9 @@ work as before, on the same users file.
 on the server (its file's name, or else the plan's), *Move Here*. It goes as it is now, unsaved
 changes included, opens from the server, and takes the place of the plan here, which closes
 without asking: everything it held went to the server. Its file, if it has one, stays as it was
-last saved. If the plan went but could not be opened from the server, the plan here stays open
+last saved. If the plan here changed while the upload and opening ran in the background, it stays
+open beside the server copy instead: those later changes did not go to the server, and the window
+says so. If the plan went but could not be opened from the server, the plan here stays open
 and the window says so. A plan opened from a server is on one already, and is not offered.
 
 ### Tests
@@ -944,8 +946,8 @@ and the window says so. A plan opened from a server is on one already, and is no
   reconnects.
 - The app: `dialogs::server` tests (an admin adds someone and changes their own password, only
   admins are offered Manage People, a plan moves and opens, the name it gets) and `shared_tests`
-  (a moved plan takes the place of the one here); `dialogs::share` tests the shared list of
-  people.
+  (a moved plan takes the place of the one here; one changed while it moved stays open beside the
+  server copy); `dialogs::share` tests the shared list of people.
 
 ### Left for later
 
