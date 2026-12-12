@@ -1,7 +1,8 @@
 //! Task Board: tasks as cards in status columns (see `plancraft_core::board`).
 //!
 //! - Click a card to select it (Ctrl adds to the selection); double-click opens Task Information.
-//! - Drag cards to another column to change their Board Status.
+//! - Drag cards to another column to change their Board Status; dropping between the cards of a
+//!   column places them there, reordering the plan's tasks to match (issue 77).
 //! - Right-click a column header to rename, move or delete the column, or set its % complete.
 //! - "+ Add Column" adds a column on the right.
 //! - The wheel scrolls the cards; Shift+wheel scrolls across the columns.
@@ -57,6 +58,16 @@ pub fn card_centre(body: Rect, scroll: egui::Vec2, k: usize, n: usize) -> Pos2 {
 /// The centre of column `k`'s header on screen.
 pub fn header_centre(body: Rect, scroll: egui::Vec2, k: usize) -> Pos2 {
     pos2(body.left() + GAP + k as f32 * (COL_W + GAP) - scroll.x + COL_W / 2.0, body.top() + GAP / 2.0 + HEAD_H / 2.0)
+}
+
+#[cfg(test)]
+/// The centre of the gap above card `n` of column `k` on screen (`n` == the card count: below
+/// the last card), for dropping a card between two others.
+pub fn gap_centre(body: Rect, scroll: egui::Vec2, k: usize, n: usize) -> Pos2 {
+    pos2(
+        body.left() + GAP + k as f32 * (COL_W + GAP) - scroll.x + COL_W / 2.0,
+        body.top() + GAP / 2.0 + HEAD_H + PAD + n as f32 * (CARD_H + CARD_GAP) - scroll.y - CARD_GAP / 2.0,
+    )
 }
 
 /// What the pointer is over.
@@ -151,11 +162,26 @@ pub fn show(ui: &mut Ui, rect: Rect, doc: &mut Document, st: &mut UiState, out: 
     let latest = ui.input(|i| i.pointer.latest_pos()).filter(|p| !crate::widgets::covered(ui, *p));
     let hovered = pointer.and_then(hit_at);
     let dragging = st.board.drag.clone();
-    let drop_col = match (&dragging, latest.and_then(hit_at)) {
-        (Some(_), Some(Hit::Card(i))) => cols.iter().position(|c| c.rows.contains(&i)),
-        (Some(_), Some(Hit::Header(k) | Hit::Column(k))) => Some(k),
-        _ => None,
+    // Where a drag would land: the column and the gap between its cards (issue 77). The pointer
+    // sits in a card's top half -> the gap above it, bottom half -> below it; the gap strip
+    // between two cards rounds to the nearer gap, the header is gap 0 and below the last card is
+    // the gap after it.
+    let gap_at = |pos: Pos2| -> Option<(usize, usize)> {
+        let k = match hit_at(pos)? {
+            Hit::Card(i) => cols.iter().position(|c| c.rows.contains(&i))?,
+            Hit::Header(k) | Hit::Column(k) => k,
+            Hit::AddColumn => return None,
+        };
+        let rows = cols.get(k)?.rows.len();
+        let top = body.top() + GAP / 2.0 + HEAD_H + PAD - sy;
+        let mut n = (((pos.y - top) / (CARD_H + CARD_GAP)).round().max(0.0)) as usize;
+        if pos.y < body.top() + GAP / 2.0 + HEAD_H {
+            n = 0;
+        }
+        Some((k, n.min(rows)))
     };
+    // Where a drag would drop, as (column, gap), from the pointer's last known position.
+    let drop_at = dragging.as_ref().and_then(|_| latest.and_then(gap_at));
 
     // ---- Columns and cards ----
     let p = &doc.project;
@@ -166,7 +192,7 @@ pub fn show(ui: &mut Ui, rect: Rect, doc: &mut Document, st: &mut UiState, out: 
         if r.right() < body.left() || r.left() > body.right() {
             continue;
         }
-        let fill = if drop_col == Some(k) { theme::pal().ACCENT_PALE } else { theme::pal().HEADER_BG };
+        let fill = if drop_at.is_some_and(|(dk, _)| dk == k) { theme::pal().ACCENT_PALE } else { theme::pal().HEADER_BG };
         painter.with_clip_rect(body).rect_filled(r, 6.0, fill);
         // Header: name, card count and the % complete the column sets.
         let head = Rect::from_min_size(r.min, vec2(COL_W, HEAD_H));
@@ -189,6 +215,18 @@ pub fn show(ui: &mut Ui, rect: Rect, doc: &mut Document, st: &mut UiState, out: 
             let selected = st.sel.tasks.contains(&t.id);
             let lifted = dragging.as_ref().is_some_and(|d| d.tasks.contains(&t.id));
             card(ui, &card_painter, cr, p, t, selected, lifted, report_late(t, status, p));
+        }
+        // Where the drag would land: a line in the gap the cards would drop into.
+        if let Some((dk, drop_gap)) = drop_at
+            && dk == k
+        {
+            let y = body.top() + GAP / 2.0 + HEAD_H + PAD + drop_gap as f32 * (CARD_H + CARD_GAP) - sy - CARD_GAP / 2.0;
+            let x0 = r.left() + PAD;
+            let x1 = r.right() - PAD;
+            card_painter.hline(x0..=x1, y, Stroke::new(2.0, theme::pal().ACCENT));
+            for x in [x0, x1] {
+                card_painter.circle_filled(pos2(x, y), 2.5, theme::pal().ACCENT);
+            }
         }
     }
     // "+ Add Column" on the right.
@@ -247,14 +285,34 @@ pub fn show(ui: &mut Ui, rect: Rect, doc: &mut Document, st: &mut UiState, out: 
     }
     if resp.drag_stopped()
         && let Some(drag) = st.board.drag.take()
-        && let Some(k) = drop_col
+        && let Some((k, gap)) = drop_at
         && let Some(col) = cols.get(k)
     {
-        let moving: Vec<TaskId> =
-            drag.tasks.into_iter().filter(|id| p.task_index(*id).and_then(|i| p.board_column_of(i)) != Some(col.id)).collect();
-        if !moving.is_empty() {
-            let (target, name) = (col.id, col.name.clone());
-            if let Err(e) = doc.edit_msg(&format!("Move to {name}"), |p| p.set_board_status(&moving, target).map_err(|e| e.to_string())) {
+        // The dragged cards, in the order they sit on the plan (a multi-selection has no order of
+        // its own): they land together at the gap, keeping that order.
+        let id_at = |i: usize| p.tasks.get(i).map(|t| t.id);
+        let mut moving: Vec<TaskId> = drag.tasks.iter().copied().filter(|id| p.task_index(*id).is_some()).collect();
+        moving.sort_by_key(|id| p.task_index(*id));
+        // The card the drop lands before: the one at the gap in this column (`None`: below its
+        // last card, which moves the cards to the end of the plan).
+        let anchor = col.rows.get(gap).and_then(|&i| id_at(i));
+        // Only cards entering the column change their Board Status (and take the column's Set %
+        // Complete); reordering inside it leaves progress alone.
+        let restatus: Vec<TaskId> =
+            moving.iter().copied().filter(|id| p.task_index(*id).and_then(|i| p.board_column_of(i)) != Some(col.id)).collect();
+        // A same-position drop changes nothing: the cards already sit at this gap, in this order.
+        // The plan order of the board's cards, with the moving cards placed at the gap:
+        let flat: Vec<TaskId> = cols.iter().flat_map(|c| c.rows.iter().filter_map(|&i| id_at(i))).collect();
+        let before_anchor = anchor.and_then(|a| flat.iter().position(|id| id == &a)).unwrap_or(flat.len());
+        let mut would: Vec<TaskId> = flat.iter().copied().filter(|id| !moving.contains(id)).collect();
+        let at = flat.get(..before_anchor).unwrap_or(&flat).iter().filter(|id| !moving.contains(id)).count().min(would.len());
+        would.splice(at..at, moving.iter().copied());
+        if !restatus.is_empty() || would != flat {
+            let label = if restatus.is_empty() { "Reorder cards".to_string() } else { format!("Move to {}", col.name) };
+            let target = col.id;
+            if let Err(e) = doc.edit_msg(&label, |p| {
+                p.move_tasks_before(&moving, anchor).and_then(|()| p.set_board_status(&restatus, target)).map_err(|e| e.to_string())
+            }) {
                 st.toast(ToastKind::Warning, e);
             }
         }
