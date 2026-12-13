@@ -255,6 +255,7 @@ pub fn export_with(p: &Project, numbering: &Numbering) -> (String, Vec<String>) 
                 w.leaf("OvertimeRateFormat", 2);
             }
             w.leaf("CostPerUse", r.cost_per_use);
+            w.leaf("AccrueAt", codes::accrual_code(r.accrual));
         }
         if let Some(uid) = resource_cal.get(&r.id) {
             w.leaf("CalendarUID", uid);

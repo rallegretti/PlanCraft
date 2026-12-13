@@ -214,23 +214,33 @@ pub fn earned_value(p: &Project, at: DateTime) -> Option<EarnedValue> {
             slot.1 = slot.1.saturating_add(e.minutes);
         }
     }
+    // Each task's assigned cost, with each assignment's resource kind of booking (issue 70.1).
+    let mut assigned: std::collections::HashMap<TaskId, Vec<(&Resource, f64)>> = std::collections::HashMap::new();
+    for a in &p.assignments {
+        if let (Some(r), Some(cost)) = (p.resource(a.resource), p.resource(a.resource).map(|r| a.cost_with(r))) {
+            assigned.entry(a.task).or_default().push((r, cost));
+        }
+    }
     for t in leaves {
         let Some(b) = t.baseline_in(slot) else { continue };
         any_baseline = true;
         ev.bcws += b.cost * planned_fraction(b.start, b.finish, at, &wc, t.elapsed);
         ev.bcwp += b.cost * t.sched.percent_complete as f64 / 100.0;
-        // Actual cost (ACWP): the cost of the work done up to the status date. Tracked time counts
-        // on the day it was logged; other actual work, and progress entered as % complete (as for
-        // tasks with no resources), count as they were laid out from the task's start.
+        // Actual cost (ACWP): the cost of the work done up to the status date. Fixed cost, and a
+        // prorated resource's (the default), books as the work is laid out from the task's start;
+        // a Start- or End-accrued resource's books whole when the task starts or finishes.
         let share = done_share_by(t, at, &wc);
-        let actual_ratio = if t.sched.work > 0 && t.sched.actual_work > 0 {
-            let (all_logged, logged_by) = logged.get(&t.id).copied().unwrap_or_default();
-            let other = t.sched.actual_work.saturating_sub(all_logged).max(0);
-            (logged_by as f64 + other as f64 * share) / t.sched.work as f64
-        } else {
-            t.sched.percent_complete as f64 / 100.0 * share
-        };
-        ev.acwp += t.sched.cost * actual_ratio;
+        let ratio = actual_ratio(share, t, &logged);
+        let mut acwp = t.fixed_cost * ratio;
+        for (r, cost) in assigned.get(&t.id).into_iter().flatten() {
+            acwp += match r.accrual {
+                Accrual::Prorated => cost * ratio,
+                Accrual::Start if t.sched.start.is_some_and(|s| at >= s) => *cost,
+                Accrual::End if t.sched.finish.is_some_and(|f| at >= f) => *cost,
+                _ => 0.0,
+            };
+        }
+        ev.acwp += acwp;
     }
     if !any_baseline {
         return None;
@@ -241,6 +251,18 @@ pub fn earned_value(p: &Project, at: DateTime) -> Option<EarnedValue> {
     ev.spi = if ev.bcws > 0.0 { ev.bcwp / ev.bcws } else { 1.0 };
     ev.cpi = if ev.acwp > 0.0 { ev.bcwp / ev.acwp } else { 1.0 };
     Some(ev)
+}
+
+/// The share of the laid-out (non-accrual) cost done up to the status date: tracked time on the
+/// day it was logged, other actual work and %-complete progress as they were laid out.
+fn actual_ratio(share: f64, t: &Task, logged: &std::collections::HashMap<TaskId, (Minutes, Minutes)>) -> f64 {
+    if t.sched.work > 0 && t.sched.actual_work > 0 {
+        let (all_logged, logged_by) = logged.get(&t.id).copied().unwrap_or_default();
+        let other = t.sched.actual_work.saturating_sub(all_logged).max(0);
+        (logged_by as f64 + other as f64 * share) / t.sched.work as f64
+    } else {
+        t.sched.percent_complete as f64 / 100.0 * share
+    }
 }
 
 /// Computes project statistics (assumes the schedule is up to date).

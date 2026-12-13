@@ -587,6 +587,31 @@ pub enum ResourceType {
     Cost,
 }
 
+/// When a resource's cost books against the plan (Microsoft Project's `Accrue At`).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Accrual {
+    /// The whole cost books when the task starts (equipment bought up front).
+    Start,
+    /// The cost books as the work is done (the default: wages, metered materials).
+    #[default]
+    Prorated,
+    /// The whole cost books when the task finishes (an invoice on delivery).
+    End,
+}
+
+impl Accrual {
+    pub const ALL: [Accrual; 3] = [Accrual::Start, Accrual::Prorated, Accrual::End];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Accrual::Start => "Start",
+            Accrual::Prorated => "Prorated",
+            Accrual::End => "End",
+        }
+    }
+}
+
 /// Who or what a resource is.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -669,6 +694,9 @@ pub struct Resource {
     pub overtime_rate: f64,
     #[serde(default)]
     pub cost_per_use: f64,
+    /// When the resource's cost books against the plan (Start / Prorated / End).
+    #[serde(default)]
+    pub accrual: Accrual,
     /// Base calendar; `None` uses the project calendar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calendar: Option<CalendarId>,
@@ -697,6 +725,7 @@ impl Resource {
             standard_rate: 0.0,
             overtime_rate: 0.0,
             cost_per_use: 0.0,
+            accrual: Accrual::Prorated,
             calendar: None,
             exceptions: Vec::new(),
             notes: String::new(),

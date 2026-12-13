@@ -539,6 +539,7 @@ pub fn resource_row(p: &Project, r: &Resource, over: &HashSet<ResourceId>) -> Va
     if !r.email.is_empty() {
         set(&mut v, "email", json!(r.email));
     }
+    set(&mut v, "accrue", json!(enum_str(&r.accrual)));
     if r.kind == ResourceType::Material {
         set(&mut v, "material_label", json!(r.material_label));
     }
@@ -553,6 +554,7 @@ pub fn resource_detail(p: &Project, r: &Resource, over_days: &[Date]) -> Value {
         "material_label": r.material_label,
         "overtime_rate": r.overtime_rate,
         "cost_per_use": r.cost_per_use,
+        "accrue": enum_str(&r.accrual),
         "currency": p.currency(),
         "calendar": match r.calendar.and_then(|c| p.calendar(c)) {
             Some(c) => json!({ "id": c.id.0, "name": c.name }),
