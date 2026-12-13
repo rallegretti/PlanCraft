@@ -413,6 +413,51 @@ fn hostile_files_are_brought_into_range() {
     assert!(notes.iter().any(|n| n.contains("buffer")), "{notes:?}");
 }
 
+/// Regression (hostile sweep): a legal time entry near the edge of the date range (2290) starts
+/// its task there, and the schedule computed from it can run past 2300. Turning Critical Chain on
+/// stores mirrors of computed dates (a buffer's planned start, a feeding buffer's due deadline,
+/// the chain head's hold date), which the limits refuse past 2300 — the whole edit rolled back and
+/// the mode would not turn on. Those mirrors are clamped into the storable range now.
+#[test]
+fn a_schedule_past_2300_still_turns_the_chain_on() {
+    let mut p = project();
+    let ana = p.add_resource("Ana");
+    let a = task(&mut p, "A", 4, 8);
+    let feeder = task(&mut p, "F", 2, 4);
+    let m = milestone(&mut p, "Finish");
+    let join = milestone(&mut p, "Join");
+    // A → the join milestone; the feeder joins it too: its buffer's due date mirrors the join's
+    // computed start (past 2300), the chain head's Snet mirrors A's computed start.
+    fs(&mut p, a, join);
+    fs(&mut p, feeder, join);
+    fs(&mut p, join, m);
+    recalculate(&mut p);
+    // Work logged in 2290 starts A there; a long remaining duration runs the schedule to 2311.
+    let log_day = d(2290, 5, 13);
+    p.log_time(a, ana, log_day, 8 * DAY, "").unwrap();
+    p.set_remaining_duration(a, plancraft_core::limits::MAX_MINUTES).unwrap();
+    recalculate(&mut p);
+    assert!(finish(&p, a).year() > 2300, "the test needs a computed finish past 2300");
+
+    let r = p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    assert!(plancraft_core::limits::sanitize(&mut p.clone()).is_empty(), "the mode on left stored dates out of range");
+    // The stored mirrors were clamped, not the computed schedule: it stays past 2300.
+    assert!(r.focused_finish.is_some_and(|f| f.year() > 2300));
+    // All three mirrors are pinned: a buffer's planned start and a feeding buffer's due
+    // deadline are inside the storable range. (The chain head's Snet hold only applies to a
+    // head with predecessors; here A starts the chain, so there is none to clamp.)
+    let b = p.tasks.iter().find(|t| t.buffer.is_some()).expect("a buffer was planned");
+    assert!(b.buffer.as_ref().unwrap().planned_start.is_some_and(|d| d.year() <= 2300));
+    let feeding = p.tasks.iter().find(|t| t.buffer.as_ref().is_some_and(|b| b.kind == BufferKind::Feeding));
+    assert_eq!(feeding.map(|t| t.deadline.is_some_and(|d| d.year() <= 2300)), Some(true), "the feeding buffer's deadline is clamped");
+
+    // Turning it off puts the plan back as it was (the ORIGINAL constraint, not the clamped one).
+    p.disable_critical_chain().unwrap();
+    let t = p.task(a).unwrap();
+    assert_eq!((t.duration, t.focused_duration), (plancraft_core::limits::MAX_MINUTES, Some(4 * DAY)));
+    assert_eq!(t.constraint, Constraint { kind: ConstraintKind::Asap, date: None }, "the original constraint is restored");
+}
+
 #[test]
 fn work_follows_the_focused_duration_and_comes_back() {
     let Worked { mut p, a, .. } = worked();

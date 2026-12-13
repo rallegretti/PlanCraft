@@ -613,6 +613,10 @@ enum Op {
     Assign(usize, usize, f64, Option<i64>),
     Unassign(usize),
     Units(usize, f64),
+    /// An assignment's cost amount (a cost resource's) and a resource's accrual, as the
+    /// Resource Information dialog and the MCP set them (issue 70).
+    AssignmentCost(usize, f64),
+    ResourceAccrual(usize, usize),
     Work(usize, i64),
     Log(usize, usize, i64, i64),
     Names(usize, String),
@@ -743,6 +747,8 @@ fn edit_op() -> impl Strategy<Value = Op> {
         (i(), 0usize..12, units(), prop::option::of(big())).prop_map(|(a, r, u, w)| Op::Assign(a, r, u, w)),
         i().prop_map(Op::Unassign),
         (i(), units()).prop_map(|(a, u)| Op::Units(a, u)),
+        (i(), prop_oneof![Just(0.0), Just(-500.0), big().prop_map(|v| v as f64 / 1_000.0)]).prop_map(|(a, c)| Op::AssignmentCost(a, c)),
+        (i(), any::<u8>()).prop_map(|(a, k)| Op::ResourceAccrual(a, usize::from(k % 3))),
         (i(), big()).prop_map(|(a, w)| Op::Work(a, w)),
         (i(), 0usize..12, big(), -100_000i64..100_000).prop_map(|(a, r, m, d)| Op::Log(a, r, m, d)),
         (i(), cell_text()).prop_map(|(a, t)| Op::Names(a, t)),
@@ -892,6 +898,17 @@ fn apply(p: &mut Project, op: &Op) -> PlanResult<()> {
         Op::Units(i, u) => {
             if let Some(a) = p.assignments.get(i % p.assignments.len().max(1)).map(|a| a.id) {
                 p.set_assignment_units(a, u)?;
+            }
+        }
+        Op::AssignmentCost(i, c) => {
+            if let Some(a) = p.assignments.get(i % p.assignments.len().max(1)).map(|a| a.id) {
+                p.set_assignment_cost(a, c)?;
+            }
+        }
+        Op::ResourceAccrual(i, a) => {
+            let n = p.resources.len().max(1);
+            if let Some(r) = p.resources.get_mut(i % n) {
+                r.accrual = [Accrual::Start, Accrual::Prorated, Accrual::End][a % 3];
             }
         }
         Op::Work(i, w) => {

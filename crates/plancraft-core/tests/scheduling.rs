@@ -376,6 +376,27 @@ fn predecessor_text_round_trip() {
     assert_eq!(p.format_resource_names(c), "Ana[50%],Ben");
 }
 
+/// Issue 70.3: a task's resources as initials — auto-derived ("Ana Lima" -> AL), and a name where
+/// a resource has none.
+#[test]
+fn resource_initials_text() {
+    let mut p = project();
+    let a = task(&mut p, "A", 2);
+    let ana = p.add_resource("Ana Lima");
+    let solo = p.add_resource("Chloe");
+    {
+        let r = p.resource_mut(solo).unwrap();
+        r.initials.clear();
+    }
+    p.assign(a, ana, None, None).unwrap();
+    p.assign(a, solo, None, None).unwrap();
+    assert_eq!(p.format_resource_initials(a), "AL,Chloe");
+    // Renaming a resource re-derives its initials only through the ops that keep them in step;
+    // editing the name directly leaves them as they are, so set them as the dialogs do.
+    p.resource_mut(ana).unwrap().initials = "ZI".into();
+    assert_eq!(p.format_resource_initials(a), "ZI,Chloe");
+}
+
 #[test]
 fn delete_cleans_references() {
     let mut p = project();

@@ -7,7 +7,7 @@ use crate::dates::prelude::*;
 use crate::custom::CustomFieldKind;
 use crate::duration::{DurationUnit, Minutes};
 use crate::limits::MAX_MINUTES;
-use crate::model::{ConstraintKind, LinkType, TaskType, WorkContour};
+use crate::model::{Accrual, ConstraintKind, LinkType, TaskType, WorkContour};
 
 /// The schema's target namespace (mspdi_pj12.xsd).
 pub const NAMESPACE: &str = "http://schemas.microsoft.com/project/2007";
@@ -274,6 +274,24 @@ pub fn contour_code(c: WorkContour) -> i64 {
         WorkContour::BackLoaded => 1,
         WorkContour::FrontLoaded => 2,
         WorkContour::Bell => 6,
+    }
+}
+
+/// Resource `AccrueAt`: 1=Start, 2=Prorated, 3=End (Project's published field values).
+pub fn accrual_of(code: i64) -> Option<Accrual> {
+    match code {
+        1 => Some(Accrual::Start),
+        2 => Some(Accrual::Prorated),
+        3 => Some(Accrual::End),
+        _ => None,
+    }
+}
+
+pub fn accrual_code(a: Accrual) -> i64 {
+    match a {
+        Accrual::Start => 1,
+        Accrual::Prorated => 2,
+        Accrual::End => 3,
     }
 }
 

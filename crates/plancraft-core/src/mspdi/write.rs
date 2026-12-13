@@ -246,6 +246,10 @@ pub fn export_with(p: &Project, numbering: &Numbering) -> (String, Vec<String>) 
         if !r.email.is_empty() {
             w.leaf("EmailAddress", &r.email);
         }
+        // The schema's sequence puts AccrueAt between CanLevel and Work (RESOURCE_ORDER in
+        // save_back.rs), before the rate block; the schema allows it on every kind of resource,
+        // so a cost resource's accrual round-trips too.
+        w.leaf("AccrueAt", codes::accrual_code(r.accrual));
         if r.kind != ResourceType::Cost {
             w.leaf("MaxUnits", r.max_units);
             w.leaf("StandardRate", r.standard_rate);

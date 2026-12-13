@@ -1114,6 +1114,9 @@ fn resources(p: &mut Project, records: &[Element], cals: &Calendars, notes: &mut
         res.standard_rate = num(r, "StandardRate").unwrap_or(0.0);
         res.overtime_rate = num(r, "OvertimeRate").unwrap_or(0.0);
         res.cost_per_use = num(r, "CostPerUse").unwrap_or(0.0);
+        if let Some(acc) = int(r, "AccrueAt").and_then(codes::accrual_of) {
+            res.accrual = acc;
+        }
         res.notes = text(r, "Notes");
         if let Some(periods) = r.child("AvailabilityPeriods") {
             for a in periods.all("AvailabilityPeriod") {

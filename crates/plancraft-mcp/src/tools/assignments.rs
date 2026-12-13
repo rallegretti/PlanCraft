@@ -100,7 +100,7 @@ fn apply_assignment_extras(p: &mut Project, id: AssignmentId, a: &Args) -> ToolR
         asg.contour = c;
     }
     if let Some(c) = cost {
-        asg.cost = c;
+        p.set_assignment_cost(id, c)?;
     }
     Ok(())
 }

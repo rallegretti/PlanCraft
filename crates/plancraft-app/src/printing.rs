@@ -184,6 +184,7 @@ pub fn sheet(p: &Project, st: &UiState, view: PrintView, all_columns: bool) -> (
         links: g.show_links,
         slack: g.show_slack,
         resource_names: g.show_resource_names,
+        resource_initials: g.show_resource_initials,
         per_day: g.px_per_day * PT_PER_PX,
         baseline_slot: g.baseline_slot,
         baselines: 0,

@@ -281,7 +281,7 @@ fn resources_by_id(p: &Project) -> HashMap<ResourceId, &Resource> {
     p.resources.iter().map(|r| (r.id, r)).collect()
 }
 
-const RESOURCE_HEADINGS: &str = "ID,Unique ID,Name,Type,Category,Initials,Group,Email,Material Label,Max Units (%),Std. Rate,Ovt. Rate,Cost/Use,Calendar,Work (h),Actual Work (h),Cost,Overallocated,Notes";
+const RESOURCE_HEADINGS: &str = "ID,Unique ID,Name,Type,Category,Initials,Group,Email,Material Label,Max Units (%),Std. Rate,Ovt. Rate,Cost/Use,Accrue,Calendar,Work (h),Actual Work (h),Cost,Overallocated,Notes";
 
 /// The resource sheet, with each resource's work, actual work and cost over its assignments.
 fn resources_table(p: &Project) -> Table {
@@ -326,6 +326,7 @@ fn resources_table(p: &Project) -> Table {
                 plain(if r.kind == ResourceType::Cost { String::new() } else { number(r.standard_rate) }),
                 plain(if is_work { number(r.overtime_rate) } else { String::new() }),
                 plain(number(r.cost_per_use)),
+                text(r.accrual.label()),
                 text(calendar),
                 plain(hours(work)),
                 plain(hours(actual)),

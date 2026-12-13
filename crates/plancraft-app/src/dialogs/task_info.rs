@@ -42,6 +42,9 @@ struct ResRow {
     resource: ResourceId,
     units: String,
     work: String,
+    /// The assignment's cost amount, for cost resources (empty for the others: theirs is
+    /// calculated, not entered). Shown and edited in the Cost column (issue 70.2).
+    cost: String,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -260,7 +263,15 @@ impl TaskInfo {
                 .collect(),
             resources: p
                 .assignments_for_task(id)
-                .map(|a| ResRow { resource: a.resource, units: format::units(a.units), work: format_work(a.work) })
+                .map(|a| {
+                    let kind = p.resource(a.resource).map(|r| r.kind);
+                    ResRow {
+                        resource: a.resource,
+                        units: format::units(a.units),
+                        work: format_work(a.work),
+                        cost: if kind == Some(ResourceType::Cost) { format!("{}", a.cost) } else { String::new() },
+                    }
+                })
                 .collect(),
             constraint: t.constraint.kind,
             constraint_date: format::iso(t.constraint.date),
@@ -699,6 +710,22 @@ impl TaskInfo {
             } else {
                 Some(parse_work(&r.work, &p.settings.time).ok_or_else(|| format!("'{}' is not valid work", r.work))?)
             };
+            // A cost resource's amount is entered directly: an emptied field clears it (there is
+            // no "auto" to fall back to, unlike work). The calculated kinds never write cost.
+            let cost = if p.resource(r.resource).is_some_and(|res| res.kind == ResourceType::Cost) {
+                let text = r.cost.trim().trim_start_matches(p.currency()).replace(',', "");
+                let text = text.trim();
+                Some(if text.is_empty() {
+                    0.0
+                } else {
+                    text.parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite() && v.abs() <= plancraft_core::limits::MAX_MONEY)
+                        .ok_or_else(|| format!("'{}' is not a valid cost", r.cost.trim()))?
+                })
+            } else {
+                None
+            };
             let existing = p.assignments.iter().find(|a| a.task == id && a.resource == r.resource).map(|a| a.id);
             match (existing, before) {
                 (Some(aid), Some(b)) => {
@@ -708,11 +735,17 @@ impl TaskInfo {
                     if let Some(w) = work.filter(|_| r.work.trim() != b.work.trim()) {
                         p.set_assignment_work(aid, w).map_err(err)?;
                     }
+                    if let Some(c) = cost.filter(|_| r.cost.trim() != b.cost.trim()) {
+                        p.set_assignment_cost(aid, c).map_err(err)?;
+                    }
                 }
                 // Already assigned meanwhile (by an agent): keep that assignment.
                 (Some(_), None) => {}
                 (None, _) => {
-                    p.assign(id, r.resource, Some(units), work).map_err(err)?;
+                    let aid = p.assign(id, r.resource, Some(units), work).map_err(err)?;
+                    if let Some(c) = cost {
+                        p.set_assignment_cost(aid, c).map_err(err)?;
+                    }
                 }
             }
         }
@@ -959,8 +992,8 @@ impl TaskInfo {
             return;
         }
         let mut remove = None;
-        egui::Grid::new("ti_res").striped(true).num_columns(5).spacing([10.0, 6.0]).show(ui, |ui| {
-            for h in ["Resource Name", "Type", "Units", "Work", ""] {
+        egui::Grid::new("ti_res").striped(true).num_columns(6).spacing([10.0, 6.0]).show(ui, |ui| {
+            for h in ["Resource Name", "Type", "Units", "Work", "Cost", ""] {
                 ui.label(RichText::new(h).strong());
             }
             ui.end_row();
@@ -970,6 +1003,21 @@ impl TaskInfo {
                 ui.label(r.map(|r| r.category.label()).unwrap_or_default());
                 ui.add(egui::TextEdit::singleline(&mut row.units).desired_width(60.0));
                 ui.add(egui::TextEdit::singleline(&mut row.work).desired_width(70.0).hint_text("auto"));
+                // Cost (issue 70.2): what this assignment costs now for a Work or Material
+                // resource; a Cost resource's amount is entered here.
+                match r.map(|r| r.kind) {
+                    Some(ResourceType::Cost) => {
+                        ui.add(egui::TextEdit::singleline(&mut row.cost).desired_width(90.0));
+                    }
+                    _ => {
+                        let cost = p
+                            .resource(row.resource)
+                            .zip(p.assignments.iter().find(|a| a.task == self.id && a.resource == row.resource))
+                            .map(|(r, a)| format::money(p, a.cost_with(r)))
+                            .unwrap_or_default();
+                        ui.label(cost);
+                    }
+                }
                 if ui.small_button("✖").clicked() {
                     remove = Some(i);
                 }
@@ -987,7 +1035,8 @@ impl TaskInfo {
                         continue;
                     }
                     if ui.selectable_label(false, format!("{} ({})", r.name, r.category.label())).clicked() {
-                        self.resources.push(ResRow { resource: r.id, units: "100%".into(), work: String::new() });
+                        let cost = if r.kind == ResourceType::Cost { "0".to_string() } else { String::new() };
+                        self.resources.push(ResRow { resource: r.id, units: "100%".into(), work: String::new(), cost });
                     }
                 }
             });
@@ -1469,6 +1518,62 @@ mod tests {
         assert!(!now.contains(&first), "removed in the dialog");
         assert!(now.contains(&extra), "the agent's assignment stays: {now:?}");
         assert_eq!(now.len(), 2);
+    }
+
+    /// Issue 70.2: the Resources tab's Cost column — a cost resource's amount entered there is
+    /// written; a work resource's shows the calculated cost and editing it is refused.
+    #[test]
+    fn resources_tab_cost_column_round_trip() {
+        let mut p = demo();
+        let id = p.tasks.iter().find(|t| !t.sched.is_summary && !t.is_milestone()).unwrap().id;
+        let cost_res = p.add_resource("Contingency fund");
+        {
+            let r = p.resource_mut(cost_res).unwrap();
+            r.kind = ResourceType::Cost;
+            r.category = ResourceCategory::Other;
+        }
+        p.assign(id, cost_res, None, None).unwrap();
+        plancraft_core::schedule::recalculate(&mut p);
+
+        // The cost resource's row opens with its amount and writes a changed one.
+        let mut info = TaskInfo::new(&p, id, false).unwrap();
+        let row = info.resources.iter_mut().find(|r| r.resource == cost_res).unwrap();
+        assert_eq!(row.cost, "0");
+        row.cost = "2500".into();
+        info.apply(&mut p).unwrap();
+        let a = p.assignments.iter().find(|a| a.task == id && a.resource == cost_res).unwrap();
+        assert_eq!(a.cost, 2500.0);
+
+        // Reopening shows it; clearing it empties the assignment's cost.
+        let mut info = TaskInfo::new(&p, id, false).unwrap();
+        let row = info.resources.iter_mut().find(|r| r.resource == cost_res).unwrap();
+        assert_eq!(row.cost, "2500");
+        row.cost = " ".into();
+        info.apply(&mut p).unwrap();
+        let a = p.assignments.iter().find(|a| a.task == id && a.resource == cost_res).unwrap();
+        assert_eq!(a.cost, 0.0);
+
+        // A work resource's cost is calculated: it has no cost field in the dialog (its shown
+        // value comes from the assignment's rates, worked out when the tab is drawn).
+        let work = p.add_resource("Handy Person");
+        p.resource_mut(work).unwrap().standard_rate = 80.0;
+        p.assign(id, work, None, None).unwrap();
+        plancraft_core::schedule::recalculate(&mut p);
+        let a = p.assignments.iter().find(|a| a.task == id && a.resource == work).unwrap();
+        let rate = p.resource(work).unwrap().standard_rate;
+        let hours = a.work as f64 / 60.0;
+        let info = TaskInfo::new(&p, id, false).unwrap();
+        let row = info.resources.iter().find(|r| r.resource == work).unwrap();
+        assert_eq!(row.cost, "", "a calculated cost is not an edit field");
+        assert!(hours * rate > 0.0);
+
+        // The op refuses to set a calculated cost, and clamps an out-of-range one.
+        let aid = p.assignments.iter().find(|a| a.task == id && a.resource == work).map(|a| a.id).unwrap();
+        assert!(p.set_assignment_cost(aid, 10.0).is_err());
+        let cid = p.assignments.iter().find(|a| a.task == id && a.resource == cost_res).map(|a| a.id).unwrap();
+        assert!(p.set_assignment_cost(cid, f64::INFINITY).is_err());
+        p.set_assignment_cost(cid, 5.0).unwrap();
+        assert_eq!(p.assignments.iter().find(|a| a.id == cid).unwrap().cost, 5.0);
     }
 
     /// Regression: emptying Actual Start or Actual Finish did nothing (an empty field parsed to

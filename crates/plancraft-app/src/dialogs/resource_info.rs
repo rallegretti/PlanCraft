@@ -143,9 +143,15 @@ impl ResourceInfo {
                             ui.end_row();
                             ui.label("Cost/use:");
                             ui.add(egui::TextEdit::singleline(&mut self.per_use).desired_width(80.0));
+                            ui.label("Accrue:");
+                            egui::ComboBox::from_id_salt("ri_accrue").selected_text(r.accrual.label()).width(90.0).show_ui(ui, |ui| {
+                                for a in Accrual::ALL {
+                                    ui.selectable_value(&mut r.accrual, a, a.label());
+                                }
+                            });
                             ui.end_row();
                         });
-                        ui.label(RichText::new("Max. units: 100% is one full-time person; a team of three is 300%. Rates are per hour for work resources and per unit for materials.").small().color(theme::pal().TEXT_WEAK));
+                        ui.label(RichText::new("Max. units: 100% is one full-time person; a team of three is 300%. Rates are per hour for work resources and per unit for materials. Accrue sets when the resource's cost books: at the task's start, as the work is done, or at its finish.").small().color(theme::pal().TEXT_WEAK));
                     }
                     Tab::TimeOff => {
                         ui.label("Personal exceptions to the base calendar: vacations, leave, part-time days or extra hours.");

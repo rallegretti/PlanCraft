@@ -25,13 +25,14 @@ enum Col {
     StdRate,
     OvtRate,
     CostPerUse,
+    Accrue,
     Calendar,
     Email,
     Work,
     Cost,
 }
 
-const COLS: [Col; 14] = [
+const COLS: [Col; 15] = [
     Col::Indicators,
     Col::Name,
     Col::Type,
@@ -42,6 +43,7 @@ const COLS: [Col; 14] = [
     Col::StdRate,
     Col::OvtRate,
     Col::CostPerUse,
+    Col::Accrue,
     Col::Calendar,
     Col::Email,
     Col::Work,
@@ -71,6 +73,7 @@ fn defs(p: &Project) -> Vec<ColumnDef> {
             Col::StdRate => ColumnDef::new("Std. Rate", 86.0).right(),
             Col::OvtRate => ColumnDef::new("Ovt. Rate", 86.0).right(),
             Col::CostPerUse => ColumnDef::new("Cost/Use", 84.0).right(),
+            Col::Accrue => ColumnDef::new("Accrue", 88.0).choice(&["Start", "Prorated", "End"]),
             Col::Calendar => {
                 let mut d = ColumnDef::new("Base Calendar", 110.0);
                 d.editor = grid::Editor::Choice(std::iter::once("(Project)".to_string()).chain(cal_names.iter().cloned()).collect());
@@ -153,6 +156,7 @@ fn cell(p: &Project, r: &Resource, col: Col, over: &HashSet<ResourceId>, work: &
         Col::CostPerUse => {
             Cell { text: format::money(p, r.cost_per_use), edit_text: Some(r.cost_per_use.to_string()), ..Default::default() }
         }
+        Col::Accrue => Cell::text(r.accrual.label()),
         Col::Calendar => Cell::text(r.calendar.and_then(|c| p.calendar(c)).map(|c| c.name.clone()).unwrap_or_else(|| "(Project)".into())),
         Col::Email => Cell::text(r.email.clone()),
         Col::Work => Cell::text(work.get(&r.id).map(|w| format_work(w.0)).unwrap_or_else(|| format_work(0))),
@@ -184,6 +188,13 @@ fn commit(p: &mut Project, id: ResourceId, col: Col, text: &str) -> Result<(), S
         Col::StdRate => r.standard_rate = format::parse_money(text).ok_or("invalid rate")?,
         Col::OvtRate => r.overtime_rate = format::parse_money(text).ok_or("invalid rate")?,
         Col::CostPerUse => r.cost_per_use = format::parse_money(text).ok_or("invalid amount")?,
+        Col::Accrue => {
+            r.accrual = match text {
+                "Start" => Accrual::Start,
+                "End" => Accrual::End,
+                _ => Accrual::Prorated,
+            }
+        }
         Col::Calendar => r.calendar = cal_id,
         Col::Email => r.email = text.into(),
         _ => return Err("this field is calculated".into()),

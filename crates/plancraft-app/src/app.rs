@@ -4702,6 +4702,147 @@ mod ui_tests {
         assert!(h.state().st.board.edit.is_none(), "the window closes with its plan");
     }
 
+    /// Issue 77: dropping cards at a gap within a column reorders the plan's tasks to match —
+    /// one undo step per drop, and dropping back where they came from changes nothing.
+    #[test]
+    fn board_cards_drop_at_a_gap_to_reorder() {
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut h = harness();
+        let ctx = h.ctx.clone();
+        h.state_mut().exec(&ctx, Command::SetView(ViewKind::Board));
+        h.run_steps(3);
+        let (body, scroll) = (h.state().st.board.body, h.state().st.board.scroll);
+        // The demo board: In progress has [Research] and Next up has [Backend API, Frontend UI].
+        let order = |h: &Harness<'static, PlanCraftApp>, k: usize| -> Vec<String> {
+            let ws = h.state().ws.lock().unwrap();
+            let p = &ws.active_doc().unwrap().project;
+            p.board()
+                .get(k)
+                .map(|(_, rows)| rows.iter().filter_map(|&i| p.tasks.get(i).map(|t| t.name.clone())).collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        assert_eq!(order(&h, 1), ["Backend services", "Frontend application"], "this test expects the demo board's columns");
+        assert_eq!(order(&h, 2), ["Market research"]);
+        // Drag Backend services (Next up, card 0) into In progress, into the gap above Research:
+        // Backend services, Research — the whole move is one undo step.
+        let from = views::board::card_centre(body, scroll, 1, 0);
+        let to = views::board::gap_centre(body, scroll, 2, 0);
+        h.run_steps(30);
+        h.event(egui::Event::PointerMoved(from));
+        h.run_steps(1);
+        h.event(button(from, true));
+        h.run_steps(1);
+        for step in 1..=8 {
+            h.event(egui::Event::PointerMoved(from + (to - from) * (step as f32 / 8.0)));
+            h.run_steps(1);
+        }
+        h.event(button(to, false));
+        h.run_steps(3);
+        assert_eq!(order(&h, 2), ["Backend services", "Market research"], "Backend services landed above Market research");
+        assert_eq!(order(&h, 1), ["Frontend application"], "Backend services left Next up");
+        {
+            let ws = h.state().ws.lock().unwrap();
+            let doc = ws.active_doc().unwrap();
+            assert_eq!(doc.undo_label(), Some("Move to In progress"), "one undo step for the whole move");
+        }
+        h.state_mut().exec(&ctx, Command::Undo);
+        h.run_steps(2);
+        assert_eq!(order(&h, 1), ["Backend services", "Frontend application"], "undo restores the order and the column");
+        assert_eq!(order(&h, 2), ["Market research"]);
+
+        // A same-position drop (back at the gap above Backend services) is a no-op: the press
+        // starts ON the card (a press in a gap strip never starts a drag), and the card is
+        // dropped at the gap above where it already sits.
+        let drag_card = |h: &mut Harness<'static, PlanCraftApp>, from: egui::Pos2, to: egui::Pos2| {
+            h.run_steps(30);
+            h.event(egui::Event::PointerMoved(from));
+            h.run_steps(1);
+            h.event(button(from, true));
+            h.run_steps(1);
+            for step in 1..=8 {
+                h.event(egui::Event::PointerMoved(from + (to - from) * (step as f32 / 8.0)));
+                h.run_steps(1);
+            }
+            h.event(button(to, false));
+            h.run_steps(3);
+        };
+        let own = views::board::gap_centre(body, scroll, 1, 0);
+        drag_card(&mut h, views::board::card_centre(body, scroll, 1, 0), own);
+        assert_eq!(order(&h, 1), ["Backend services", "Frontend application"], "the same-gap drop moved nothing");
+        {
+            let ws = h.state().ws.lock().unwrap();
+            let doc = ws.active_doc().unwrap();
+            assert_eq!(doc.undo_label(), None, "no step was recorded for it");
+        }
+
+        // Dropping within the same column, between its cards, reorders without touching
+        // progress: Frontend application up above Backend services.
+        let from = views::board::card_centre(body, scroll, 1, 1);
+        drag_card(&mut h, from, views::board::gap_centre(body, scroll, 1, 0));
+        assert_eq!(order(&h, 1), ["Frontend application", "Backend services"], "reordered inside the column");
+        {
+            let ws = h.state().ws.lock().unwrap();
+            let doc = ws.active_doc().unwrap();
+            assert_eq!(doc.undo_label(), Some("Reorder cards"), "a pure reorder is its own step");
+        }
+        h.state_mut().exec(&ctx, Command::Undo);
+        h.run_steps(2);
+        assert_eq!(order(&h, 1), ["Backend services", "Frontend application"]);
+
+        // Regression (review round 2): dropping a card at the gap BELOW itself — its own
+        // column's last gap — is also a no-op: it must land right after itself, not at the end
+        // of the plan (which is past the other columns' cards). The earlier version of this
+        // test pressed in the gap strip, where no drag starts, and passed vacuously; this one
+        // presses on the card, and would fail if the drop moved the task in the plan.
+        let below = views::board::gap_centre(body, scroll, 1, 2);
+        drag_card(&mut h, views::board::card_centre(body, scroll, 1, 1), below);
+        assert_eq!(order(&h, 1), ["Backend services", "Frontend application"], "the below-own-gap drop moved nothing");
+        assert_eq!(order(&h, 2), ["Market research"]);
+        {
+            let ws = h.state().ws.lock().unwrap();
+            let doc = ws.active_doc().unwrap();
+            assert_eq!(doc.undo_label(), None, "no step for a drop that lands where the cards already are");
+            // The drop must not reorder (or re-level) anything in the PLAN either: Frontend
+            // application stays inside its Build summary, before Hosting and infrastructure.
+            let names: Vec<&str> = doc.project.tasks.iter().map(|t| t.name.as_str()).collect();
+            let at_front = names.iter().position(|n| *n == "Frontend application").unwrap();
+            assert_eq!(names[at_front - 1], "Backend services", "still behind its predecessor");
+            assert_eq!(names[at_front + 1], "Hosting and infrastructure", "still before the task that followed it");
+            assert_eq!(doc.project.task(doc.project.tasks[at_front].id).unwrap().outline_level, 2, "still nested in Build");
+        }
+
+        // A multi-selection drags as one block, keeping the plan order of the cards.
+        h.run_steps(30);
+        let ids: Vec<TaskId> = {
+            let ws = h.state().ws.lock().unwrap();
+            let p = &ws.active_doc().unwrap().project;
+            let wanted = ["Hosting and infrastructure", "Integration testing"];
+            p.board()
+                .into_iter()
+                .flat_map(|(_, rows)| rows.iter().filter_map(|&i| p.tasks.get(i)).map(|t| t.id).collect::<Vec<_>>())
+                .filter(|id| wanted.contains(&p.task(*id).unwrap().name.as_str()))
+                .collect()
+        };
+        assert_eq!(ids.len(), 2, "the demo board holds both cards to drag");
+        h.state_mut().st.sel.tasks = ids.clone().into_iter().collect();
+        // Drag them together into the gap above Market research. Both sit in Not Started
+        // (rows 4 and 5 of the demo board's first column); the press starts on one of them.
+        drag_card(&mut h, views::board::card_centre(body, scroll, 0, 4), views::board::gap_centre(body, scroll, 2, 0));
+        assert_eq!(
+            order(&h, 2),
+            ["Hosting and infrastructure", "Integration testing", "Market research"],
+            "both cards landed at the gap in plan order"
+        );
+        h.state_mut().exec(&ctx, Command::Undo);
+        h.run_steps(2);
+        assert_eq!(order(&h, 2), ["Market research"], "one undo step took the whole selection back");
+    }
+
     /// Regression: pasting a task copied from another plan (or from a deleted column) was
     /// refused, because its Board Status named a column this plan doesn't have.
     #[test]

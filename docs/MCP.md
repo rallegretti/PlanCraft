@@ -287,8 +287,8 @@ does.
 |---|---|---|
 | `list_resources` *(read-only)* | category, group, kind, overallocated_only | List resources with kind, category, capacity (max units), rate, total/actual work, cost, assignment count and an overallocated flag. |
 | `get_resource` *(read-only)* | **resource** | Full details of a resource: rates, calendar, personal exceptions (time off), availability periods, assignments, logged time and overallocated days. |
-| `create_resource` | calendar, category, cost_per_use, email, group, initials, kind, material_label, max_units, **name**, notes, overtime_rate, standard_rate | Create a resource (team member, team, partner company, vendor, contractor, equipment, facility, material or cost item). |
-| `update_resource` | calendar, category, cost_per_use, email, group, initials, kind, material_label, max_units, name, notes, overtime_rate, **resource**, standard_rate | Change resource fields; only the given fields change. |
+| `create_resource` | accrue, calendar, category, cost_per_use, email, group, initials, kind, material_label, max_units, **name**, notes, overtime_rate, standard_rate | Create a resource (team member, team, partner company, vendor, contractor, equipment, facility, material or cost item). accrue sets when its cost books: start, prorated (default) or end. |
+| `update_resource` | accrue, calendar, category, cost_per_use, email, group, initials, kind, material_label, max_units, name, notes, overtime_rate, **resource**, standard_rate | Change resource fields; only the given fields change. accrue: start / prorated / end. |
 | `delete_resources` | **resources** | Delete resources together with their assignments and logged time. |
 | `add_resource_exception` | end, name, **resource**, **start**, working_times, yearly | Add a personal calendar exception to a resource: time off (vacation, sick leave) when working_times is omitted, or altered working hours (e.g. part-time days). Tasks assigned to the resource are rescheduled around it. |
 | `remove_resource_exception` | index, name, **resource** | Remove a personal calendar exception of a resource by index (from get_resource) or name. |
@@ -298,8 +298,8 @@ does.
 
 | Tool | Arguments (required in **bold**) | Description |
 |---|---|---|
-| `assign_resource` | contour, cost, **resource**, **task**, units, work | Assign a resource to a task (or update the existing assignment). Units default to 100%. Without 'work', work follows the task duration, or the task's estimate for the first assignment of an estimated task. Effort-driven tasks redistribute work among resources. |
-| `update_assignment` | actual_work, assignment, contour, cost, resource, task, units, work | Change an assignment's units, work, actual work, contour or cost. Identify it by 'assignment' id or by 'task' + 'resource'. |
+| `assign_resource` | contour, cost, **resource**, **task**, units, work | Assign a resource to a task (or update the existing assignment). Units default to 100%. Without 'work', work follows the task duration, or the task's estimate for the first assignment of an estimated task. Effort-driven tasks redistribute work among resources. 'cost' sets the fixed amount of a cost resource's assignment. |
+| `update_assignment` | actual_work, assignment, contour, cost, resource, task, units, work | Change an assignment's units, work, actual work, contour or cost. Identify it by 'assignment' id or by 'task' + 'resource'. 'cost' is the fixed amount of a cost resource's assignment; other kinds are refused (their cost is calculated). |
 | `unassign_resource` | assignment, resource, task | Remove a resource from a task. Identify the assignment by id or by 'task' + 'resource'. |
 | `list_assignments` *(read-only)* | resource, task | List assignments (all, or for a task or a resource) with units, work, actual and remaining work, cost and dates. |
 
