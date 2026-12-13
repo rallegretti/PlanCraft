@@ -4755,19 +4755,24 @@ mod ui_tests {
         assert_eq!(order(&h, 1), ["Backend services", "Frontend application"], "undo restores the order and the column");
         assert_eq!(order(&h, 2), ["Market research"]);
 
-        // A same-position drop (back at the gap above Backend services) is a no-op.
-        h.run_steps(30);
-        let own = views::board::gap_centre(body, scroll, 1, 0);
-        h.event(egui::Event::PointerMoved(own));
-        h.run_steps(1);
-        h.event(button(own, true));
-        h.run_steps(1);
-        for step in 1..8 {
-            h.event(egui::Event::PointerMoved(own + egui::vec2(step as f32, 0.0)));
+        // A same-position drop (back at the gap above Backend services) is a no-op: the press
+        // starts ON the card (a press in a gap strip never starts a drag), and the card is
+        // dropped at the gap above where it already sits.
+        let drag_card = |h: &mut Harness<'static, PlanCraftApp>, from: egui::Pos2, to: egui::Pos2| {
+            h.run_steps(30);
+            h.event(egui::Event::PointerMoved(from));
             h.run_steps(1);
-        }
-        h.event(button(own, false));
-        h.run_steps(3);
+            h.event(button(from, true));
+            h.run_steps(1);
+            for step in 1..=8 {
+                h.event(egui::Event::PointerMoved(from + (to - from) * (step as f32 / 8.0)));
+                h.run_steps(1);
+            }
+            h.event(button(to, false));
+            h.run_steps(3);
+        };
+        let own = views::board::gap_centre(body, scroll, 1, 0);
+        drag_card(&mut h, views::board::card_centre(body, scroll, 1, 0), own);
         assert_eq!(order(&h, 1), ["Backend services", "Frontend application"], "the same-gap drop moved nothing");
         {
             let ws = h.state().ws.lock().unwrap();
@@ -4778,18 +4783,7 @@ mod ui_tests {
         // Dropping within the same column, between its cards, reorders without touching
         // progress: Frontend application up above Backend services.
         let from = views::board::card_centre(body, scroll, 1, 1);
-        let to = views::board::gap_centre(body, scroll, 1, 0);
-        h.run_steps(30);
-        h.event(egui::Event::PointerMoved(from));
-        h.run_steps(1);
-        h.event(button(from, true));
-        h.run_steps(1);
-        for step in 1..=8 {
-            h.event(egui::Event::PointerMoved(from + (to - from) * (step as f32 / 8.0)));
-            h.run_steps(1);
-        }
-        h.event(button(to, false));
-        h.run_steps(3);
+        drag_card(&mut h, from, views::board::gap_centre(body, scroll, 1, 0));
         assert_eq!(order(&h, 1), ["Frontend application", "Backend services"], "reordered inside the column");
         {
             let ws = h.state().ws.lock().unwrap();
@@ -4800,23 +4794,13 @@ mod ui_tests {
         h.run_steps(2);
         assert_eq!(order(&h, 1), ["Backend services", "Frontend application"]);
 
-        // Regression (review of the first cut): dropping a card at the gap BELOW itself — its
-        // own column's last gap, where the anchor is None — is also a no-op. The move lands the
-        // tasks at the END OF THE PLAN, which is past the other columns' cards: without the
-        // plan-order check this recorded an undo step and silently jumped the task past Market
-        // research while the board looked identical.
-        h.run_steps(30);
+        // Regression (review round 2): dropping a card at the gap BELOW itself — its own
+        // column's last gap — is also a no-op: it must land right after itself, not at the end
+        // of the plan (which is past the other columns' cards). The earlier version of this
+        // test pressed in the gap strip, where no drag starts, and passed vacuously; this one
+        // presses on the card, and would fail if the drop moved the task in the plan.
         let below = views::board::gap_centre(body, scroll, 1, 2);
-        h.event(egui::Event::PointerMoved(below));
-        h.run_steps(1);
-        h.event(button(below, true));
-        h.run_steps(1);
-        for step in 1..8 {
-            h.event(egui::Event::PointerMoved(below + egui::vec2(step as f32, 0.0)));
-            h.run_steps(1);
-        }
-        h.event(button(below, false));
-        h.run_steps(3);
+        drag_card(&mut h, views::board::card_centre(body, scroll, 1, 1), below);
         assert_eq!(order(&h, 1), ["Backend services", "Frontend application"], "the below-own-gap drop moved nothing");
         assert_eq!(order(&h, 2), ["Market research"]);
         {
@@ -4840,19 +4824,8 @@ mod ui_tests {
         assert_eq!(ids.len(), 2, "the demo board holds both cards to drag");
         h.state_mut().st.sel.tasks = ids.clone().into_iter().collect();
         // Drag them together into the gap above Market research. Both sit in Not Started
-        // (rows 4 and 5 of the demo board's first column).
-        let from = views::board::card_centre(body, scroll, 0, 4);
-        let to = views::board::gap_centre(body, scroll, 2, 0);
-        h.event(egui::Event::PointerMoved(from));
-        h.run_steps(1);
-        h.event(button(from, true));
-        h.run_steps(1);
-        for step in 1..=8 {
-            h.event(egui::Event::PointerMoved(from + (to - from) * (step as f32 / 8.0)));
-            h.run_steps(1);
-        }
-        h.event(button(to, false));
-        h.run_steps(3);
+        // (rows 4 and 5 of the demo board's first column); the press starts on one of them.
+        drag_card(&mut h, views::board::card_centre(body, scroll, 0, 4), views::board::gap_centre(body, scroll, 2, 0));
         assert_eq!(
             order(&h, 2),
             ["Hosting and infrastructure", "Integration testing", "Market research"],

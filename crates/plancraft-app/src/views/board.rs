@@ -293,18 +293,28 @@ pub fn show(ui: &mut Ui, rect: Rect, doc: &mut Document, st: &mut UiState, out: 
         let id_at = |i: usize| p.tasks.get(i).map(|t| t.id);
         let mut moving: Vec<TaskId> = drag.tasks.iter().copied().filter(|id| p.task_index(*id).is_some()).collect();
         moving.sort_by_key(|id| p.task_index(*id));
-        // The card the drop lands before: the one at the gap in this column (`None`: below its
-        // last card, which moves the cards to the end of the plan).
-        let anchor = col.rows.get(gap).and_then(|&i| id_at(i));
+        // The card the drop lands before: the one at the gap in this column. Below the column's
+        // last card, the cards land right AFTER that last card — before whatever task follows it
+        // in the plan — not at the end of the plan, which would jump them invisibly past every
+        // later task. When the column is empty, or its last card is the plan's last task, they
+        // land at the end of the plan.
+        let anchor = match col.rows.get(gap).and_then(|&i| id_at(i)) {
+            Some(at_gap) => Some(at_gap),
+            None => {
+                let last = col.rows.last().and_then(|&i| id_at(i)).and_then(|id| p.task_index(id));
+                match last.and_then(|i| i.checked_add(1)) {
+                    Some(next) => p.tasks.get(next).map(|t| t.id),
+                    None => None,
+                }
+            }
+        };
         // Only cards entering the column change their Board Status (and take the column's Set %
         // Complete); reordering inside it leaves progress alone.
         let restatus: Vec<TaskId> =
             moving.iter().copied().filter(|id| p.task_index(*id).and_then(|i| p.board_column_of(i)) != Some(col.id)).collect();
         // A same-position drop changes nothing: the cards already sit at this gap, in this order.
-        // What matters is the plan's task order, not the board's: `anchor = None` (below the
-        // column's last card) moves the cards to the END OF THE PLAN (ops.rs), which is past
-        // every other column's cards, not just past this column's. Simulate the move on the
-        // plan's task order: take the tasks, re-insert them before the anchor (or at the end).
+        // What matters is the plan's task order, not the board's: simulate the move on it —
+        // take the tasks out, re-insert them before the anchor (or at the end of the plan).
         let order: Vec<TaskId> = p.tasks.iter().map(|t| t.id).collect();
         let mut would: Vec<TaskId> = order.iter().copied().filter(|id| !moving.contains(id)).collect();
         let at = match anchor.and_then(|a| p.task_index(a)) {
