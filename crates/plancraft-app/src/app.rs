@@ -4799,6 +4799,68 @@ mod ui_tests {
         h.state_mut().exec(&ctx, Command::Undo);
         h.run_steps(2);
         assert_eq!(order(&h, 1), ["Backend services", "Frontend application"]);
+
+        // Regression (review of the first cut): dropping a card at the gap BELOW itself — its
+        // own column's last gap, where the anchor is None — is also a no-op. The move lands the
+        // tasks at the END OF THE PLAN, which is past the other columns' cards: without the
+        // plan-order check this recorded an undo step and silently jumped the task past Market
+        // research while the board looked identical.
+        h.run_steps(30);
+        let below = views::board::gap_centre(body, scroll, 1, 2);
+        h.event(egui::Event::PointerMoved(below));
+        h.run_steps(1);
+        h.event(button(below, true));
+        h.run_steps(1);
+        for step in 1..8 {
+            h.event(egui::Event::PointerMoved(below + egui::vec2(step as f32, 0.0)));
+            h.run_steps(1);
+        }
+        h.event(button(below, false));
+        h.run_steps(3);
+        assert_eq!(order(&h, 1), ["Backend services", "Frontend application"], "the below-own-gap drop moved nothing");
+        assert_eq!(order(&h, 2), ["Market research"]);
+        {
+            let ws = h.state().ws.lock().unwrap();
+            let doc = ws.active_doc().unwrap();
+            assert_eq!(doc.undo_label(), None, "no step for a drop that lands where the cards already are");
+        }
+
+        // A multi-selection drags as one block, keeping the plan order of the cards.
+        h.run_steps(30);
+        let ids: Vec<TaskId> = {
+            let ws = h.state().ws.lock().unwrap();
+            let p = &ws.active_doc().unwrap().project;
+            let wanted = ["Hosting and infrastructure", "Integration testing"];
+            p.board()
+                .into_iter()
+                .flat_map(|(_, rows)| rows.iter().filter_map(|&i| p.tasks.get(i)).map(|t| t.id).collect::<Vec<_>>())
+                .filter(|id| wanted.contains(&p.task(*id).unwrap().name.as_str()))
+                .collect()
+        };
+        assert_eq!(ids.len(), 2, "the demo board holds both cards to drag");
+        h.state_mut().st.sel.tasks = ids.clone().into_iter().collect();
+        // Drag them together into the gap above Market research. Both sit in Not Started
+        // (rows 4 and 5 of the demo board's first column).
+        let from = views::board::card_centre(body, scroll, 0, 4);
+        let to = views::board::gap_centre(body, scroll, 2, 0);
+        h.event(egui::Event::PointerMoved(from));
+        h.run_steps(1);
+        h.event(button(from, true));
+        h.run_steps(1);
+        for step in 1..=8 {
+            h.event(egui::Event::PointerMoved(from + (to - from) * (step as f32 / 8.0)));
+            h.run_steps(1);
+        }
+        h.event(button(to, false));
+        h.run_steps(3);
+        assert_eq!(
+            order(&h, 2),
+            ["Hosting and infrastructure", "Integration testing", "Market research"],
+            "both cards landed at the gap in plan order"
+        );
+        h.state_mut().exec(&ctx, Command::Undo);
+        h.run_steps(2);
+        assert_eq!(order(&h, 2), ["Market research"], "one undo step took the whole selection back");
     }
 
     /// Regression: pasting a task copied from another plan (or from a deleted column) was

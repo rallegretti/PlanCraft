@@ -217,8 +217,10 @@ pub fn earned_value(p: &Project, at: DateTime) -> Option<EarnedValue> {
     // Each task's assigned cost, with each assignment's resource kind of booking (issue 70.1).
     let mut assigned: std::collections::HashMap<TaskId, Vec<(&Resource, f64)>> = std::collections::HashMap::new();
     for a in &p.assignments {
-        if let (Some(r), Some(cost)) = (p.resource(a.resource), p.resource(a.resource).map(|r| a.cost_with(r))) {
-            assigned.entry(a.task).or_default().push((r, cost));
+        let (r, cost) = (p.resource(a.resource), p.resource(a.resource).map(|r| a.cost_with(r)));
+        match (r, cost) {
+            (Some(r), Some(c)) if c.is_finite() => assigned.entry(a.task).or_default().push((r, c)),
+            _ => {}
         }
     }
     for t in leaves {
@@ -227,16 +229,27 @@ pub fn earned_value(p: &Project, at: DateTime) -> Option<EarnedValue> {
         ev.bcws += b.cost * planned_fraction(b.start, b.finish, at, &wc, t.elapsed);
         ev.bcwp += b.cost * t.sched.percent_complete as f64 / 100.0;
         // Actual cost (ACWP): the cost of the work done up to the status date. Fixed cost, and a
-        // prorated resource's (the default), books as the work is laid out from the task's start;
-        // a Start- or End-accrued resource's books whole when the task starts or finishes.
+        // prorated work or material resource's (the default), books as the work is laid out from
+        // the task's start; a Start- or End-accrued resource's books whole when the task starts
+        // or finishes; a prorated cost resource's fixed amount books at the finish, as the
+        // daily cost map (workload::assignment_daily_cost) books it.
         let share = done_share_by(t, at, &wc);
         let ratio = actual_ratio(share, t, &logged);
+        let started = t.sched.start.is_some_and(|s| at >= s);
+        let finished = t.sched.finish.is_some_and(|f| at >= f);
         let mut acwp = t.fixed_cost * ratio;
         for (r, cost) in assigned.get(&t.id).into_iter().flatten() {
             acwp += match r.accrual {
+                Accrual::Prorated if r.kind == ResourceType::Cost => {
+                    if finished {
+                        *cost
+                    } else {
+                        0.0
+                    }
+                }
                 Accrual::Prorated => cost * ratio,
-                Accrual::Start if t.sched.start.is_some_and(|s| at >= s) => *cost,
-                Accrual::End if t.sched.finish.is_some_and(|f| at >= f) => *cost,
+                Accrual::Start if started => *cost,
+                Accrual::End if finished => *cost,
                 _ => 0.0,
             };
         }

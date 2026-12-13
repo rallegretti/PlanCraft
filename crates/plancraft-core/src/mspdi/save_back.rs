@@ -446,6 +446,7 @@ const RESOURCE_OWNED: &[&str] = &[
     "OvertimeRate",
     "OvertimeRateFormat",
     "CostPerUse",
+    "AccrueAt",
     "CalendarUID",
     "Notes",
     "IsCostResource",

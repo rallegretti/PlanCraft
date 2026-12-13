@@ -93,7 +93,7 @@ pub fn assignment_daily_cost(p: &Project, a: &Assignment) -> BTreeMap<Date, f64>
         return BTreeMap::new();
     };
     let cost = a.cost_with(r);
-    if cost == 0.0 {
+    if cost == 0.0 || !cost.is_finite() {
         return BTreeMap::new();
     }
     let day_of = |pick: &dyn Fn(&Task) -> Option<DateTime>| -> Date {
@@ -107,7 +107,8 @@ pub fn assignment_daily_cost(p: &Project, a: &Assignment) -> BTreeMap<Date, f64>
         Accrual::Prorated => {
             // Cost follows the work: the share of each day's work. A material (or a work
             // resource before any work is laid out) has no work to follow: its cost spreads
-            // over the task's working time, as its consumption does.
+            // over the task's working time, as its consumption does. A zero-length task (a
+            // milestone) has no time to spread over: its cost books at that moment.
             let work = assignment_daily_work(p, a);
             let total: f64 = work.values().sum();
             if total > 0.0 && total.is_finite() {
@@ -116,6 +117,9 @@ pub fn assignment_daily_cost(p: &Project, a: &Assignment) -> BTreeMap<Date, f64>
             let (Some(s), Some(f)) = (t.sched.start, t.sched.finish) else {
                 return all(day_of(&|t: &Task| t.sched.start));
             };
+            if f <= s {
+                return all(s.date());
+            }
             let cal = task_calendar(p, ti);
             distribute_task(&cal, t.elapsed, &task_spans(t, s, f), cost, a.contour)
         }

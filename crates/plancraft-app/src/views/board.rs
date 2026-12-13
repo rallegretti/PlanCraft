@@ -301,13 +301,19 @@ pub fn show(ui: &mut Ui, rect: Rect, doc: &mut Document, st: &mut UiState, out: 
         let restatus: Vec<TaskId> =
             moving.iter().copied().filter(|id| p.task_index(*id).and_then(|i| p.board_column_of(i)) != Some(col.id)).collect();
         // A same-position drop changes nothing: the cards already sit at this gap, in this order.
-        // The plan order of the board's cards, with the moving cards placed at the gap:
-        let flat: Vec<TaskId> = cols.iter().flat_map(|c| c.rows.iter().filter_map(|&i| id_at(i))).collect();
-        let before_anchor = anchor.and_then(|a| flat.iter().position(|id| id == &a)).unwrap_or(flat.len());
-        let mut would: Vec<TaskId> = flat.iter().copied().filter(|id| !moving.contains(id)).collect();
-        let at = flat.get(..before_anchor).unwrap_or(&flat).iter().filter(|id| !moving.contains(id)).count().min(would.len());
+        // What matters is the plan's task order, not the board's: `anchor = None` (below the
+        // column's last card) moves the cards to the END OF THE PLAN (ops.rs), which is past
+        // every other column's cards, not just past this column's. Simulate the move on the
+        // plan's task order: take the tasks, re-insert them before the anchor (or at the end).
+        let order: Vec<TaskId> = p.tasks.iter().map(|t| t.id).collect();
+        let mut would: Vec<TaskId> = order.iter().copied().filter(|id| !moving.contains(id)).collect();
+        let at = match anchor.and_then(|a| p.task_index(a)) {
+            Some(i) => order.get(..i).unwrap_or(&order).iter().filter(|id| !moving.contains(id)).count(),
+            None => would.len(),
+        };
+        let at = at.min(would.len());
         would.splice(at..at, moving.iter().copied());
-        if !restatus.is_empty() || would != flat {
+        if !restatus.is_empty() || would != order {
             let label = if restatus.is_empty() { "Reorder cards".to_string() } else { format!("Move to {}", col.name) };
             let target = col.id;
             if let Err(e) = doc.edit_msg(&label, |p| {
