@@ -1151,7 +1151,8 @@ impl Project {
             && !t.predecessors.is_empty()
             && let Some(start) = first_start
         {
-            t.constraint = Constraint { kind: ConstraintKind::Snet, date: Some(start) };
+            // Held where the schedule computed it: clamped into the storable range.
+            t.constraint = Constraint { kind: ConstraintKind::Snet, date: Some(crate::limits::clamp_datetime(start)) };
         }
         recalculate(self);
 
@@ -1395,11 +1396,12 @@ impl Project {
         if let Some(c) = self.ccpm.as_mut() {
             c.pushed = pushed;
         }
-        // Where each buffer starts now is where its use is measured from.
+        // Where each buffer starts now is where its use is measured from. A mirror of the
+        // computed schedule, clamped into the range a plan may store.
         for t in self.tasks.iter_mut() {
             let (start, size) = (t.sched.start, t.duration);
             if let Some(b) = t.buffer.as_mut() {
-                b.planned_start = start;
+                b.planned_start = start.map(crate::limits::clamp_datetime);
                 b.planned_size = size;
             }
         }
@@ -1524,9 +1526,11 @@ impl Project {
             t.predecessors.push(Dependency { predecessor: TaskRef::Local(b.after), kind: LinkType::FS, lag: Lag::None });
             if b.kind == BufferKind::Feeding {
                 // As late as possible, but due where the task it joins starts (a deadline
-                // bounds the late dates without moving anything).
+                // bounds the late dates without moving anything). The due date mirrors a
+                // computed schedule date, so it is clamped into the range a plan may store
+                // (a schedule may compute past 2300; stored fields may not).
                 t.constraint = Constraint { kind: ConstraintKind::Alap, date: None };
-                t.deadline = b.due;
+                t.deadline = b.due.map(crate::limits::clamp_datetime);
             }
             t.buffer = Some(Buffer {
                 kind: b.kind,

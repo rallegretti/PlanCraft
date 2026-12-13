@@ -680,6 +680,15 @@ fn toolbar(ui: &mut Ui, st: &mut UiState, info: &MenuInfo, settings: &AppSetting
             toggle(ui, "▣", "Progress", "Show progress inside bars", &mut g.show_progress);
             toggle(ui, "🔗", "Links", "Show dependency arrows", &mut g.show_links);
             toggle(ui, "👤", "Resource Names", "Show resource names beside bars", &mut g.show_resource_names);
+            ui.add_enabled_ui(g.show_resource_names, |ui| {
+                toggle(
+                    ui,
+                    " initials",
+                    "Initials",
+                    "Show the resources' initials beside bars instead of their names",
+                    &mut g.show_resource_initials,
+                );
+            });
             toggle(ui, "☰", "Project Summary", "Show the project summary bar", &mut g.show_project_summary);
         }
     }

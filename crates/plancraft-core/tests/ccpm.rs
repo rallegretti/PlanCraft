@@ -413,6 +413,36 @@ fn hostile_files_are_brought_into_range() {
     assert!(notes.iter().any(|n| n.contains("buffer")), "{notes:?}");
 }
 
+/// Regression (hostile sweep): a legal time entry near the edge of the date range (2290) starts
+/// its task there, and the schedule computed from it can run past 2300. Turning Critical Chain on
+/// stores mirrors of computed dates (a buffer's planned start, a feeding buffer's due deadline,
+/// the chain head's hold date), which the limits refuse past 2300 — the whole edit rolled back and
+/// the mode would not turn on. Those mirrors are clamped into the storable range now.
+#[test]
+fn a_schedule_past_2300_still_turns_the_chain_on() {
+    let mut p = project();
+    let ana = p.add_resource("Ana");
+    let a = task(&mut p, "A", 4, 8);
+    let m = milestone(&mut p, "Finish");
+    fs(&mut p, a, m);
+    recalculate(&mut p);
+    // Work logged in 2290 starts A there; a long remaining duration runs the schedule to 2311.
+    let log_day = d(2290, 5, 13);
+    p.log_time(a, ana, log_day, 8 * DAY, "").unwrap();
+    p.set_remaining_duration(a, plancraft_core::limits::MAX_MINUTES).unwrap();
+    recalculate(&mut p);
+    assert!(finish(&p, a).year() > 2300, "the test needs a computed finish past 2300");
+
+    let r = p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    assert!(plancraft_core::limits::sanitize(&mut p.clone()).is_empty(), "the mode on left stored dates out of range");
+    // The stored mirrors were clamped, not the computed schedule: it stays past 2300.
+    assert!(r.focused_finish.is_some_and(|f| f.year() > 2300));
+    // Turning it off puts the plan back as it was.
+    p.disable_critical_chain().unwrap();
+    let t = p.task(a).unwrap();
+    assert_eq!((t.duration, t.focused_duration), (plancraft_core::limits::MAX_MINUTES, Some(4 * DAY)));
+}
+
 #[test]
 fn work_follows_the_focused_duration_and_comes_back() {
     let Worked { mut p, a, .. } = worked();

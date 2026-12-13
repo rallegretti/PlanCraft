@@ -544,6 +544,19 @@ pub fn show(
                     cp.hline(gx..=gx + width, r.center().y, Stroke::new(1.0, color));
                 }
             }
+            // A Choice cell (issue 70.5) shows a small dropdown triangle at its right edge, so a
+            // double click to pick a value doesn't come as a surprise. Drawn, not a glyph, like
+            // the header's sort arrows. Only on a data row, and not while the cell edits: the
+            // editor draws its own.
+            if matches!(def.editor, Editor::Choice(_)) && data_row && !editing_here {
+                let c = pos2(r.right() - 8.0, r.center().y);
+                let pts = vec![c + vec2(-4.0, -2.0), c + vec2(4.0, -2.0), c + vec2(0.0, 3.0)];
+                let mut fill = theme::pal().TEXT_WEAK;
+                if pointer.is_some_and(|p| r.contains(p)) {
+                    fill = theme::pal().ACCENT_MID;
+                }
+                cp.add(egui::Shape::convex_polygon(pts, fill, Stroke::NONE));
+            }
             // The editor draws its own accent border over the cell; no cursor stroke or tooltip
             // on top of it.
             if cursor_here && !editing_here {

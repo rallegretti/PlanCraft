@@ -99,6 +99,8 @@ pub struct ChartOptions {
     pub links: bool,
     pub slack: bool,
     pub resource_names: bool,
+    /// Beside the bars, initials instead of the names (issue 70.3).
+    pub resource_initials: bool,
     /// The view's zoom, for [`TimescaleFit::AsShown`].
     pub per_day: f32,
     /// The baseline (0–10) drawn under each bar when `baseline` is on.
@@ -117,6 +119,7 @@ impl Default for ChartOptions {
             links: true,
             slack: false,
             resource_names: true,
+            resource_initials: false,
             per_day: 20.0,
             baseline_slot: 0,
             baselines: 0,
@@ -778,6 +781,7 @@ impl Chart<'_> {
                     // A buffer has no resources: its kind and size instead.
                     let names = match &t.buffer {
                         Some(b) => format!("{} {}", b.kind.label(), p.format_duration(t.duration, false)),
+                        None if o.resource_initials => p.format_resource_initials(t.id),
                         None => p.format_resource_names(t.id),
                     };
                     if !names.is_empty() {
