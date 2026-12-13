@@ -294,18 +294,19 @@ pub fn show(ui: &mut Ui, rect: Rect, doc: &mut Document, st: &mut UiState, out: 
         let mut moving: Vec<TaskId> = drag.tasks.iter().copied().filter(|id| p.task_index(*id).is_some()).collect();
         moving.sort_by_key(|id| p.task_index(*id));
         // The card the drop lands before: the one at the gap in this column. Below the column's
-        // last card, the cards land right AFTER that last card — before whatever task follows it
-        // in the plan — not at the end of the plan, which would jump them invisibly past every
-        // later task. When the column is empty, or its last card is the plan's last task, they
-        // land at the end of the plan.
+        // last card, the cards land right AFTER that last card — before the next card the board
+        // shows anywhere (so, with a filter on, they stay ahead of the first visible card that
+        // follows, rather than slipping behind a hidden one) — not at the end of the plan, which
+        // would jump them invisibly past every later task. When the column is empty, or no card
+        // follows its last one, they land at the end of the plan.
+        let shown: std::collections::HashSet<TaskId> = cols.iter().flat_map(|c| c.rows.iter().filter_map(|&i| id_at(i))).collect();
         let anchor = match col.rows.get(gap).and_then(|&i| id_at(i)) {
             Some(at_gap) => Some(at_gap),
             None => {
-                let last = col.rows.last().and_then(|&i| id_at(i)).and_then(|id| p.task_index(id));
-                match last.and_then(|i| i.checked_add(1)) {
-                    Some(next) => p.tasks.get(next).map(|t| t.id),
-                    None => None,
-                }
+                let after_last = col.rows.last().and_then(|&i| id_at(i)).and_then(|id| p.task_index(id)).map(|i| i + 1);
+                let next_shown =
+                    after_last.map(|from| p.tasks.get(from..).unwrap_or_default().iter().find(|t| shown.contains(&t.id)).map(|t| t.id));
+                next_shown.unwrap_or(None)
             }
         };
         // Only cards entering the column change their Board Status (and take the column's Set %

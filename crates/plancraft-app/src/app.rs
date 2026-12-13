@@ -4807,6 +4807,13 @@ mod ui_tests {
             let ws = h.state().ws.lock().unwrap();
             let doc = ws.active_doc().unwrap();
             assert_eq!(doc.undo_label(), None, "no step for a drop that lands where the cards already are");
+            // The drop must not reorder (or re-level) anything in the PLAN either: Frontend
+            // application stays inside its Build summary, before Hosting and infrastructure.
+            let names: Vec<&str> = doc.project.tasks.iter().map(|t| t.name.as_str()).collect();
+            let at_front = names.iter().position(|n| *n == "Frontend application").unwrap();
+            assert_eq!(names[at_front - 1], "Backend services", "still behind its predecessor");
+            assert_eq!(names[at_front + 1], "Hosting and infrastructure", "still before the task that followed it");
+            assert_eq!(doc.project.task(doc.project.tasks[at_front].id).unwrap().outline_level, 2, "still nested in Build");
         }
 
         // A multi-selection drags as one block, keeping the plan order of the cards.
