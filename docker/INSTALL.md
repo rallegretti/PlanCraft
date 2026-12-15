@@ -103,11 +103,11 @@ Four roles, the same as PlanCraft's:
 | none | see nothing: the plan isn't listed and can't be opened |
 | viewer | open plans and watch changes live, read-only |
 | editor | also change plans |
-| admin | do what an editor does; people are managed on the server with the commands below, whatever anyone's role |
+| admin | do what an editor does, and manage people from their own PlanCraft (**Open from Server > Manage People…**, in versions after v0.11.1) or with the commands below |
 
 A role applies to every plan, or to one plan with `--plan`, which overrides it for that plan. So `none` as the base role plus `editor` for one plan gives someone access to just that plan. Plan names in `--plan` are matched ignoring upper and lower case, and the rule follows the file name: if the plan file is renamed, the rule no longer applies to it.
 
-Manage people from the command line:
+From PlanCraft (versions after v0.11.1), an admin uses **Open from Server > Manage People…** and anyone can use **Change Password…**. From the command line:
 
 ```
 docker exec -it plancraft plancraft-server user add ana --role editor --config /config
@@ -121,7 +121,7 @@ Compose and `docker run` both name the container `plancraft`, so these work eith
 
 ## Putting plans on the server
 
-The PlanCraft app opens plans from a server but doesn't upload them. The server shares every `.plancraft` file in its plans volume and rereads it each time someone opens **File > Open from Server**.
+From PlanCraft (versions after v0.11.1), an editor puts a plan on the server with **File > Move to Server…**. In v0.11.1 the app only opens plans from a server, so use the command line below. The server shares every `.plancraft` file in its plans volume and rereads it each time someone opens **File > Open from Server**.
 
 - **Command line:** this writes the file as the server's own user, so it can save to it:
   ```
