@@ -58,6 +58,18 @@
 
 ## Download
 
+> ### 🖥️ What you may see the first time you run PlanCraft
+>
+> **Windows:** a blue box may say **"Windows protected your PC"**. That is Windows SmartScreen — it appears for any app it hasn't seen many downloads of yet, and it is **not** a report that anything is wrong with PlanCraft. Click **More info**, then **Run anyway**. It only comes back when a new version is released.
+>
+> **Linux (AppImage):** a message about **FUSE** means your computer lacks the small helper that lets one file run as an app. Nothing is wrong with the download. Either install FUSE (for example `sudo apt install libfuse2` on Ubuntu or Debian), or start PlanCraft like this, with no FUSE needed:
+>
+> ```bash
+> ./PlanCraft-*.AppImage --appimage-extract-and-run
+> ```
+>
+> Both are one-time messages for a build that isn't signed with each operating system's certificate. PlanCraft's Mac downloads are signed and notarized; Windows and Linux packages are not signed yet, and they never ask for an administrator password to install.
+
 PlanCraft is free. Get the latest version from the **[Releases page](https://github.com/rallegretti/PlanCraft/releases/latest)**: scroll down to **Assets** and pick the file for your computer.
 
 | Your computer | File to download | What you get |
@@ -76,7 +88,7 @@ Each file has a matching `.sha256` file. It's only for checking that a download 
 2. Right-click it in your Downloads folder, choose **Extract All…**, and pick where to keep PlanCraft (your Documents folder is fine).
 3. Open the extracted folder and double-click **PlanCraft.exe**.
 
-**The first time you open PlanCraft**, Windows may show a blue box saying *"Windows protected your PC"*. This is Windows SmartScreen, which warns about apps it hasn't seen often. Click **More info**, then **Run anyway**. You only need to do this the first time you open each new version.
+**The first time you open PlanCraft**, Windows may show a blue box saying *"Windows protected your PC"*. This is Windows SmartScreen, which warns about apps it hasn't seen often — the box at the top of this page explains it. Click **More info**, then **Run anyway**. You only need to do this the first time you open each new version.
 
 To start PlanCraft more easily later, right-click **PlanCraft.exe** and choose **Pin to Start** or **Pin to taskbar**.
 
@@ -101,7 +113,7 @@ PlanCraft runs on Ubuntu 22.04 or newer, and on other 64-bit distributions from 
    ```
 3. Double-click it, or run `./PlanCraft-*.AppImage`.
 
-If it reports that FUSE is missing or it can't mount the AppImage, start it with `--appimage-extract-and-run` added to the command.
+If it reports that FUSE is missing or it can't mount the AppImage — the box at the top of this page explains this too — either install FUSE (for example `sudo apt install libfuse2` on Ubuntu or Debian), or start it with `--appimage-extract-and-run` added to the command; PlanCraft then unpacks itself to a temporary folder and runs from there.
 
 **Install package:** adds PlanCraft to your applications menu, and makes `.plancraft` files open with it.
 

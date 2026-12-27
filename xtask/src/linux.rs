@@ -155,6 +155,9 @@ const RUNTIME_RELEASE: &str = "https://github.com/AppImage/type2-runtime/release
 
 const APPRUN: &str = r#"#!/bin/sh
 # Starts PlanCraft from inside the AppImage; arguments (a file to open, `mcp --attach`) pass on.
+# (When FUSE is missing, the AppImage runtime cannot mount this file and stops before this
+# script runs; its own message points to `--appimage-extract-and-run`, and the README's
+# download section says the same in plainer words.)
 here=$(dirname "$(readlink -f "$0")")
 exec "$here/usr/bin/plancraft" "$@"
 "#;
