@@ -27,11 +27,14 @@ pub struct LevelingOptions {
     pub max_delay_days: u32,
     /// Only level the given resources (empty = all).
     pub resources: Vec<ResourceId>,
+    /// Tasks held where they are (committed first, never delayed): Critical Chain mode holds the
+    /// chain this way while it re-levels the tasks off it (empty = none).
+    pub hold: Vec<TaskId>,
 }
 
 impl Default for LevelingOptions {
     fn default() -> Self {
-        Self { clear_existing: true, max_delay_days: 260, resources: Vec::new() }
+        Self { clear_existing: true, max_delay_days: 260, resources: Vec::new(), hold: Vec::new() }
     }
 }
 
@@ -186,6 +189,7 @@ pub fn level_resources(p: &mut Project, opts: &LevelingOptions) -> LevelingRepor
     recalculate(p);
     let mut report = LevelingReport { finish_before: p.sched.finish, ..Default::default() };
     let filter: HashSet<ResourceId> = opts.resources.iter().copied().collect();
+    let held: HashSet<TaskId> = opts.hold.iter().copied().collect();
     let day = p.settings.time.minutes_per_day.max(1);
     let dependents = has_dependents(p);
 
@@ -198,6 +202,7 @@ pub fn level_resources(p: &mut Project, opts: &LevelingOptions) -> LevelingRepor
             && t.mode == ScheduleMode::Auto
             && t.actual_start.is_none()
             && !matches!(t.constraint.kind, ConstraintKind::Mso | ConstraintKind::Mfo)
+            && !held.contains(&t.id)
     };
 
     // Load currently committed, and each committed task's share with the start it was taken at.

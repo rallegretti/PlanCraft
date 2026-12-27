@@ -11,6 +11,7 @@ use crate::dates::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::calendar::{CalLayer, WorkCal};
+use crate::dates::today;
 use crate::duration::Minutes;
 use crate::ids::*;
 use crate::model::*;
@@ -77,6 +78,52 @@ pub fn assignment_daily_work(p: &Project, a: &Assignment) -> BTreeMap<Date, f64>
     };
     let cal = task_calendar(p, ti);
     distribute_task(&cal, t.elapsed, &task_spans(t, s, f), a.work as f64, a.contour)
+}
+
+/// The cost of one assignment booked on each day, following the resource's accrual (issue 70.1):
+/// prorated cost follows the work day by day (a material's, over the task's working time);
+/// Start books it all on the task's first day and End on its last; a Cost resource's amount
+/// books when the task finishes. A whole-cost booking on a task with no dates (or an unscheduled
+/// one) lands on the status date, or today.
+pub fn assignment_daily_cost(p: &Project, a: &Assignment) -> BTreeMap<Date, f64> {
+    let (Some(ti), Some(r)) = (p.task_index(a.task), p.resource(a.resource)) else {
+        return BTreeMap::new();
+    };
+    let Some(t) = p.tasks.get(ti) else {
+        return BTreeMap::new();
+    };
+    let cost = a.cost_with(r);
+    if cost == 0.0 || !cost.is_finite() {
+        return BTreeMap::new();
+    }
+    let day_of = |pick: &dyn Fn(&Task) -> Option<DateTime>| -> Date {
+        pick(t).map(|d| d.date()).or_else(|| t.sched.start.map(|s| s.date())).unwrap_or_else(|| p.status_date.unwrap_or_else(today))
+    };
+    let all = |d: Date| [(d, cost)].into_iter().collect::<BTreeMap<Date, f64>>();
+    match r.accrual {
+        Accrual::Start => all(day_of(&|t: &Task| t.sched.start)),
+        Accrual::End => all(day_of(&|t: &Task| t.sched.finish)),
+        Accrual::Prorated if r.kind == ResourceType::Cost => all(day_of(&|t: &Task| t.sched.finish)),
+        Accrual::Prorated => {
+            // Cost follows the work: the share of each day's work. A material (or a work
+            // resource before any work is laid out) has no work to follow: its cost spreads
+            // over the task's working time, as its consumption does. A zero-length task (a
+            // milestone) has no time to spread over: its cost books at that moment.
+            let work = assignment_daily_work(p, a);
+            let total: f64 = work.values().sum();
+            if total > 0.0 && total.is_finite() {
+                return work.into_iter().map(|(d, w)| (d, cost * w / total)).collect();
+            }
+            let (Some(s), Some(f)) = (t.sched.start, t.sched.finish) else {
+                return all(day_of(&|t: &Task| t.sched.start));
+            };
+            if f <= s {
+                return all(s.date());
+            }
+            let cal = task_calendar(p, ti);
+            distribute_task(&cal, t.elapsed, &task_spans(t, s, f), cost, a.contour)
+        }
+    }
 }
 
 /// The working spans of a scheduled task: its parts when it is split, else start to finish.

@@ -17,7 +17,16 @@ targets = [
 unmaintained = "workspace"
 yanked = "deny"
 # Each ignore says why PlanCraft is not affected and when to drop it.
-ignore = []
+ignore = [
+    # zbus 5.x (via eframe > egui-winit > accesskit_unix, the Linux screen-reader bridge): a D-Bus
+    # message with an unknown header field stops zbus reading the connection. For PlanCraft that is
+    # the accessibility bus of the person's own desktop session: a program already running as that
+    # person could stop screen readers following PlanCraft's window until it restarts. No plan data,
+    # no network and no system bus are involved. The fix is zbus >= 6.9, and every accesskit_unix
+    # release (through 0.24, used by eframe 0.38) still requires zbus 5; drop this once eframe
+    # reaches an accesskit_unix on zbus 6.9 or later.
+    { id = "RUSTSEC-2026-0724", reason = "session accessibility bus only; fix needs zbus >= 6.9, not yet reachable through accesskit_unix" },
+]
 
 [licenses]
 confidence-threshold = 0.9

@@ -17,8 +17,19 @@ const README: &str = "PlanCraft for Windows (portable)
 Run PlanCraft.exe. No installation is needed; you can move this folder anywhere
 (for example to C:\\Program Files\\PlanCraft or your Documents folder).
 
-This build is not code-signed yet, so Windows SmartScreen may say
-\"Windows protected your PC\". Choose \"More info\", then \"Run anyway\".
+About the \"Windows protected your PC\" box
+------------------------------------------
+The first time you run PlanCraft, Windows may show a blue box titled
+\"Windows protected your PC\". This is Windows SmartScreen, which appears for
+apps it has not seen many people download yet. It is not a report of a problem
+with this download.
+
+To continue: click \"More info\" (under the text), then \"Run anyway\".
+You only see the box again when a new version of PlanCraft is released.
+
+(Windows shows it because this build is not code-signed. Signing with a
+certificate may come in a later release; the plan files themselves are plain
+files you keep wherever you want.)
 
 AI agents (MCP)
 ---------------

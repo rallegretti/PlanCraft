@@ -582,10 +582,11 @@ pub fn show(ui: &mut Ui, rect: Rect, g: &mut GanttState, scroll_y: &mut f32, inp
             ));
             bp.vline(xd, (yc - 6.0)..=(yc + 6.0), Stroke::new(1.0, theme::pal().DEADLINE));
         }
-        // Resource names to the right (a buffer's kind and size: it has no resources).
+        // Resource names or initials to the right (a buffer's kind and size: it has no resources).
         if g.show_resource_names && !summary && !t.is_milestone() {
             let names = match &t.buffer {
                 Some(b) => format!("{} {}", b.kind.label(), p.format_duration(t.duration, false)),
+                None if g.show_resource_initials => p.format_resource_initials(t.id),
                 None => p.format_resource_names(t.id),
             };
             if !names.is_empty() {

@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::TryRecvError;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration as StdDuration, Instant};
 
@@ -9,7 +10,7 @@ use egui::{Align, Align2, Color32, FontId, Key, KeyboardShortcut, Layout, Modifi
 use plancraft_core::dates::prelude::*;
 use plancraft_core::leveling::{LevelingOptions, clear_leveling, level_resources};
 use plancraft_core::prelude::*;
-use plancraft_core::workspace::{ChangeSource, Document, SharedWorkspace, Workspace};
+use plancraft_core::workspace::{ChangeSource, Document, OpenStatus, SharedWorkspace, Workspace};
 
 use crate::commands::Command;
 use crate::dialogs::{self, Bound, Dialogs};
@@ -81,6 +82,9 @@ pub struct PlanCraftApp {
     lock_dismissed: HashSet<(u64, String)>,
     /// Plans opened from a server, by handle.
     remotes: crate::remote::Remotes,
+    /// Plans an agent asked to open from a server (open_server_plan), each being opened on its
+    /// own thread with the window's sign-in; the outcome goes back to the agent.
+    agent_opens: Vec<crate::remote::AgentOpening>,
     /// The Open from Server window, while open.
     server_dialog: Option<dialogs::server::OpenFromServer>,
     /// The PlanCraft Server this PlanCraft runs for File › Share Folder, if any.
@@ -648,6 +652,7 @@ impl PlanCraftApp {
             disk_action: None,
             lock_dismissed: HashSet::new(),
             remotes: Default::default(),
+            agent_opens: Vec::new(),
             server_dialog: None,
             // Where a server kept sharing in the background says where it is (never the real
             // one in tests).
@@ -3139,6 +3144,11 @@ impl PlanCraftApp {
 
         self.shortcuts(&ctx, &mut out);
 
+        // Plans an agent asked to open from a server: the ones that finished join the window, and
+        // new requests start with this window's sign-ins.
+        self.poll_agent_opens();
+        self.start_agent_opens(&ctx);
+
         let ws_arc = self.ws.clone();
         let mut ws = lock(&ws_arc);
         self.fonts.frame(&ctx, &ws);
@@ -3615,21 +3625,20 @@ impl PlanCraftApp {
     }
 
     /// Shows a plan just opened from a server (or the one already open, if it is). One moved
-    /// there from here replaces the plan it was moved from.
-    fn add_remote(&mut self, opened: dialogs::server::Opened) {
+    /// there from here replaces the plan it was moved from. Returns the document's handle.
+    fn add_remote(&mut self, opened: dialogs::server::Opened) -> u64 {
         let dialogs::server::Opened { opened, address, user, plan, moved_from } = opened;
         if let Some((h, revision)) = moved_from {
-            self.add_moved(opened, &address, &user, &plan, h, revision);
-            return;
+            return self.add_moved(opened, &address, &user, &plan, h, revision);
         }
         let mut ws = lock(&self.ws);
         if let Some(h) = self.remotes.find(&ws, &address, &plan) {
             ws.active = ws.index_of(h);
             drop(ws);
             self.set_status(format!("{plan} from {address} is already open."));
-            return;
+            return h;
         }
-        let h = ws.add_shared(opened.project, &plan);
+        let h = ws.add_shared_from(opened.project, &plan, &address);
         self.remotes.add(h, crate::remote::Remote::new(opened.link, &address, &user, opened.role, opened.people));
         let _ = self.remotes.sync(&mut ws);
         drop(ws);
@@ -3638,20 +3647,30 @@ impl PlanCraftApp {
         self.st.gantt.initialized_for = None;
         let viewer = if opened.role.can_edit() { "" } else { " (view only)" };
         self.set_status(format!("Opened {plan} from {address}{viewer}. Every change is saved on the server."));
+        h
     }
 
     /// A plan moved to a server and opened from there: it takes the place of the plan it was
     /// moved from if that plan still stands at `revision` (all it held went to the server; its
     /// file, if it has one, stays as it was last saved). If it changed while the upload and opening
     /// ran in the background, it stays open beside the server copy: those later edits did not move.
-    fn add_moved(&mut self, opened: plancraft_server::link::OpenedLink, address: &str, user: &str, plan: &str, from: u64, revision: u64) {
+    /// Returns the document's handle.
+    fn add_moved(
+        &mut self,
+        opened: plancraft_server::link::OpenedLink,
+        address: &str,
+        user: &str,
+        plan: &str,
+        from: u64,
+        revision: u64,
+    ) -> u64 {
         let unchanged = {
             let ws = lock(&self.ws);
             ws.index_of(from).and_then(|i| ws.docs.get(i)).is_some_and(|d| d.revision == revision)
         };
         let h = {
             let mut ws = lock(&self.ws);
-            let h = ws.add_shared(opened.project, plan);
+            let h = ws.add_shared_from(opened.project, plan, address);
             self.remotes.add(h, crate::remote::Remote::new(opened.link, address, user, opened.role, opened.people));
             let _ = self.remotes.sync(&mut ws);
             h
@@ -3674,6 +3693,101 @@ impl PlanCraftApp {
                     "The plan changed while it was moving, so those later changes are not on the server. The plan here stays open beside {plan} from {address}; move it again if you want the latest version there."
                 ),
             );
+        }
+        h
+    }
+
+    /// Starts opening the plans agents asked for (each once), with the sign-in this window
+    /// already has to that server. One it is not signed in to is refused here as well (the tool
+    /// refuses it first; the window may have signed out since).
+    fn start_agent_opens(&mut self, ctx: &egui::Context) {
+        let requests = lock(&self.ws).take_agent_opens();
+        for r in requests {
+            if self.agent_opens.iter().any(|o| o.server == r.server && o.plan == r.plan) {
+                continue;
+            }
+            let Some(account) = self.remotes.account_for(&r.server) else {
+                let why = format!("this window is not signed in to {}: open a plan from that server in PlanCraft first", r.server);
+                lock(&self.ws).settle_agent_open(&r.server, &r.plan, OpenStatus::Refused(why));
+                continue;
+            };
+            let address = account.address.clone();
+            let plan = r.plan.clone();
+            let repaint = ctx.clone();
+            let waker: plancraft_server::link::Waker = Arc::new(move || repaint.request_repaint());
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx2 = ctx.clone();
+            let spawned = std::thread::Builder::new().name("plancraft-agent-open".into()).spawn(move || {
+                let job = move || -> dialogs::server::Done {
+                    let user = account.user.clone();
+                    let client = match dialogs::server::sign_in(
+                        &address,
+                        &plancraft_server::wire::Trust::Pinned(account.fingerprint.clone()),
+                        &user,
+                        &account.password.0,
+                    ) {
+                        Ok(c) => c,
+                        Err(plancraft_server::client::ClientError::Wire(plancraft_server::wire::WireError::WrongServer { .. })) => {
+                            return dialogs::server::Done::WrongKey { address };
+                        }
+                        Err(e) => return dialogs::server::Done::Failed(dialogs::server::describe(&e, &address)),
+                    };
+                    match plancraft_server::link::Link::open(client, account, &plan, waker) {
+                        Ok(opened) => dialogs::server::Done::Opened(Box::new(dialogs::server::Opened {
+                            opened,
+                            address,
+                            user,
+                            plan,
+                            moved_from: None,
+                        })),
+                        Err(e) => dialogs::server::Done::Failed(e),
+                    }
+                };
+                let done = plancraft_core::guard::catch("opening a plan from a server", job)
+                    .unwrap_or_else(|p| dialogs::server::Done::Failed(format!("PlanCraft hit an internal error ({})", p.message)));
+                let _ = tx.send(done);
+                ctx2.request_repaint();
+            });
+            match spawned {
+                Ok(_) => self.agent_opens.push(crate::remote::AgentOpening { server: r.server, plan: r.plan, done: rx }),
+                Err(e) => lock(&self.ws).settle_agent_open(
+                    &r.server,
+                    &r.plan,
+                    OpenStatus::Refused(format!("PlanCraft could not start opening it: {e}")),
+                ),
+            }
+        }
+    }
+
+    /// Collects the openings that finished: an opened plan joins the window as one opened from
+    /// the server does, and either way the agent hears how it went.
+    fn poll_agent_opens(&mut self) {
+        let mut finished = Vec::new();
+        for (i, o) in self.agent_opens.iter().enumerate() {
+            match o.done.try_recv() {
+                Ok(done) => finished.push((i, done)),
+                Err(TryRecvError::Disconnected) => {
+                    finished.push((i, dialogs::server::Done::Failed("the opening stopped unexpectedly".into())))
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        for (i, done) in finished.into_iter().rev() {
+            let o = self.agent_opens.remove(i);
+            let (server, plan) = (o.server, o.plan);
+            let status = match done {
+                dialogs::server::Done::Opened(opened) => {
+                    let h = self.add_remote(*opened);
+                    self.st.toast(ToastKind::Info, format!("{plan} opened from {server} (an AI agent asked for it)."));
+                    OpenStatus::Opened(h)
+                }
+                dialogs::server::Done::WrongKey { .. } => OpenStatus::Refused(format!(
+                    "{plan} was not opened from {server}: the server shows another key than the one confirmed before"
+                )),
+                dialogs::server::Done::Failed(e) => OpenStatus::Refused(format!("{plan} was not opened from {server}: {e}")),
+                _ => OpenStatus::Refused(format!("{plan} was not opened from {server}: unexpected reply")),
+            };
+            lock(&self.ws).settle_agent_open(&server, &plan, status);
         }
     }
 
@@ -4700,6 +4814,147 @@ mod ui_tests {
         }
         h.run_steps(2);
         assert!(h.state().st.board.edit.is_none(), "the window closes with its plan");
+    }
+
+    /// Issue 77: dropping cards at a gap within a column reorders the plan's tasks to match —
+    /// one undo step per drop, and dropping back where they came from changes nothing.
+    #[test]
+    fn board_cards_drop_at_a_gap_to_reorder() {
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut h = harness();
+        let ctx = h.ctx.clone();
+        h.state_mut().exec(&ctx, Command::SetView(ViewKind::Board));
+        h.run_steps(3);
+        let (body, scroll) = (h.state().st.board.body, h.state().st.board.scroll);
+        // The demo board: In progress has [Research] and Next up has [Backend API, Frontend UI].
+        let order = |h: &Harness<'static, PlanCraftApp>, k: usize| -> Vec<String> {
+            let ws = h.state().ws.lock().unwrap();
+            let p = &ws.active_doc().unwrap().project;
+            p.board()
+                .get(k)
+                .map(|(_, rows)| rows.iter().filter_map(|&i| p.tasks.get(i).map(|t| t.name.clone())).collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        assert_eq!(order(&h, 1), ["Backend services", "Frontend application"], "this test expects the demo board's columns");
+        assert_eq!(order(&h, 2), ["Market research"]);
+        // Drag Backend services (Next up, card 0) into In progress, into the gap above Research:
+        // Backend services, Research — the whole move is one undo step.
+        let from = views::board::card_centre(body, scroll, 1, 0);
+        let to = views::board::gap_centre(body, scroll, 2, 0);
+        h.run_steps(30);
+        h.event(egui::Event::PointerMoved(from));
+        h.run_steps(1);
+        h.event(button(from, true));
+        h.run_steps(1);
+        for step in 1..=8 {
+            h.event(egui::Event::PointerMoved(from + (to - from) * (step as f32 / 8.0)));
+            h.run_steps(1);
+        }
+        h.event(button(to, false));
+        h.run_steps(3);
+        assert_eq!(order(&h, 2), ["Backend services", "Market research"], "Backend services landed above Market research");
+        assert_eq!(order(&h, 1), ["Frontend application"], "Backend services left Next up");
+        {
+            let ws = h.state().ws.lock().unwrap();
+            let doc = ws.active_doc().unwrap();
+            assert_eq!(doc.undo_label(), Some("Move to In progress"), "one undo step for the whole move");
+        }
+        h.state_mut().exec(&ctx, Command::Undo);
+        h.run_steps(2);
+        assert_eq!(order(&h, 1), ["Backend services", "Frontend application"], "undo restores the order and the column");
+        assert_eq!(order(&h, 2), ["Market research"]);
+
+        // A same-position drop (back at the gap above Backend services) is a no-op: the press
+        // starts ON the card (a press in a gap strip never starts a drag), and the card is
+        // dropped at the gap above where it already sits.
+        let drag_card = |h: &mut Harness<'static, PlanCraftApp>, from: egui::Pos2, to: egui::Pos2| {
+            h.run_steps(30);
+            h.event(egui::Event::PointerMoved(from));
+            h.run_steps(1);
+            h.event(button(from, true));
+            h.run_steps(1);
+            for step in 1..=8 {
+                h.event(egui::Event::PointerMoved(from + (to - from) * (step as f32 / 8.0)));
+                h.run_steps(1);
+            }
+            h.event(button(to, false));
+            h.run_steps(3);
+        };
+        let own = views::board::gap_centre(body, scroll, 1, 0);
+        drag_card(&mut h, views::board::card_centre(body, scroll, 1, 0), own);
+        assert_eq!(order(&h, 1), ["Backend services", "Frontend application"], "the same-gap drop moved nothing");
+        {
+            let ws = h.state().ws.lock().unwrap();
+            let doc = ws.active_doc().unwrap();
+            assert_eq!(doc.undo_label(), None, "no step was recorded for it");
+        }
+
+        // Dropping within the same column, between its cards, reorders without touching
+        // progress: Frontend application up above Backend services.
+        let from = views::board::card_centre(body, scroll, 1, 1);
+        drag_card(&mut h, from, views::board::gap_centre(body, scroll, 1, 0));
+        assert_eq!(order(&h, 1), ["Frontend application", "Backend services"], "reordered inside the column");
+        {
+            let ws = h.state().ws.lock().unwrap();
+            let doc = ws.active_doc().unwrap();
+            assert_eq!(doc.undo_label(), Some("Reorder cards"), "a pure reorder is its own step");
+        }
+        h.state_mut().exec(&ctx, Command::Undo);
+        h.run_steps(2);
+        assert_eq!(order(&h, 1), ["Backend services", "Frontend application"]);
+
+        // Regression (review round 2): dropping a card at the gap BELOW itself — its own
+        // column's last gap — is also a no-op: it must land right after itself, not at the end
+        // of the plan (which is past the other columns' cards). The earlier version of this
+        // test pressed in the gap strip, where no drag starts, and passed vacuously; this one
+        // presses on the card, and would fail if the drop moved the task in the plan.
+        let below = views::board::gap_centre(body, scroll, 1, 2);
+        drag_card(&mut h, views::board::card_centre(body, scroll, 1, 1), below);
+        assert_eq!(order(&h, 1), ["Backend services", "Frontend application"], "the below-own-gap drop moved nothing");
+        assert_eq!(order(&h, 2), ["Market research"]);
+        {
+            let ws = h.state().ws.lock().unwrap();
+            let doc = ws.active_doc().unwrap();
+            assert_eq!(doc.undo_label(), None, "no step for a drop that lands where the cards already are");
+            // The drop must not reorder (or re-level) anything in the PLAN either: Frontend
+            // application stays inside its Build summary, before Hosting and infrastructure.
+            let names: Vec<&str> = doc.project.tasks.iter().map(|t| t.name.as_str()).collect();
+            let at_front = names.iter().position(|n| *n == "Frontend application").unwrap();
+            assert_eq!(names[at_front - 1], "Backend services", "still behind its predecessor");
+            assert_eq!(names[at_front + 1], "Hosting and infrastructure", "still before the task that followed it");
+            assert_eq!(doc.project.task(doc.project.tasks[at_front].id).unwrap().outline_level, 2, "still nested in Build");
+        }
+
+        // A multi-selection drags as one block, keeping the plan order of the cards.
+        h.run_steps(30);
+        let ids: Vec<TaskId> = {
+            let ws = h.state().ws.lock().unwrap();
+            let p = &ws.active_doc().unwrap().project;
+            let wanted = ["Hosting and infrastructure", "Integration testing"];
+            p.board()
+                .into_iter()
+                .flat_map(|(_, rows)| rows.iter().filter_map(|&i| p.tasks.get(i)).map(|t| t.id).collect::<Vec<_>>())
+                .filter(|id| wanted.contains(&p.task(*id).unwrap().name.as_str()))
+                .collect()
+        };
+        assert_eq!(ids.len(), 2, "the demo board holds both cards to drag");
+        h.state_mut().st.sel.tasks = ids.clone().into_iter().collect();
+        // Drag them together into the gap above Market research. Both sit in Not Started
+        // (rows 4 and 5 of the demo board's first column); the press starts on one of them.
+        drag_card(&mut h, views::board::card_centre(body, scroll, 0, 4), views::board::gap_centre(body, scroll, 2, 0));
+        assert_eq!(
+            order(&h, 2),
+            ["Hosting and infrastructure", "Integration testing", "Market research"],
+            "both cards landed at the gap in plan order"
+        );
+        h.state_mut().exec(&ctx, Command::Undo);
+        h.run_steps(2);
+        assert_eq!(order(&h, 2), ["Market research"], "one undo step took the whole selection back");
     }
 
     /// Regression: pasting a task copied from another plan (or from a deleted column) was
@@ -7616,5 +7871,77 @@ mod shared_tests {
             assert!(Instant::now() < end, "Ana's copy is still connected");
             std::thread::sleep(Duration::from_millis(15));
         }
+    }
+
+    /// An agent (the `open_server_plan` MCP tool) opens a plan from the server this window is
+    /// signed in to: the frame loop starts it with the window's sign-in, the plan opens as from
+    /// File > Open from Server, and the agent hears the handle.
+    #[test]
+    fn an_agent_opens_a_plan_from_the_signed_in_server() {
+        let server = TestServer::start();
+        // A second plan on the server, for the agent to open.
+        let mut other = plancraft_core::sample::demo_project(plancraft_core::dates::ymd(2026, 1, 5).unwrap());
+        other.tasks[0].name = "Agent's plan".into();
+        {
+            let mut client = plancraft_server::client::Client::connect(
+                server.running.addr(),
+                &plancraft_server::wire::Trust::Pinned(server.running.fingerprint().clone()),
+                "test",
+            )
+            .unwrap();
+            client.login("ana", crate::remote::test_server::PASSWORD).unwrap();
+            client.add_plan("Agent.plancraft", &other).unwrap();
+        }
+        let mut h = app_on(&server, "ana");
+
+        // The agent asks (as the tool does, through the shared workspace).
+        let address = server.address();
+        {
+            let mut ws = lock(&h.state().ws);
+            let asked = ws.request_agent_open(&address, "Agent.plancraft").unwrap();
+            assert!(matches!(asked.status, OpenStatus::Pending));
+        }
+        // Frames start the opening, finish it, and settle it for the agent.
+        until(&mut h, "the agent's plan opened", |app| {
+            let ws = lock(&app.ws);
+            ws.docs.iter().any(|d| d.shared.as_ref().is_some_and(|s| s.name == "Agent.plancraft"))
+        });
+        until(&mut h, "the agent was told", |app| {
+            let mut ws = lock(&app.ws);
+            ws.agent_open(&address, "Agent.plancraft").is_none_or(|o| o.status != OpenStatus::Opening)
+        });
+        let ws = lock(&h.state().ws);
+        let agent_doc = ws.docs.iter().find(|d| d.shared.as_ref().is_some_and(|s| s.name == "Agent.plancraft")).map(|d| d.handle).unwrap();
+        assert!(h.state().remotes.get(agent_doc).is_some(), "the plan has its own link, as one opened from the server");
+        drop(ws);
+
+        // Asking again answers at once with the handle: the plan is open.
+        let mut ws = lock(&h.state().ws);
+        let again = ws.request_agent_open(&address, "Agent.plancraft").unwrap();
+        assert_eq!(again.status, OpenStatus::Opened(agent_doc));
+        drop(ws);
+
+        // A plan that is not there is refused, and the agent hears why once (reading the outcome
+        // ends the request, so the reason is taken when it is seen).
+        let refusal: Arc<std::sync::Mutex<Option<String>>> = Default::default();
+        {
+            let mut ws = lock(&h.state().ws);
+            let _ = ws.request_agent_open(&address, "NotThere.plancraft").unwrap();
+        }
+        until(&mut h, "the refusal arrived", |app| {
+            let mut ws = lock(&app.ws);
+            match ws.agent_open(&address, "NotThere.plancraft") {
+                Some(o) => match o.status {
+                    OpenStatus::Refused(why) => {
+                        *refusal.lock().unwrap() = Some(why);
+                        true
+                    }
+                    _ => false,
+                },
+                None => refusal.lock().unwrap().is_some(),
+            }
+        });
+        let why = refusal.lock().unwrap().clone().expect("the refusal");
+        assert!(why.contains("NotThere"), "{why}");
     }
 }

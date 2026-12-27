@@ -204,6 +204,8 @@ impl Snapshot {
 pub struct Shared {
     /// The plan's name on the server (`Plan.plancraft`).
     pub name: String,
+    /// The server it came from, as shown (`host:port`); empty for one made in code.
+    pub server: String,
     /// Why it cannot be changed (only allowed to view it, signed out), if so.
     pub read_only: Option<String>,
     /// The plan before the edits made since they were last handed on.
@@ -212,7 +214,18 @@ pub struct Shared {
 
 impl Shared {
     pub fn new(name: &str) -> Self {
-        Self { name: name.to_string(), read_only: None, unsent: None }
+        Self { name: name.to_string(), server: String::new(), read_only: None, unsent: None }
+    }
+
+    /// [`Shared::new`] from `server` (`host:port`).
+    pub fn from_server(name: &str, server: &str) -> Self {
+        Self { server: server.to_string(), ..Self::new(name) }
+    }
+
+    /// Whether the plan is `plan` on `server` (addresses compare without case; `server` here is
+    /// spelled with its port, as the app does).
+    pub fn is_on(&self, server: &str, plan: &str) -> bool {
+        self.name == plan.trim() && same_server(&self.server, server.trim())
     }
 }
 
@@ -784,7 +797,162 @@ pub struct Workspace {
     pub docs: Vec<Document>,
     pub active: Option<usize>,
     next_handle: u64,
+    /// Plans an agent asked to open from a server, each waiting for the app (which holds the
+    /// sign-ins) to open it or say why not; see [`AgentOpen`].
+    agent_opens: Vec<AgentOpen>,
+    /// The servers this window is signed in to, with the account names (never a password or a
+    /// key): what an agent may open a plan from.
+    signed_in: Vec<(String, String)>,
 }
+
+/// A plan an agent asked to open from a PlanCraft Server (`open_server_plan`). The app, which
+/// holds the sign-ins, opens it on its own thread and writes how it went; the agent reads the
+/// outcome from the next call. Nothing here carries a password or a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentOpen {
+    /// The server's address as the agent gave it.
+    pub server: String,
+    /// The plan's name on the server (`Plan.plancraft`).
+    pub plan: String,
+    /// How it stands.
+    pub status: OpenStatus,
+}
+
+/// How a request to open a server plan stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenStatus {
+    /// Waiting for the app.
+    Pending,
+    /// The app is connecting and signing in.
+    Opening,
+    /// Open as this document.
+    Opened(u64),
+    /// Not opened, and why (one sentence).
+    Refused(String),
+}
+
+impl OpenStatus {
+    /// Whether the request is over (opened, or refused).
+    pub fn done(&self) -> bool {
+        matches!(self, OpenStatus::Opened(_) | OpenStatus::Refused(_))
+    }
+}
+
+impl Workspace {
+    /// Servers an agent may open a plan from: the addresses this window is signed in to (the
+    /// account names are for messages). The app keeps this list in step with its connections.
+    pub fn signed_in_servers(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.signed_in.iter().map(|(s, u)| (s.as_str(), u.as_str()))
+    }
+
+    /// The app's list of the servers it is signed in to (`(address, account)`), replacing the
+    /// old one. Bounded: a runaway list is cut to the first entries.
+    pub fn set_signed_in(&mut self, servers: impl IntoIterator<Item = (String, String)>) {
+        self.signed_in.clear();
+        self.signed_in.extend(servers.into_iter().take(MAX_SIGNED_IN));
+    }
+
+    /// A request to open `plan` from `server`, as whoever this window is signed in as there.
+    /// A plan from that server already open is returned as opened; a server this window is not
+    /// signed in to is refused at once (the app never connects on an agent's word alone).
+    pub fn request_agent_open(&mut self, server: &str, plan: &str) -> Result<AgentOpen, String> {
+        let server = server.trim().to_string();
+        let plan = plan.trim().to_string();
+        if !plausible_address(&server) {
+            return Err("'server' must be the server's address, 1–300 characters: host or host:port".into());
+        }
+        if !plausible_plan_name(&plan) {
+            return Err(format!(
+                "'plan' must be the plan's name on the server, e.g. \"Plan.{}\": letters, digits, spaces and . _ - ( )",
+                crate::model::FILE_EXTENSION
+            ));
+        }
+        if let Some(d) = self.docs.iter().find(|d| d.shared.as_ref().is_some_and(|s| s.is_on(&server, &plan))) {
+            if let Some(i) = self.docs.iter().position(|x| x.handle == d.handle) {
+                self.active = Some(i);
+            }
+            return Ok(AgentOpen { server, plan, status: OpenStatus::Opened(d.handle) });
+        }
+        if !self.signed_in.iter().any(|(s, _)| same_server(s, &server)) {
+            return Err(format!(
+                "this window is not signed in to {server}: open a plan from that server in PlanCraft first (a password is never taken from a tool call)"
+            ));
+        }
+        if let Some(o) =
+            self.agent_opens.iter().find(|o| o.server == server && o.plan == plan && !matches!(o.status, OpenStatus::Refused(_)))
+        {
+            return Ok(o.clone());
+        }
+        if self.agent_opens.len() >= MAX_AGENT_OPENS {
+            self.agent_opens.remove(0);
+        }
+        let o = AgentOpen { server, plan, status: OpenStatus::Pending };
+        self.agent_opens.push(o.clone());
+        Ok(o)
+    }
+
+    /// How the request to open `plan` from `server` stands, if it is known. Reading how it went
+    /// (opened, or refused) finishes the request: the next call no longer finds it.
+    pub fn agent_open(&mut self, server: &str, plan: &str) -> Option<AgentOpen> {
+        let (server, plan) = (server.trim(), plan.trim());
+        let o = self.agent_opens.iter().find(|o| o.server == server && o.plan == plan).cloned()?;
+        if o.status.done() {
+            self.agent_opens.retain(|x| !(x.server == server && x.plan == plan));
+        }
+        Some(o)
+    }
+
+    /// The requests waiting for the app (each handed out once, as [`OpenStatus::Opening`]).
+    pub fn take_agent_opens(&mut self) -> Vec<AgentOpen> {
+        let mut out = Vec::new();
+        for o in &mut self.agent_opens {
+            if o.status == OpenStatus::Pending {
+                o.status = OpenStatus::Opening;
+                out.push(o.clone());
+            }
+        }
+        out
+    }
+
+    /// How opening went, for the agent's next call. An unknown request is ignored.
+    pub fn settle_agent_open(&mut self, server: &str, plan: &str, status: OpenStatus) {
+        let (server, plan) = (server.trim(), plan.trim());
+        if let Some(o) = self.agent_opens.iter_mut().find(|o| o.server == server && o.plan == plan) {
+            o.status = status;
+        }
+    }
+}
+
+/// Whether `typed` names the server `known` does (the known list is spelled `host:port`; a
+/// typed address may leave out the port or differ in case).
+fn same_server(known: &str, typed: &str) -> bool {
+    let (k, t) = (known.trim().to_ascii_lowercase(), typed.trim().to_ascii_lowercase());
+    k == t || k.split_once(':').is_some_and(|(kh, _)| kh == t)
+}
+
+/// A server address an agent may name: short, printable, no spaces, slashes or path tricks.
+fn plausible_address(s: &str) -> bool {
+    !s.is_empty() && s.len() <= MAX_SERVER_TEXT && s.is_ascii() && s.chars().all(|c| c.is_ascii_graphic()) && !s.contains(['/', '\\', '@'])
+}
+
+/// A plan's name on a server, as the server would accept it (no path parts, no leading dot,
+/// the plan extension).
+fn plausible_plan_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_SERVER_TEXT
+        && !s.starts_with('.')
+        && !s.contains(['/', '\\', ':'])
+        && !s.chars().any(char::is_control)
+        && s.to_ascii_lowercase().ends_with(&format!(".{}", crate::model::FILE_EXTENSION))
+        && std::path::Path::new(s).file_name().is_some_and(|f| f == s)
+}
+
+/// Most requests waiting at once; a request beyond the oldest replaces it.
+const MAX_AGENT_OPENS: usize = 16;
+/// Most servers listed as signed in.
+const MAX_SIGNED_IN: usize = 32;
+/// Longest server address or plan name in a request.
+const MAX_SERVER_TEXT: usize = 300;
 
 pub type SharedWorkspace = Arc<Mutex<Workspace>>;
 
@@ -817,8 +985,18 @@ impl Workspace {
     /// Adds a plan opened from a server (named `name` there) and makes it active: no file, no lock
     /// file, no file watching. Returns its handle.
     pub fn add_shared(&mut self, project: Project, name: &str) -> u64 {
+        self.add_shared_from(project, name, "")
+    }
+
+    /// [`Workspace::add_shared`] from the server at `address` (`host:port`), so an agent's request
+    /// to open that plan again finds it.
+    pub fn add_shared_from(&mut self, project: Project, name: &str, address: &str) -> u64 {
         self.next_handle = self.next_handle.saturating_add(1);
-        self.docs.push(Document::new_shared(self.next_handle, project, name));
+        let mut doc = Document::new_shared(self.next_handle, project, name);
+        if let Some(s) = doc.shared.as_mut() {
+            s.server = address.to_string();
+        }
+        self.docs.push(doc);
         self.active = self.docs.len().checked_sub(1);
         self.next_handle
     }
@@ -1002,7 +1180,7 @@ mod tests {
         p.add_task("B", None);
         recalculate(&mut p);
         let mut ws = Workspace::default();
-        let h = ws.add_shared(p, "Shared.plancraft");
+        let h = ws.add_shared_from(p, "Shared.plancraft", "office-pc:47340");
         (ws, h)
     }
 
@@ -1297,5 +1475,75 @@ mod tests {
         doc.save_as(dir.join("copies").join("copy.plancraft")).unwrap();
         assert_eq!(doc.project.external_projects[0].path, "../plans/other.plancraft");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An agent's request to open a server plan: validation, one request at a time, the
+    /// take/settle lifecycle and the bounds.
+    #[test]
+    fn agent_open_requests_are_validated_and_settled() {
+        let (mut ws, h) = shared_pair();
+        ws.set_signed_in([("office-pc:47340".to_string(), "ana".to_string())]);
+        let shared_name = ws.docs.iter().find(|d| d.handle == h).and_then(|d| d.shared.as_ref()).map(|s| s.name.clone()).unwrap();
+
+        // Nothing is queued while no server is signed in to.
+        let mut bare = Workspace::default();
+        assert!(bare.request_agent_open("office-pc", "Plan.plancraft").is_err());
+
+        // Junk is refused, with a message that says what to give.
+        for (server, plan) in [("", "Plan.plancraft"), ("a b", "Plan.plancraft"), ("x/y", "P.plancraft"), ("host@evil:1", "P.plancraft")] {
+            let e = ws.request_agent_open(server, plan).unwrap_err();
+            assert!(e.contains("'server'"), "{server}: {e}");
+        }
+        for plan in ["", "Plan.txt", "../Plan.plancraft", ".plancraft", "Plans/Plan.plancraft", "a:b.plancraft", "no-extension"] {
+            let e = ws.request_agent_open("office-pc", plan).unwrap_err();
+            assert!(e.contains("'plan'"), "{plan}: {e}");
+        }
+        let long = "P".repeat(300) + ".plancraft";
+        assert!(ws.request_agent_open("office-pc", &long).is_err());
+
+        // A plan already open is answered at once with its handle (and made active).
+        let doc_server = ws.docs.iter().find(|d| d.handle == h).and_then(|d| d.shared.as_ref()).map(|s| s.server.clone()).unwrap();
+        ws.set_signed_in([(doc_server.clone(), "ana".to_string())]);
+        let open = ws.request_agent_open(&doc_server, &shared_name).unwrap();
+        assert_eq!(open.status, OpenStatus::Opened(h));
+        assert_eq!(ws.active_doc().map(|d| d.handle), Some(h));
+
+        // A signed-in server queues one request; asking again returns the same one.
+        let first = ws.request_agent_open(&doc_server, "Alpha.plancraft").unwrap();
+        assert!(matches!(first.status, OpenStatus::Pending));
+        let again = ws.request_agent_open(&doc_server, "Alpha.plancraft").unwrap();
+        assert_eq!(first, again, "the address is matched without case, and with or without the port");
+
+        // The app takes it once, settles it, and the agent reads how it went; reading ends it.
+        let taken = ws.take_agent_opens();
+        assert_eq!(taken, vec![AgentOpen { server: doc_server.clone(), plan: "Alpha.plancraft".into(), status: OpenStatus::Opening }]);
+        assert!(ws.take_agent_opens().is_empty(), "never taken twice");
+        ws.settle_agent_open(&doc_server, "Alpha.plancraft", OpenStatus::Refused("the plan is not there".into()));
+        let told = ws.agent_open(&doc_server, "Alpha.plancraft").unwrap();
+        assert_eq!(told.status, OpenStatus::Refused("the plan is not there".into()));
+        assert!(ws.agent_open(&doc_server, "Alpha.plancraft").is_none(), "reading how it went finishes the request");
+
+        // At most a bounded number of requests waits at once.
+        for n in 0..20 {
+            let _ = ws.request_agent_open(&doc_server, &format!("Plan{n}.plancraft"));
+        }
+        assert!(ws.take_agent_opens().len() <= 16);
+        assert!(ws.take_agent_opens().is_empty(), "taken once");
+    }
+
+    /// A shared plan remembers which server it came from, so an agent's request finds it.
+    #[test]
+    fn a_shared_plan_knows_its_server() {
+        let mut p = Project::new("S", crate::dates::ymd(2026, 10, 19).unwrap());
+        recalculate(&mut p);
+        let mut ws = Workspace::default();
+        let h = ws.add_shared_from(p, "Plan.plancraft", "office-pc:47340");
+        let other = ws.add_shared_from(Project::new("T", crate::dates::ymd(2026, 10, 19).unwrap()), "Plan.plancraft", "other:47340");
+        ws.set_signed_in([("office-pc:47340".to_string(), "a".to_string()), ("other:47340".to_string(), "b".to_string())]);
+        let open = ws.request_agent_open("office-pc", "Plan.plancraft").unwrap();
+        assert_eq!(open.status, OpenStatus::Opened(h), "the plan on that server, not the one with the same name elsewhere");
+        let open = ws.request_agent_open("OTHER", "Plan.plancraft").unwrap();
+        assert_eq!(open.status, OpenStatus::Opened(other));
+        assert_eq!(ws.signed_in_servers().count(), 2);
     }
 }

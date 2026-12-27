@@ -7,6 +7,8 @@
 use plancraft_core::dates::prelude::*;
 use plancraft_core::prelude::*;
 
+use std::collections::BTreeMap;
+
 const DAY: Minutes = 8 * 60;
 
 fn d(m: u32, day: u32) -> Date {
@@ -324,4 +326,229 @@ fn an_interim_plan_copied_into_a_baseline_moves_only_its_dates() {
     p.clear_plan(PlanSlot::Interim(3), &[b]).unwrap();
     p.save_plan(PlanSlot::Interim(3), PlanSlot::Baseline(7), &all).unwrap();
     assert!(p.task(b).unwrap().baseline_in(7).is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Cost accrual (issue 70.1): when a resource's cost books against the plan.
+// ---------------------------------------------------------------------------
+
+/// A 4-day task (Mon 10/19 – Thu 10/22) with one resource at a rate; no calendar surprises.
+fn accrual_plan(accrual: Accrual) -> (Project, TaskId, ResourceId) {
+    let mut p = project();
+    let r = p.add_resource("Kit");
+    {
+        let res = p.resource_mut(r).unwrap();
+        res.kind = ResourceType::Material;
+        res.material_label = "tons".into();
+        res.standard_rate = 100.0;
+        res.accrual = accrual;
+    }
+    let t = task(&mut p, "Pour", 4 * DAY);
+    p.assign(t, r, Some(8.0), None).unwrap();
+    recalculate(&mut p);
+    (p, t, r)
+}
+
+/// The cost of `p` booked on each day, from its assignments.
+fn booked_by_day(p: &Project) -> BTreeMap<Date, f64> {
+    let mut out = BTreeMap::new();
+    for a in &p.assignments {
+        for (day, cost) in plancraft_core::workload::assignment_daily_cost(p, a) {
+            *out.entry(day).or_default() += cost;
+        }
+    }
+    out
+}
+
+#[test]
+fn prorated_cost_follows_the_work() {
+    let (p, _, _) = accrual_plan(Accrual::Prorated);
+    let days = booked_by_day(&p);
+    // 800 total (8 tons at 100), spread evenly over the task's four working days.
+    let total: f64 = days.values().sum();
+    assert!((total - 800.0).abs() < 1e-6, "{days:?}");
+    let amounts: Vec<f64> = days.values().copied().collect();
+    assert!(amounts.iter().all(|c| (c - 200.0).abs() < 1e-6), "{days:?}");
+    assert_eq!(days.len(), 4, "only working days book");
+}
+
+#[test]
+fn start_cost_books_on_the_first_day_and_end_on_the_last() {
+    let (p, t, _) = accrual_plan(Accrual::Start);
+    let days = booked_by_day(&p);
+    assert_eq!(days.len(), 1, "{days:?}");
+    let start = p.task(t).unwrap().sched.start.unwrap();
+    assert_eq!(days.keys().next().copied(), Some(start.date()));
+    assert!((days.values().sum::<f64>() - 800.0).abs() < 1e-6);
+
+    let (p, t, _) = accrual_plan(Accrual::End);
+    let days = booked_by_day(&p);
+    assert_eq!(days.len(), 1, "{days:?}");
+    let finish = p.task(t).unwrap().sched.finish.unwrap();
+    assert_eq!(days.keys().next().copied(), Some(finish.date()));
+    assert!((days.values().sum::<f64>() - 800.0).abs() < 1e-6);
+}
+
+/// A Start-accrued resource's whole cost books when its task starts, so at a status date two days
+/// in, ACWP holds all of it while a Prorated one holds half. Earned value (BCWP) is progress, not
+/// cost, and stays the same either way.
+#[test]
+fn earned_value_books_cost_by_the_accrual() {
+    use plancraft_core::baseline::{PlanSlot, Scope};
+    use plancraft_core::report::earned_value;
+    let mk = |accrual| {
+        let (mut p, t, _) = accrual_plan(accrual);
+        p.set_percent_complete(t, 50).unwrap();
+        recalculate(&mut p);
+        p.set_earned_value_baseline(0).unwrap();
+        p.save_plan(PlanSlot::Scheduled, PlanSlot::Baseline(0), &Scope::default()).unwrap();
+        p
+    };
+    let at = dt(10, 21, 12); // Wednesday noon: half-way through the task.
+    let prorated = earned_value(&mk(Accrual::Prorated), at).unwrap();
+    let start = earned_value(&mk(Accrual::Start), at).unwrap();
+    let end = earned_value(&mk(Accrual::End), at).unwrap();
+    // Progress (BCWP) does not care when cost books; the baseline cost is 800 (8 tons × 100).
+    assert!((prorated.bcwp - start.bcwp).abs() < 1e-6 && (prorated.bcwp - end.bcwp).abs() < 1e-6, "{prorated:?} {start:?}");
+    assert!((prorated.bcwp - 400.0).abs() < 1e-6, "{}", prorated.bcwp);
+    // Actual cost: prorated books as the work goes (half-way: half), Start all on day one,
+    // End nothing until the finish.
+    assert!((prorated.acwp - 400.0).abs() < 1.0, "half booked: {}", prorated.acwp);
+    assert!((start.acwp - 800.0).abs() < 1.0, "all booked at the start: {}", start.acwp);
+    assert!(end.acwp.abs() < 1.0, "nothing booked before the finish: {}", end.acwp);
+}
+
+#[test]
+fn accrual_survives_an_mspdi_round_trip() {
+    let (p, _, _) = accrual_plan(Accrual::End);
+    let (xml, _) = plancraft_core::mspdi::to_xml(&p);
+    assert!(xml.contains("<AccrueAt>3</AccrueAt>"), "{xml}");
+    let (back, notes) = plancraft_core::mspdi::from_xml(&xml, "x").unwrap();
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(back.resources[0].accrual, Accrual::End);
+    // The default is written as 2 (Prorated) and reads back as the default.
+    let (p, _, _) = accrual_plan(Accrual::Prorated);
+    let (xml, _) = plancraft_core::mspdi::to_xml(&p);
+    assert!(xml.contains("<AccrueAt>2</AccrueAt>"), "{xml}");
+    let (back, _) = plancraft_core::mspdi::from_xml(&xml, "x").unwrap();
+    assert_eq!(back.resources[0].accrual, Accrual::Prorated);
+}
+
+/// The resources CSV carries the accrual (issue 70.1) and the export round-trips to text.
+#[test]
+fn resources_csv_has_an_accrue_column() {
+    let (p, _, _) = accrual_plan(Accrual::Start);
+    let csv = plancraft_core::tabular::table_to_csv(&p, plancraft_core::tabular::CsvTable::Resources);
+    assert!(csv.contains("Accrue"), "{csv}");
+    assert!(csv.contains("Start"), "{csv}");
+}
+
+/// Review of the accrual work: a Prorated COST resource books at the finish in the daily map,
+/// and earned value books it the same way (both engines must agree).
+#[test]
+fn a_cost_resources_amount_books_the_same_in_ev_and_the_daily_map() {
+    use plancraft_core::baseline::{PlanSlot, Scope};
+    use plancraft_core::report::earned_value;
+    let mut p = project();
+    let r = p.add_resource("Contingency");
+    {
+        let res = p.resource_mut(r).unwrap();
+        res.kind = ResourceType::Cost;
+        res.category = ResourceCategory::Other;
+        res.accrual = Accrual::Prorated;
+    }
+    let t = task(&mut p, "Build", 4 * DAY);
+    let a = p.assign(t, r, None, None).unwrap();
+    p.assignments.iter_mut().find(|x| x.id == a).unwrap().cost = -500.0; // a credit: negatives are legal
+    recalculate(&mut p);
+    p.set_earned_value_baseline(0).unwrap();
+    p.save_plan(PlanSlot::Scheduled, PlanSlot::Baseline(0), &Scope::default()).unwrap();
+    recalculate(&mut p);
+
+    // Daily map: the whole amount (signed) on the finish day.
+    let days = booked_by_day(&p);
+    assert_eq!(days.len(), 1, "{days:?}");
+    assert_eq!(days.keys().next().copied(), Some(d(10, 22)));
+    assert!((days.values().sum::<f64>() + 500.0).abs() < 1e-9, "{days:?}");
+
+    // EV before the finish: nothing booked; at the finish: all of it. The same numbers the
+    // daily map implies.
+    let during = earned_value(&p, dt(10, 20, 12)).unwrap();
+    assert!(during.acwp.abs() < 1e-9, "{}", during.acwp);
+    let after = earned_value(&p, dt(10, 23, 8)).unwrap();
+    assert!((after.acwp + 500.0).abs() < 1e-9, "{}", after.acwp);
+}
+
+/// Review: a milestone has no span to spread over — a material's cost books at its moment
+/// (both in the daily map), not vanishing.
+#[test]
+fn a_milestones_material_cost_books_at_the_milestone() {
+    let mut p = project();
+    let r = p.add_resource("Trophy");
+    {
+        let res = p.resource_mut(r).unwrap();
+        res.kind = ResourceType::Material;
+        res.material_label = "pcs".into();
+        res.standard_rate = 90.0;
+    }
+    let m = p.add_milestone("Ceremony", None);
+    recalculate(&mut p);
+    p.assign(m, r, Some(2.0), None).unwrap();
+    recalculate(&mut p);
+    let days = booked_by_day(&p);
+    assert_eq!(days.len(), 1, "{days:?}");
+    let at = p.task(m).unwrap().sched.start.unwrap().date();
+    assert_eq!((*days.keys().next().unwrap(), *days.values().next().unwrap()), (at, 180.0));
+}
+
+/// Review: all-prorated backwards compatibility — with several assignments on one task, EV's
+/// ACWP equals the laid-out cost times the actual ratio (the old formula, evaluated the same
+/// way the old code did: one product of the whole cost), within float rounding.
+#[test]
+fn all_prorated_ev_matches_the_old_formula() {
+    use plancraft_core::baseline::{PlanSlot, Scope};
+    use plancraft_core::report::earned_value;
+    let mut p = project();
+    let ana = p.add_resource("Ana");
+    let ben = p.add_resource("Ben");
+    for (id, rate) in [(ana, 85.0), (ben, 95.0)] {
+        p.resource_mut(id).unwrap().standard_rate = rate;
+    }
+    let t = task(&mut p, "Build", 4 * DAY);
+    p.assign(t, ana, Some(0.5), None).unwrap();
+    p.assign(t, ben, Some(1.5), None).unwrap();
+    recalculate(&mut p);
+    p.set_percent_complete(t, 50).unwrap();
+    recalculate(&mut p);
+    p.set_earned_value_baseline(0).unwrap();
+    p.save_plan(PlanSlot::Scheduled, PlanSlot::Baseline(0), &Scope::default()).unwrap();
+    recalculate(&mut p);
+    let ev = earned_value(&p, dt(10, 20, 17)).unwrap();
+    let cost = p.task(t).unwrap().sched.cost;
+    let expected = cost * 0.5; // %-complete progress, laid out from the start: the old formula.
+    assert!((ev.acwp - expected).abs() < 1e-6, "acwp {} vs {}", ev.acwp, expected);
+}
+
+/// Review: a cost resource's accrual round-trips through Project XML (the schema allows
+/// AccrueAt on every resource), and the element sits in the schema's order (between
+/// EmailAddress and the rate block, as RESOURCE_ORDER in save_back.rs records it).
+#[test]
+fn a_cost_resources_accrual_round_trips() {
+    let mut p = project();
+    let r = p.add_resource("Contingency");
+    {
+        let res = p.resource_mut(r).unwrap();
+        res.kind = ResourceType::Cost;
+        res.category = ResourceCategory::Other;
+        res.accrual = Accrual::End;
+    }
+    let (xml, _) = plancraft_core::mspdi::to_xml(&p);
+    assert!(xml.contains("<AccrueAt>3</AccrueAt>"), "{xml}");
+    let email_at = xml.find("<EmailAddress>").unwrap_or(0);
+    let accrue_at = xml.find("<AccrueAt>").unwrap_or(0);
+    let rates_at = xml.find("<MaxUnits>").unwrap_or(xml.len());
+    assert!(email_at < accrue_at && accrue_at < rates_at, "AccrueAt sits between EmailAddress and the rate block: {xml}");
+    let (back, notes) = plancraft_core::mspdi::from_xml(&xml, "x").unwrap();
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(back.resources[0].accrual, Accrual::End, "a cost resource's accrual survives the round trip");
 }

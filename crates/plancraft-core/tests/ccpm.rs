@@ -4,6 +4,7 @@
 
 use plancraft_core::ccpm::{self, BufferKind, BufferMethod, CcpmSettings, Zone, buffer_size};
 use plancraft_core::dates::prelude::*;
+use plancraft_core::leveling::{LevelingOptions, level_resources};
 use plancraft_core::prelude::*;
 use plancraft_core::workspace::{ChangeSource, Document};
 
@@ -411,6 +412,51 @@ fn hostile_files_are_brought_into_range() {
     let (back, notes) = plancraft_core::io::from_json_with_notes(&text, std::path::Path::new("x.plancraft")).unwrap();
     assert!(back.tasks.iter().all(|t| t.buffer.is_none()));
     assert!(notes.iter().any(|n| n.contains("buffer")), "{notes:?}");
+}
+
+/// Regression (hostile sweep): a legal time entry near the edge of the date range (2290) starts
+/// its task there, and the schedule computed from it can run past 2300. Turning Critical Chain on
+/// stores mirrors of computed dates (a buffer's planned start, a feeding buffer's due deadline,
+/// the chain head's hold date), which the limits refuse past 2300 — the whole edit rolled back and
+/// the mode would not turn on. Those mirrors are clamped into the storable range now.
+#[test]
+fn a_schedule_past_2300_still_turns_the_chain_on() {
+    let mut p = project();
+    let ana = p.add_resource("Ana");
+    let a = task(&mut p, "A", 4, 8);
+    let feeder = task(&mut p, "F", 2, 4);
+    let m = milestone(&mut p, "Finish");
+    let join = milestone(&mut p, "Join");
+    // A → the join milestone; the feeder joins it too: its buffer's due date mirrors the join's
+    // computed start (past 2300), the chain head's Snet mirrors A's computed start.
+    fs(&mut p, a, join);
+    fs(&mut p, feeder, join);
+    fs(&mut p, join, m);
+    recalculate(&mut p);
+    // Work logged in 2290 starts A there; a long remaining duration runs the schedule to 2311.
+    let log_day = d(2290, 5, 13);
+    p.log_time(a, ana, log_day, 8 * DAY, "").unwrap();
+    p.set_remaining_duration(a, plancraft_core::limits::MAX_MINUTES).unwrap();
+    recalculate(&mut p);
+    assert!(finish(&p, a).year() > 2300, "the test needs a computed finish past 2300");
+
+    let r = p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    assert!(plancraft_core::limits::sanitize(&mut p.clone()).is_empty(), "the mode on left stored dates out of range");
+    // The stored mirrors were clamped, not the computed schedule: it stays past 2300.
+    assert!(r.focused_finish.is_some_and(|f| f.year() > 2300));
+    // All three mirrors are pinned: a buffer's planned start and a feeding buffer's due
+    // deadline are inside the storable range. (The chain head's Snet hold only applies to a
+    // head with predecessors; here A starts the chain, so there is none to clamp.)
+    let b = p.tasks.iter().find(|t| t.buffer.is_some()).expect("a buffer was planned");
+    assert!(b.buffer.as_ref().unwrap().planned_start.is_some_and(|d| d.year() <= 2300));
+    let feeding = p.tasks.iter().find(|t| t.buffer.as_ref().is_some_and(|b| b.kind == BufferKind::Feeding));
+    assert_eq!(feeding.map(|t| t.deadline.is_some_and(|d| d.year() <= 2300)), Some(true), "the feeding buffer's deadline is clamped");
+
+    // Turning it off puts the plan back as it was (the ORIGINAL constraint, not the clamped one).
+    p.disable_critical_chain().unwrap();
+    let t = p.task(a).unwrap();
+    assert_eq!((t.duration, t.focused_duration), (plancraft_core::limits::MAX_MINUTES, Some(4 * DAY)));
+    assert_eq!(t.constraint, Constraint { kind: ConstraintKind::Asap, date: None }, "the original constraint is restored");
 }
 
 #[test]
@@ -1810,4 +1856,36 @@ fn project_xml_reads_a_phase_chain_back_as_it_was_made() {
     let (back, _) = through_xml(&p);
     assert_eq!(phase_buffers(&back), phase_buffers(&p));
     assert_eq!(ccpm::report(&back), ccpm::report(&p));
+}
+
+/// Issue #80: turning the mode on levels first, before the resource-wait links and buffers exist.
+/// Tasks off the chain kept the delays that first pass gave them, worked out against a schedule
+/// that changed once the chain took its focused estimates; a Level All right afterwards removed
+/// them and brought the finish in. The check the issue proposed: right after turning the mode
+/// on, Level All has nothing left to improve.
+#[test]
+fn leveling_delays_off_the_chain_are_measured_again_once_the_chain_stands() {
+    let mut p = project();
+    let r1 = p.add_resource("R1");
+    let r2 = p.add_resource("R2");
+    let t0 = task(&mut p, "T0", 4, 7);
+    let t1 = task(&mut p, "T1", 1, 2);
+    let t2 = task(&mut p, "T2", 1, 3);
+    let t3 = task(&mut p, "T3", 2, 4);
+    let t4 = task(&mut p, "T4", 4, 4);
+    let t5 = task(&mut p, "T5", 2, 3);
+    for (t, r) in [(t0, r2), (t1, r2), (t2, r2), (t3, r1), (t4, r1), (t5, r1)] {
+        p.assign(t, r, None, None).unwrap();
+    }
+    fs(&mut p, t0, t2);
+    fs(&mut p, t1, t3);
+    recalculate(&mut p);
+
+    p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    let finish = p.sched.finish;
+    let delays: Vec<Minutes> = p.tasks.iter().map(|t| t.leveling_delay).collect();
+    let report = level_resources(&mut p, &LevelingOptions::default());
+    assert!(report.unresolved.is_empty(), "{:?}", report.unresolved);
+    assert_eq!(p.sched.finish, finish, "Level All right after turning the mode on brought the finish in: stale delays were left");
+    assert_eq!(p.tasks.iter().map(|t| t.leveling_delay).collect::<Vec<_>>(), delays, "Level All changed the delays");
 }

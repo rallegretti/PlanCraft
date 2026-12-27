@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use crate::duration::{DurationUnit, Lag, Minutes, TypedDuration, parse_duration};
 use crate::ids::*;
 use crate::limits::{
-    MAX_ASSIGNMENTS, MAX_LINKS_PER_TASK, MAX_MINUTES, MAX_OUTLINE_LEVEL, MAX_RESOURCES, MAX_UNITS, clamp_f64, clamp_minutes,
+    MAX_ASSIGNMENTS, MAX_LINKS_PER_TASK, MAX_MINUTES, MAX_MONEY, MAX_OUTLINE_LEVEL, MAX_RESOURCES, MAX_UNITS, clamp_f64, clamp_minutes,
 };
 use crate::model::*;
 
@@ -1139,6 +1139,20 @@ impl Project {
         Ok(())
     }
 
+    /// Sets a cost resource's fixed amount (its assignment's cost). Other kinds are refused:
+    /// their cost is calculated from the rates, units and work.
+    pub fn set_assignment_cost(&mut self, id: AssignmentId, cost: f64) -> PlanResult<()> {
+        if !cost.is_finite() || cost.abs() > MAX_MONEY {
+            return invalid("a cost is out of range");
+        }
+        let resource = self.assignment_mut(id)?.resource;
+        if self.resource(resource).is_some_and(|r| r.kind != ResourceType::Cost) {
+            return invalid("only a cost resource's amount is entered; the rest is calculated from the rates");
+        }
+        self.assignment_mut(id)?.cost = cost;
+        Ok(())
+    }
+
     /// Resource names assigned to a task, e.g. `"Ana[50%],Build Co"`.
     pub fn format_resource_names(&self, task: TaskId) -> String {
         self.assignments_for_task(task)
@@ -1153,6 +1167,19 @@ impl Project {
                     }
                     _ => r.name.clone(),
                 })
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// A task's assigned resources as their initials, e.g. `AL,BO` (issue 70.3): the same list as
+    /// [`Project::format_resource_names`], compact. A resource without initials falls back to its
+    /// name.
+    pub fn format_resource_initials(&self, task: TaskId) -> String {
+        self.assignments_for_task(task)
+            .filter_map(|a| {
+                let r = self.resource(a.resource)?;
+                Some(if r.initials.is_empty() { r.name.clone() } else { r.initials.clone() })
             })
             .collect::<Vec<_>>()
             .join(",")

@@ -7,7 +7,7 @@ use plancraft_core::duration::DurationUnit;
 use plancraft_core::limits::MAX_MINUTES;
 use plancraft_core::model::{FILE_EXTENSION, Project};
 use plancraft_core::report;
-use plancraft_core::workspace::{ChangeSource, Document};
+use plancraft_core::workspace::{ChangeSource, Document, OpenStatus};
 use serde_json::{Value, json};
 
 use super::*;
@@ -57,6 +57,25 @@ pub fn tools() -> Vec<Tool> {
                 "additionalProperties": false
             }),
             open_project,
+        ),
+        Tool::new(
+            "open_server_plan",
+            "Open a plan shared on a PlanCraft Server",
+            "Open a plan kept on a PlanCraft Server, as the account this PlanCraft window is signed in as there, and make it the active document. \
+             Only a server the window is already signed in to (a plan from it is open) can be named: PlanCraft connects with that sign-in, \
+             never with a password from a tool call. The plan opens in the window as it would from File > Open from Server, and every change \
+             is saved on the server. Opening takes a moment: the result says 'opening', and calling open_server_plan again with the same server \
+             and plan says how it went (list_documents shows it once it is open). Nothing else is needed from the person, who sees the plan open.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "server": string("The server's address, host or host:port (e.g. office-pc or office-pc:47340)."),
+                    "plan": string("The plan's name on the server, e.g. \"Plan.plancraft\"."),
+                },
+                "required": ["server", "plan"],
+                "additionalProperties": false
+            }),
+            open_server_plan,
         ),
         Tool::new(
             "save_project",
@@ -245,6 +264,50 @@ fn open_project(ctx: &Ctx, a: &Args) -> ToolResult {
         let mut out = project_overview(doc);
         if doc.imported && doc.path.is_none() {
             set(&mut out, "import_notes", json!(doc.load_notes));
+        }
+        Ok(out)
+    })?;
+    ctx.mark_changed();
+    Ok(out)
+}
+
+/// `open_server_plan`: queued for the app, which holds the sign-ins; see
+/// [`plancraft_core::workspace::Workspace::request_agent_open`]. Called again for the same plan,
+/// it says how the opening went.
+fn open_server_plan(ctx: &Ctx, a: &Args) -> ToolResult {
+    ctx.require_file_access("Opening plans")?;
+    let server = a.req_str("server")?;
+    let plan = a.req_str("plan")?;
+    let out = ctx.with_workspace(|ws| {
+        // How an earlier request stood, if it is finished (reading it ends it); else ask now.
+        let open = match ws.agent_open(server, plan).filter(|o| o.status.done()) {
+            Some(o) => o,
+            None => ws.request_agent_open(server, plan).map_err(ToolError)?,
+        };
+        let mut out = json!({ "server": open.server, "plan": open.plan });
+        match &open.status {
+            OpenStatus::Opened(h) => {
+                set(&mut out, "status", json!("open"));
+                set(&mut out, "document", json!(h));
+                set(&mut out, "hint", json!("The plan is open in PlanCraft (already, or just now)."));
+            }
+            OpenStatus::Refused(why) => {
+                set(&mut out, "status", json!("refused"));
+                set(&mut out, "why", json!(why));
+                set(&mut out, "hint", json!("Not opened: {why}"));
+            }
+            OpenStatus::Pending | OpenStatus::Opening => {
+                set(&mut out, "status", json!("opening"));
+                set(
+                    &mut out,
+                    "hint",
+                    json!("Call open_server_plan again with the same server and plan to hear how it went; list_documents shows the plan once it is open."),
+                );
+                let known: Vec<Value> = ws.signed_in_servers().map(|(s, u)| json!({ "server": s, "account": u })).collect();
+                if !known.is_empty() {
+                    set(&mut out, "signed_in", json!(known));
+                }
+            }
         }
         Ok(out)
     })?;

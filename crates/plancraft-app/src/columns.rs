@@ -20,6 +20,8 @@ pub enum TaskCol {
     Predecessors,
     Successors,
     Resources,
+    /// The assigned resources as their initials (`AL,BO`), keeping tables compact (issue 70.3).
+    ResourceInitials,
     PercentComplete,
     Work,
     ActualWork,
@@ -226,6 +228,7 @@ impl TaskCol {
             Predecessors => ColumnDef::new("Predecessors", 96.0),
             Successors => ColumnDef::new("Successors", 96.0).read_only(),
             Resources => ColumnDef::new("Resource Names", 160.0),
+            ResourceInitials => ColumnDef::new("Resource Initials", 90.0).read_only(),
             PercentComplete => ColumnDef::new("% Comp.", 62.0).right(),
             Work => ColumnDef::new("Work", 70.0).right(),
             ActualWork => ColumnDef::new("Act. Work", 72.0).right().read_only(),
@@ -409,6 +412,7 @@ pub fn cell(col: TaskCol, p: &Project, idx: usize, ctx: &CellCtx) -> Cell {
             p.successors(t.id).iter().filter_map(|(sid, _)| p.row_number(*sid)).map(|r| r.to_string()).collect::<Vec<_>>().join(","),
         ),
         Resources => Cell::text(p.format_resource_names(t.id)),
+        ResourceInitials => Cell::text(p.format_resource_initials(t.id)),
         PercentComplete => Cell::text(format::percent(s.percent_complete)),
         Work => Cell::text(format_work(s.work)),
         ActualWork => Cell::text(format_work(s.actual_work)),
@@ -603,6 +607,7 @@ pub fn commit(col: TaskCol, p: &mut Project, id: TaskId, text: &str) -> Result<(
             p.set_show_on_board(&[id], show).map_err(err)?;
         }
         Resources => p.apply_resource_names(id, text).map_err(err)?,
+        ResourceInitials => return Err("resource initials come from the resources (Resource Sheet or Resource Information)".into()),
         PercentComplete => {
             let v: f64 = text.trim().trim_end_matches('%').trim().parse().map_err(|_| format!("'{text}' is not a percentage"))?;
             p.set_percent_complete(id, v.clamp(0.0, 100.0).round() as u8).map_err(err)?;

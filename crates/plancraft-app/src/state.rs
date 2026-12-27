@@ -327,6 +327,8 @@ pub struct GanttState {
     pub show_slack: bool,
     pub show_links: bool,
     pub show_resource_names: bool,
+    /// Resource initials instead of their names beside the bars (issue 70.3).
+    pub show_resource_initials: bool,
     pub show_progress: bool,
     pub show_project_summary: bool,
     pub initialized_for: Option<uuid::Uuid>,
@@ -346,6 +348,7 @@ impl Default for GanttState {
             show_slack: false,
             show_links: true,
             show_resource_names: true,
+            show_resource_initials: false,
             show_progress: true,
             show_project_summary: false,
             initialized_for: None,

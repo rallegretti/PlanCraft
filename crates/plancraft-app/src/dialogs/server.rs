@@ -106,7 +106,7 @@ enum Stage {
     },
 }
 
-enum Done {
+pub(crate) enum Done {
     NewServer {
         address: String,
         fingerprint: Fingerprint,
@@ -172,7 +172,7 @@ pub struct OpenFromServer {
 }
 
 /// A sentence for a failed connection or sign-in.
-fn describe(e: &ClientError, address: &str) -> String {
+pub(crate) fn describe(e: &ClientError, address: &str) -> String {
     match e {
         ClientError::Wire(WireError::Io(io)) => match io.kind() {
             std::io::ErrorKind::ConnectionRefused => {
@@ -196,7 +196,7 @@ fn sentence(text: &str) -> String {
     out
 }
 
-fn sign_in(address: &str, trust: &Trust, user: &str, password: &str) -> Result<Client, ClientError> {
+pub(crate) fn sign_in(address: &str, trust: &Trust, user: &str, password: &str) -> Result<Client, ClientError> {
     let mut client = Client::connect(address, trust, "PlanCraft")?;
     client.login(user, password)?;
     // A server that stops answering must not leave the window waiting for ever.

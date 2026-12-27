@@ -27,8 +27,8 @@ The AppImage starts with the AppImage project's type-2 runtime. `cargo xtask` do
 Every package gets a `.sha256` checksum file next to it.
 
 - **macOS:** the app and the disk image are signed with the Developer ID certificate and notarized by Apple, with the tickets stapled, so they open without a Gatekeeper warning (see [macOS signing](#macos-signing)).
-- **Windows:** not code-signed yet. SmartScreen shows "Windows protected your PC". Choose *More info* ▸ *Run anyway*.
-- **Linux:** not signed; check the `.sha256`.
+- **Windows:** not code-signed yet. SmartScreen shows "Windows protected your PC". Choose *More info* ▸ *Run anyway*. The README in the zip explains this before the person runs anything; the README's download section (and, at each release, the release notes) should keep saying it, because it is the one message that scares first-time users (issue #86).
+- **Linux:** not signed; check the `.sha256`. On a fresh install the AppImage may complain about FUSE: the README's download section says what to do (install FUSE, or run with `--appimage-extract-and-run`); keep that in the release notes too.
 
 ## Commands
 

@@ -14,6 +14,7 @@ use crate::views;
 
 const KINDS: [&str; 3] = ["work", "material", "cost"];
 const CATEGORIES: [&str; 8] = ["team_member", "team", "partner_company", "vendor", "contractor", "equipment", "facility", "other"];
+const ACCRUALS: [&str; 3] = ["start", "prorated", "end"];
 
 fn resource_field_props() -> Map<String, Value> {
     let v = json!({
@@ -24,6 +25,7 @@ fn resource_field_props() -> Map<String, Value> {
         "standard_rate": number("Cost per hour of work (per unit for material resources)."),
         "overtime_rate": number("Overtime cost per hour."),
         "cost_per_use": number("Cost added each time the resource is used on a task."),
+        "accrue": string_enum("When the resource's cost books against the plan: start = all when the task starts; prorated = as the work is done (default); end = all when the task finishes.", &ACCRUALS),
         "group": string("Group/department."),
         "email": string("E-mail address."),
         "initials": string("Initials (can be used to reference the resource)."),
@@ -196,6 +198,7 @@ fn apply_resource_fields(p: &mut Project, id: ResourceId, a: &Args) -> ToolResul
     let kind: Option<ResourceType> = a.get("kind").map(|v| parse_enum(v, "kind", &KINDS)).transpose()?;
     let cat: Option<ResourceCategory> = a.get("category").map(|v| parse_enum(v, "category", &CATEGORIES)).transpose()?;
     let max_units = a.get("max_units").map(|v| parse_units_value(v, "max_units")).transpose()?;
+    let accrual: Option<Accrual> = a.get("accrue").map(|v| parse_enum(v, "accrue", &ACCRUALS)).transpose()?;
     let calendar =
         if a.is_clear("calendar") { Some(None) } else { a.get("calendar").map(|v| resolve_calendar(p, v).map(Some)).transpose()? };
     if let Some(n) = a.str("name")? {
@@ -216,6 +219,9 @@ fn apply_resource_fields(p: &mut Project, id: ResourceId, a: &Args) -> ToolResul
     }
     if let Some(c) = cat {
         r.category = c;
+    }
+    if let Some(acc) = accrual {
+        r.accrual = acc;
     }
     if let Some(u) = max_units {
         r.max_units = u;

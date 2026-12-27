@@ -178,6 +178,10 @@ pub struct Link {
     inputs: mpsc::Sender<Input>,
     events: mpsc::Receiver<Event>,
     latest: LatestPlan,
+    /// Who this plan is open as: for opening another plan from the same server with the same
+    /// sign-in (the password never leaves the process). A password change made here reaches
+    /// every plan opened from this account.
+    account: Arc<Mutex<Account>>,
 }
 
 /// The latest plan for the app: replaced, not queued, so a window that runs no frames for a while
@@ -213,10 +217,11 @@ impl Link {
         let (inputs, inputs_rx) = mpsc::channel();
         let (events_tx, events) = mpsc::channel();
         let latest: LatestPlan = Arc::default();
+        let account = Arc::new(Mutex::new(account));
         let (sender, receiver) = client.into_parts();
         let _ = sender.set_write_timeout(Some(WRITE_TIMEOUT));
         let mut session = Session {
-            account,
+            account: Arc::clone(&account),
             plan: plan.to_string(),
             client_id,
             epoch: snapshot.epoch,
@@ -257,7 +262,7 @@ impl Link {
                 }
             })
             .map_err(|e| format!("cannot start keeping the plan in step: {e}"))?;
-        Ok(OpenedLink { link: Link { inputs, events, latest }, project: local, role: opened.role, people })
+        Ok(OpenedLink { link: Link { inputs, events, latest, account }, project: local, role: opened.role, people })
     }
 
     /// Hands on a local edit (number `number`, counting up from 1): the plan before it and after
@@ -275,6 +280,13 @@ impl Link {
     /// drops later comes back.
     pub fn set_password(&self, password: Secret) {
         let _ = self.inputs.send(Input::Password(password));
+    }
+
+    /// Who this plan is open as, for opening another plan from the same server with the same
+    /// sign-in. Only the app uses it, in process; it never goes over the wire or into a tool's
+    /// arguments.
+    pub fn account(&self) -> Account {
+        self.account.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// The events since last asked; the latest plan, if a new one came, last.
@@ -317,7 +329,7 @@ struct Conn {
 }
 
 struct Session {
-    account: Account,
+    account: Arc<Mutex<Account>>,
     plan: String,
     client_id: ClientId,
     /// The server's run of the plan the versions count in.
@@ -536,7 +548,7 @@ impl Session {
                 self.presence = task;
                 self.send(&ClientMsg::Presence { task });
             }
-            Input::Password(password) => self.account.password = password,
+            Input::Password(password) => self.account.lock().unwrap_or_else(PoisonError::into_inner).password = password,
             Input::Server { generation, msg } if generation == self.generation => self.server(*msg),
             Input::Lost { generation, why } if generation == self.generation && self.conn.is_some() => self.lost(&why),
             Input::Server { .. } | Input::Lost { .. } | Input::Close => {}
@@ -768,9 +780,10 @@ impl Session {
 
     fn reconnect(&mut self) {
         self.retry_at = None;
+        let account = self.account.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let attempt = (|| -> Result<(Client, Opened), ClientError> {
-            let mut client = Client::connect(self.account.address.as_str(), &Trust::Pinned(self.account.fingerprint.clone()), "PlanCraft")?;
-            client.login(&self.account.user, &self.account.password.0)?;
+            let mut client = Client::connect(account.address.as_str(), &Trust::Pinned(account.fingerprint.clone()), "PlanCraft")?;
+            client.login(&account.user, &account.password.0)?;
             client.set_read_timeout(Some(READ_TIMEOUT))?;
             let known = Known { epoch: self.epoch, version: self.replica.version() };
             let opened = client.open(&self.plan, self.client_id, Some(known), self.replica.in_flight())?;

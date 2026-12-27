@@ -114,6 +114,53 @@ fn plausible(name: &str) -> Option<Value> {
     })
 }
 
+/// `open_server_plan` with junk, on a server with file access on (the sweep above runs with it
+/// off, so junk never reached the tool) and a window signed in to a server: every value in each
+/// argument, beside a plausible one in the other. It never writes a file; it may only refuse or
+/// queue a request, and the queue stays bounded.
+#[test]
+fn open_server_plan_with_junk() {
+    count_panics();
+    let mut ws = Workspace::default();
+    ws.add(demo_project(plancraft_core::dates::ymd(2026, 10, 19).unwrap()), None);
+    ws.set_signed_in([("office-pc:47340".to_string(), "ana".to_string())]);
+    let shared = ws.shared();
+    let s = McpServer::with_options(std::sync::Arc::clone(&shared), ServerOptions::default());
+    let mut junk = junk_values();
+    junk.extend([
+        json!("office-pc"),
+        json!("OFFICE-PC:47340"),
+        json!("Plan.plancraft"),
+        json!("../Plan.plancraft"),
+        json!(".plancraft"),
+        json!("a/b.plancraft"),
+        json!("C:\\x.plancraft"),
+        json!("x".repeat(400) + ".plancraft"),
+        json!("office-pc\u{0}"),
+        json!("\u{202e}Plan.plancraft"),
+    ]);
+    for v in &junk {
+        for args in [
+            json!({ "server": v, "plan": "Plan.plancraft" }),
+            json!({ "server": "office-pc", "plan": v }),
+            json!({ "server": v, "plan": v }),
+        ] {
+            let before = panics();
+            let r = call(&s, "open_server_plan", args.clone());
+            assert_eq!(panics(), before, "open_server_plan panicked on {args}");
+            assert!(r.get("result").is_some() || r.get("error").is_some(), "{r}");
+        }
+    }
+    // Whatever was queued stays within the bound, and every request is a valid one.
+    let queued = shared.lock().unwrap().take_agent_opens();
+    assert!(queued.len() <= 16, "{} requests queued", queued.len());
+    for q in &queued {
+        assert!(q.plan.to_ascii_lowercase().ends_with(".plancraft") && !q.plan.contains(['/', '\\', ':']), "{q:?}");
+        assert!(q.server.eq_ignore_ascii_case("office-pc") || q.server.eq_ignore_ascii_case("office-pc:47340"), "{q:?}");
+    }
+    still_alive(&s);
+}
+
 /// Every tool, every argument, every junk value; the other required arguments get plausible
 /// values (one pass) or junk too (a second pass).
 #[test]

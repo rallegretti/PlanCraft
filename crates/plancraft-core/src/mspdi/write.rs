@@ -246,6 +246,10 @@ pub fn export_with(p: &Project, numbering: &Numbering) -> (String, Vec<String>) 
         if !r.email.is_empty() {
             w.leaf("EmailAddress", &r.email);
         }
+        // The schema's sequence puts AccrueAt between CanLevel and Work (RESOURCE_ORDER in
+        // save_back.rs), before the rate block; the schema allows it on every kind of resource,
+        // so a cost resource's accrual round-trips too.
+        w.leaf("AccrueAt", codes::accrual_code(r.accrual));
         if r.kind != ResourceType::Cost {
             w.leaf("MaxUnits", r.max_units);
             w.leaf("StandardRate", r.standard_rate);
@@ -254,7 +258,7 @@ pub fn export_with(p: &Project, numbering: &Numbering) -> (String, Vec<String>) 
                 w.leaf("OvertimeRate", r.overtime_rate);
                 w.leaf("OvertimeRateFormat", 2);
             }
-            w.leaf("CostPerUse", r.cost_per_use);
+            w.leaf("CostPerUse", codes::money_text(r.cost_per_use));
         }
         if let Some(uid) = resource_cal.get(&r.id) {
             w.leaf("CalendarUID", uid);
@@ -309,7 +313,7 @@ pub fn export_with(p: &Project, numbering: &Numbering) -> (String, Vec<String>) 
             w.leaf("ActualWork", codes::duration_text(actual));
         }
         if a.cost != 0.0 {
-            w.leaf("Cost", a.cost);
+            w.leaf("Cost", codes::money_text(a.cost));
         }
         let t = tasks.get(&a.task);
         if let Some(f) = t.and_then(|t| t.sched.finish) {
@@ -523,10 +527,10 @@ fn task(
     w.leaf("Summary", u8::from(t.sched.is_summary));
     w.leaf("Critical", u8::from(t.sched.critical));
     if t.fixed_cost != 0.0 {
-        w.leaf("FixedCost", t.fixed_cost);
+        w.leaf("FixedCost", codes::money_text(t.fixed_cost));
     }
     w.leaf("PercentComplete", t.percent_complete);
-    w.leaf("Cost", t.sched.cost);
+    w.leaf("Cost", codes::money_text(t.sched.cost));
     if let Some(v) = t.actual_start {
         w.leaf("ActualStart", codes::datetime_text(v));
     }
@@ -595,6 +599,7 @@ fn task(
         let Some((fid, kind)) = slots.get(field) else { continue };
         let text = match value {
             CustomValue::Text(s) => s.clone(),
+            CustomValue::Number(n) if *kind == CustomFieldKind::Cost => codes::money_text(*n),
             CustomValue::Number(n) => n.to_string(),
             CustomValue::Date(d) => codes::datetime_text(*d),
             CustomValue::Duration(m) => codes::duration_text(*m),
@@ -637,7 +642,7 @@ fn task(
         w.leaf("Duration", codes::duration_text(b.duration));
         w.leaf("DurationFormat", codes::format_code(s.duration_unit, false, false));
         w.leaf("Work", codes::duration_text(b.work));
-        w.leaf("Cost", b.cost);
+        w.leaf("Cost", codes::money_text(b.cost));
         w.close("Baseline");
     }
     w.close("Task");

@@ -236,6 +236,34 @@ fn a_link_given_the_new_password_comes_back_with_it() {
     server.stop();
 }
 
+/// A link tells who it is open as (for opening another plan with the same sign-in), and a
+/// password given to it later is the one it tells from then on.
+#[test]
+fn a_link_tells_its_account_and_keeps_a_new_password() {
+    let s = setup();
+    let server = s.start();
+    let mut ana = Mirror::open(&server, "ana", "Plan.plancraft");
+    ana.wait("connected", Mirror::connected_and_confirmed);
+    let account = ana.link.account();
+    assert_eq!(account.user, "ana");
+    assert_eq!(account.address, server.addr().to_string());
+    assert_eq!(&account.fingerprint, server.fingerprint());
+    assert_eq!(account.password, Secret(PASSWORD.into()));
+    // The account opens another plan on the same server, without asking for anything.
+    let client = signed_in(&server, "ana");
+    let other = Link::open(client, account, "Plan.plancraft", Arc::new(|| {})).unwrap();
+    assert_eq!(other.link.account().user, "ana");
+
+    signed_in(&server, "ana").change_password(PASSWORD, "a new password").unwrap();
+    ana.link.set_password(Secret("a new password".into()));
+    let end = Instant::now() + Duration::from_secs(20);
+    while ana.link.account().password != Secret("a new password".into()) {
+        assert!(Instant::now() < end, "the link still tells the old password");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    server.stop();
+}
+
 #[test]
 fn new_ids_are_topped_up_and_too_many_at_once_are_refused() {
     let s = setup();
