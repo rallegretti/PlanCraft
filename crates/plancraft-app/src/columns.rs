@@ -62,6 +62,8 @@ pub enum TaskCol {
     Deliverable,
     Milestones,
     Notes,
+    /// The task's hyperlink text (its address is the tooltip); opening it is a click.
+    Hyperlink,
     UniqueId,
     /// Yes for a recurring task and its occurrences.
     Recurring,
@@ -204,7 +206,20 @@ impl TaskTable {
             ],
             TaskTable::Summary => vec![Indicators, Wbs, Name, Duration, Start, Finish, PercentComplete, Cost, Work, Milestones],
             TaskTable::Details => {
-                vec![Indicators, UniqueId, Name, TaskType, Priority, EarlyStart, EarlyFinish, Predecessors, Successors, Deliverable, Notes]
+                vec![
+                    Indicators,
+                    UniqueId,
+                    Name,
+                    TaskType,
+                    Priority,
+                    EarlyStart,
+                    EarlyFinish,
+                    Predecessors,
+                    Successors,
+                    Deliverable,
+                    Notes,
+                    Hyperlink,
+                ]
             }
             TaskTable::CriticalChain => {
                 vec![Indicators, Name, Duration, FocusedDuration, SafeDuration, Start, Finish, Predecessors, Resources]
@@ -273,6 +288,7 @@ impl TaskCol {
             Deliverable => ColumnDef::new("Deliverable", 160.0),
             Milestones => ColumnDef::new("Milestones", 140.0).read_only(),
             Notes => ColumnDef::new("Notes", 200.0),
+            Hyperlink => ColumnDef::new("Hyperlink", 120.0),
             UniqueId => ColumnDef::new("Unique ID", 64.0).right().read_only(),
             Recurring => ColumnDef::new("Recurring", 70.0).center().read_only(),
             BoardStatus => {
@@ -505,6 +521,13 @@ pub fn cell(col: TaskCol, p: &Project, idx: usize, ctx: &CellCtx) -> Cell {
             Cell::weak(p.milestones_of(t.id).iter().filter_map(|m| p.task(*m)).map(|m| m.name.clone()).collect::<Vec<_>>().join(", "))
         }
         Notes => Cell::text(t.notes.lines().next().unwrap_or_default().to_string()),
+        Hyperlink => {
+            let mut c = Cell::text(t.hyperlink.clone());
+            if !t.hyperlink_address.is_empty() {
+                c.tooltip = Some(t.hyperlink_address.clone());
+            }
+            c
+        }
         UniqueId => Cell::weak(t.id.0.to_string()),
         Recurring => Cell::text(if p.is_recurring(idx) { "Yes" } else { "No" }),
         // Summary tasks have no card; their subtasks do.
@@ -720,6 +743,17 @@ pub fn commit(col: TaskCol, p: &mut Project, id: TaskId, text: &str) -> Result<(
                 Some((_, rest)) => format!("{text}\n{rest}"),
                 None => text.to_string(),
             };
+        }
+        // The Hyperlink column edits the text; the address comes with it when the cell's text is
+        // itself a URL (typing one names the link after it), and Task Information edits both.
+        Hyperlink => {
+            let t = task_mut(p, id)?;
+            t.hyperlink = text.to_string();
+            if plancraft_core::links::find(text).first().is_some_and(|l| l.scheme.is_some()) {
+                t.hyperlink_address = text.to_string();
+            } else if text.trim().is_empty() {
+                t.hyperlink_address = String::new();
+            }
         }
         // Summaries, milestones and buffers have none: clearing them (a selection spanning them)
         // clears any they kept from before (a task that became one); a value is refused.

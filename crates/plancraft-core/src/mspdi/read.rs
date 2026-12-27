@@ -904,6 +904,10 @@ fn tasks(p: &mut Project, records: &[Element], cals: &Calendars, mut fields: Fie
         task.actual_start = when(t, "ActualStart");
         task.actual_finish = when(t, "ActualFinish");
         task.notes = text(t, "Notes");
+        // A task's hyperlink: `Hyperlink` is the text, `HyperlinkAddress` where it points
+        // (Microsoft Project's own pair of fields).
+        task.hyperlink = text(t, "Hyperlink");
+        task.hyperlink_address = text(t, "HyperlinkAddress");
         // Money amounts are in hundredths in the file (rates are not); see `codes::money_of`.
         task.fixed_cost = money(t, "FixedCost").unwrap_or(0.0);
         if let Some(delay) = num(t, "LevelingDelay").filter(|d| *d != 0.0) {
@@ -1125,6 +1129,8 @@ fn resources(p: &mut Project, records: &[Element], cals: &Calendars, notes: &mut
             res.accrual = acc;
         }
         res.notes = text(r, "Notes");
+        res.hyperlink = text(r, "Hyperlink");
+        res.hyperlink_address = text(r, "HyperlinkAddress");
         if let Some(periods) = r.child("AvailabilityPeriods") {
             for a in periods.all("AvailabilityPeriod") {
                 // AvailableUnits is a percentage.

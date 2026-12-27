@@ -21,6 +21,7 @@ mod edit;
 mod fields;
 mod fonts;
 mod format;
+mod link;
 mod logo;
 #[cfg(target_os = "macos")]
 mod mac_open;

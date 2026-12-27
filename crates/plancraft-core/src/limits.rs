@@ -558,6 +558,8 @@ impl Fixer {
         self.name(&mut t.name);
         self.name(&mut t.deliverable);
         self.notes(&mut t.notes);
+        self.name(&mut t.hyperlink);
+        self.name(&mut t.hyperlink_address);
         if t.outline_level > MAX_OUTLINE_LEVEL {
             t.outline_level = MAX_OUTLINE_LEVEL;
             self.note("tasks are nested more than 100 levels deep");
@@ -658,6 +660,8 @@ impl Fixer {
         self.name(&mut r.email);
         self.name(&mut r.material_label);
         self.notes(&mut r.notes);
+        self.name(&mut r.hyperlink);
+        self.name(&mut r.hyperlink_address);
         self.f64(&mut r.max_units, 0.0, MAX_UNITS, "a resource's maximum units are out of range");
         self.f64(&mut r.standard_rate, 0.0, MAX_MONEY, "a rate is out of range");
         self.f64(&mut r.overtime_rate, 0.0, MAX_MONEY, "a rate is out of range");

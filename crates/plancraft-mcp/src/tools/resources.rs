@@ -32,6 +32,8 @@ fn resource_field_props() -> Map<String, Value> {
         "material_label": string("Unit label for material resources, e.g. \"tons\"."),
         "calendar": { "type": ["integer", "string", "null"], "description": "Base calendar id or name; null uses the project calendar." },
         "notes": string("Notes."),
+        "hyperlink": string("The text shown for the resource's hyperlink (Microsoft Project's Hyperlink field)."),
+        "hyperlink_address": string("Where the resource's hyperlink points: a URL or a path."),
     });
     match v {
         Value::Object(m) => m,
@@ -249,6 +251,13 @@ fn apply_resource_fields(p: &mut Project, id: ResourceId, a: &Args) -> ToolResul
     }
     if let Some(c) = calendar {
         r.calendar = c;
+    }
+    // Either field alone keeps the other (the op's None clears; the merge supplies what the
+    // call left out).
+    let (ht, ha) = (a.str("hyperlink")?, a.str("hyperlink_address")?);
+    if ht.is_some() || ha.is_some() {
+        let cur = p.resource(id).map(|r2| (r2.hyperlink.clone(), r2.hyperlink_address.clone())).unwrap_or_default();
+        p.set_resource_hyperlink(id, Some(ht.unwrap_or(&cur.0)), Some(ha.unwrap_or(&cur.1)))?;
     }
     Ok(())
 }

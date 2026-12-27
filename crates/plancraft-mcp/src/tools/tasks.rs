@@ -370,6 +370,15 @@ pub fn apply_task_fields(p: &mut Project, id: TaskId, a: &Args) -> ToolResult<()
         if let Some(n) = a.str("notes")? {
             row_mut(p, i)?.notes = n.to_string();
         }
+        // Either field alone keeps the other (the op's None clears; the merge supplies what the
+        // call left out).
+        {
+            let (text, address) = (a.str("hyperlink")?, a.str("hyperlink_address")?);
+            if text.is_some() || address.is_some() {
+                let cur = p.task(id).map(|t| (t.hyperlink.clone(), t.hyperlink_address.clone())).unwrap_or_default();
+                p.set_task_hyperlink(id, Some(text.unwrap_or(&cur.0)), Some(address.unwrap_or(&cur.1)))?;
+            }
+        }
         if let Some(c) = a.f64("fixed_cost")? {
             row_mut(p, i)?.fixed_cost = c;
         }

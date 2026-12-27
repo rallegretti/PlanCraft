@@ -266,6 +266,12 @@ pub fn export_with(p: &Project, numbering: &Numbering) -> (String, Vec<String>) 
         if !r.notes.is_empty() {
             w.leaf("Notes", &r.notes);
         }
+        if !r.hyperlink.is_empty() {
+            w.leaf("Hyperlink", &r.hyperlink);
+        }
+        if !r.hyperlink_address.is_empty() {
+            w.leaf("HyperlinkAddress", &r.hyperlink_address);
+        }
         if r.kind == ResourceType::Cost {
             w.leaf("IsCostResource", 1);
         }
@@ -557,6 +563,12 @@ fn task(
     w.leaf("IgnoreResourceCalendar", u8::from(t.ignore_resource_calendars));
     if !t.notes.is_empty() {
         w.leaf("Notes", &t.notes);
+    }
+    if !t.hyperlink.is_empty() {
+        w.leaf("Hyperlink", &t.hyperlink);
+    }
+    if !t.hyperlink_address.is_empty() {
+        w.leaf("HyperlinkAddress", &t.hyperlink_address);
     }
     for d in &t.predecessors {
         let TaskRef::Local(pred) = d.predecessor else {

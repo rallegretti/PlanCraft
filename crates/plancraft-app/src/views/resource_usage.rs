@@ -159,6 +159,7 @@ pub fn show(ui: &mut Ui, rect: Rect, doc: &mut Document, st: &mut UiState, out: 
     };
     for ev in output.events {
         match ev {
+            GridEvent::Link { url } => out.push(Command::OpenLink(url)),
             GridEvent::ToggleExpand(r) | GridEvent::Activate { row: r, .. } => {
                 if let Some(Row::Resource(res, _)) = rows.get(r) {
                     let id = res.id;

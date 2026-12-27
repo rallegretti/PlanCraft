@@ -68,6 +68,11 @@ fn rich_plan() -> Project {
     }
     p.task_mut(inactive).unwrap().active = false;
     {
+        let t = p.task_mut(ids[1]).unwrap();
+        t.hyperlink = "The spec".into();
+        t.hyperlink_address = "https://example.com/spec".into();
+    }
+    {
         let t = p.task_mut(constrained).unwrap();
         t.constraint = Constraint { kind: ConstraintKind::Snet, date: Some(dt(2026, 11, 16, 8)) };
         t.deadline = Some(dt(2026, 11, 30, 17));
@@ -101,6 +106,8 @@ fn rich_plan() -> Project {
         r.group = "Design".into();
         r.exceptions.push(CalendarException::non_working("Vacation", d(2026, 11, 9), d(2026, 11, 10)));
         r.availability.push(AvailabilityPeriod { from: Some(d(2026, 12, 1)), to: Some(d(2026, 12, 31)), units: 0.5 });
+        r.hyperlink = "Timesheet".into();
+        r.hyperlink_address = "https://times.example.net/ana".into();
     }
     p.assign(constrained, material, Some(3.0), None).unwrap();
     let a = p.assign(constrained, cost, None, None).unwrap();
@@ -203,6 +210,12 @@ fn a_plan_survives_a_round_trip_through_mspdi() {
             v
         };
         assert_eq!(named(&p, a), named(&q, b), "{}", a.name);
+        assert_eq!(
+            (a.hyperlink.as_str(), a.hyperlink_address.as_str()),
+            (b.hyperlink.as_str(), b.hyperlink_address.as_str()),
+            "{}",
+            a.name
+        );
     }
 
     // Resources and assignments.
@@ -216,6 +229,7 @@ fn a_plan_survives_a_round_trip_through_mspdi() {
             "{n}"
         );
         assert_eq!((a.max_units, a.standard_rate, a.cost_per_use), (b.max_units, b.standard_rate, b.cost_per_use), "{n}");
+        assert_eq!((a.hyperlink.as_str(), a.hyperlink_address.as_str()), (b.hyperlink.as_str(), b.hyperlink_address.as_str()), "{n}");
         if a.kind == ResourceType::Work {
             assert_eq!(a.overtime_rate, b.overtime_rate, "{n}");
             assert_eq!(a.exceptions, b.exceptions, "{n}");
@@ -593,4 +607,32 @@ fn money_amounts_are_read_and_written_in_hundredths() {
     for (a, b) in p.tasks.iter().zip(&q.tasks) {
         assert_eq!((a.fixed_cost * 100.0).round(), (b.fixed_cost * 100.0).round(), "{}", a.name);
     }
+}
+
+/// The hyperlink fields round-trip through Project XML (issue #84): what a task or resource
+/// carries, `Hyperlink` and `HyperlinkAddress`, comes back exactly, and Save Back keeps a
+/// foreign file's `HyperlinkSubAddress` (its own element, untouched).
+#[test]
+fn hyperlinks_round_trip_through_project_xml() {
+    let mut p = demo_project(d(2026, 10, 19));
+    let id = p.tasks.iter().find(|t| !t.sched.is_summary).unwrap().id;
+    p.set_task_hyperlink(id, Some("The spec"), Some("https://example.com/spec")).unwrap();
+    let res = p.resources[0].id;
+    p.set_resource_hyperlink(res, Some("Timesheet"), Some("https://times.example.net/a")).unwrap();
+    // Refused: an unknown id, and a link longer than a name.
+    let missing = plancraft_core::ids::TaskId(99_999);
+    assert!(p.set_task_hyperlink(missing, Some("x"), Some("y")).is_err());
+    let long = "l".repeat(1_001);
+    assert!(p.set_task_hyperlink(id, Some(&long), None).is_err());
+    assert!(p.set_task_hyperlink(id, Some("ok"), Some(&long)).is_err());
+    // The round trip keeps them; the file's own limit clamp covers a hostile file.
+    let (q, _, _, _) = round_trip(&p);
+    assert_eq!(
+        (q.task(id).unwrap().hyperlink.as_str(), q.task(id).unwrap().hyperlink_address.as_str()),
+        ("The spec", "https://example.com/spec")
+    );
+    assert_eq!(
+        (q.resource(res).unwrap().hyperlink.as_str(), q.resource(res).unwrap().hyperlink_address.as_str()),
+        ("Timesheet", "https://times.example.net/a")
+    );
 }

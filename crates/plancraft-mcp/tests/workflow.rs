@@ -1668,3 +1668,32 @@ fn an_agent_opens_a_plan_from_a_server_the_window_is_signed_in_to() {
     assert_eq!(r["status"], "refused", "{r}");
     assert!(r["why"].as_str().unwrap().contains("Gamma"), "{r}");
 }
+
+/// Issue #84: a task and a resource carry a hyperlink (text and address), the MCP sets and
+/// reports them, and an update through either field alone keeps the other.
+#[test]
+fn hyperlinks_set_and_reported() {
+    let c = Client::new();
+    c.call("new_project", json!({ "name": "Links", "start": "2026-10-19" }));
+    let t = c.call("create_task", json!({ "name": "Write spec", "duration": "2d" }))["id"].as_u64().unwrap();
+    let r =
+        c.call("create_resource", json!({ "name": "Ana", "hyperlink": "Timesheet", "hyperlink_address": "https://times.example.net/ana" }));
+    assert_eq!(r["hyperlink"].clone(), json!("Timesheet"));
+    assert_eq!(r["hyperlink_address"].clone(), json!("https://times.example.net/ana"));
+
+    c.call("update_task", json!({ "task": t, "hyperlink": "The spec", "hyperlink_address": "https://example.com/spec" }));
+    let row = c.call("get_task", json!({ "task": t }));
+    assert_eq!((row["hyperlink"].clone(), row["hyperlink_address"].clone()), (json!("The spec"), json!("https://example.com/spec")));
+    // Either field alone keeps the other.
+    c.call("update_task", json!({ "task": t, "hyperlink": "Requirements" }));
+    let row = c.call("get_task", json!({ "task": t }));
+    assert_eq!((row["hyperlink"].clone(), row["hyperlink_address"].clone()), (json!("Requirements"), json!("https://example.com/spec")));
+    // An over-long one is refused, not cut.
+    let long = "l".repeat(1_001);
+    let e = c.call_err("update_task", json!({ "task": t, "hyperlink_address": long }));
+    assert!(e.contains("1,000"), "{e}");
+    // Undo takes it back (the op path).
+    c.call("undo", json!({}));
+    let row = c.call("get_task", json!({ "task": t }));
+    assert_eq!(row["hyperlink"].clone(), json!("The spec"), "undo restored the hyperlink");
+}

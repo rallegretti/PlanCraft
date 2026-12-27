@@ -287,6 +287,8 @@ pub fn task_field_props() -> Map<String, Value> {
         "calendar": { "type": ["integer", "string", "null"], "description": "Task calendar id or name; null uses the project/resource calendars." },
         "ignore_resource_calendars": boolean("Schedule using only the task/project calendar."),
         "notes": string("Free-form notes."),
+        "hyperlink": string("The text shown for the task's hyperlink (Microsoft Project's Hyperlink field)."),
+        "hyperlink_address": string("Where the task's hyperlink points: a URL (https://…, mailto:…) or a path. Either field alone is allowed; both together name and target it."),
         "fixed_cost": number("Fixed cost added to the task's cost."),
         "estimate": estimate(),
         "focused_duration": { "type": ["string", "number", "null"], "description": "Critical Chain focused estimate (aggressive, about even odds), e.g. \"3d\"; null clears. Used when Critical Chain mode is on (see enable_critical_chain) and by simulate_finish." },

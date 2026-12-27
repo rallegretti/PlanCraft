@@ -429,6 +429,8 @@ const TASK_OWNED: &[&str] = &[
     "LevelingDelayFormat",
     "IgnoreResourceCalendar",
     "Notes",
+    "Hyperlink",
+    "HyperlinkAddress",
     "Baseline",
 ];
 
@@ -449,6 +451,8 @@ const RESOURCE_OWNED: &[&str] = &[
     "AccrueAt",
     "CalendarUID",
     "Notes",
+    "Hyperlink",
+    "HyperlinkAddress",
     "IsCostResource",
     "AvailabilityPeriods",
 ];

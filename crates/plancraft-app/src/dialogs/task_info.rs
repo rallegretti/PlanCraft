@@ -86,8 +86,12 @@ pub struct TaskInfo {
     fixed_cost: String,
     actual_start: String,
     actual_finish: String,
+    hyperlink: String,
+    hyperlink_address: String,
     /// Calendar popups for the date fields, by field name (issue #79).
     pickers: std::collections::HashMap<&'static str, crate::widgets::date_picker::DatePicker>,
+    /// A link clicked in the rendered notes, to be opened by the app (issue #84).
+    pub opened_link: Option<String>,
     /// Resume date of an in-progress task, and the text it opened with.
     resume: String,
     resume_orig: String,
@@ -285,7 +289,10 @@ impl TaskInfo {
             fixed_cost: format!("{:.2}", t.fixed_cost),
             actual_start: format::iso(t.actual_start),
             actual_finish: format::iso(t.actual_finish),
+            hyperlink: t.hyperlink.clone(),
+            hyperlink_address: t.hyperlink_address.clone(),
             pickers: Default::default(),
+            opened_link: None,
             resume: format::iso(t.sched.resume),
             resume_orig: format::iso(t.sched.resume),
             on_timeline: t.show_on_timeline,
@@ -665,6 +672,9 @@ impl TaskInfo {
             let resume = opt_date(p, &self.resume, false)?;
             p.set_resume(id, resume).map_err(err)?;
         }
+        if self.hyperlink != o.hyperlink || self.hyperlink_address != o.hyperlink_address {
+            p.set_task_hyperlink(id, Some(&self.hyperlink), Some(&self.hyperlink_address)).map_err(err)?;
+        }
         Ok(())
     }
 
@@ -824,6 +834,18 @@ impl TaskInfo {
                     Tab::Custom => self.custom_tab(ui, &doc.project),
                     Tab::Notes => {
                         ui.add(egui::TextEdit::multiline(&mut self.notes).desired_rows(14).desired_width(f32::INFINITY));
+                        // The note as it will read, with its links clickable (issue #84).
+                        if !self.notes.is_empty() {
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.push_id("notes_view", |ui| {
+                                let mut clicks = Vec::new();
+                                crate::link::painted(ui, &self.notes, &mut clicks);
+                                for c in clicks {
+                                    self.opened_link = Some(c);
+                                }
+                            });
+                        }
                     }
                 });
                 if let Some(e) = &self.error {
@@ -870,6 +892,11 @@ impl TaskInfo {
             self.date_edit(ui, "start", manual);
             ui.label("Finish:");
             self.date_edit(ui, "finish", manual);
+            ui.end_row();
+            ui.label("Hyperlink:");
+            ui.add(egui::TextEdit::singleline(&mut self.hyperlink).desired_width(140.0).hint_text("Text"));
+            ui.label("Address:");
+            ui.add(egui::TextEdit::singleline(&mut self.hyperlink_address).desired_width(140.0).hint_text("https://…"));
             ui.end_row();
             ui.label("Actual start:");
             self.date_edit(ui, "actual_start", true);

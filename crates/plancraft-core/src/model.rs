@@ -422,6 +422,12 @@ pub struct Task {
     pub fixed_cost: f64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
+    /// The task's hyperlink, as Microsoft Project stores it: the text shown for it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hyperlink: String,
+    /// The hyperlink's target: a URL (http/https/ftp/mailto) or a path.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hyperlink_address: String,
     /// Baseline (number 0): the one variance is measured against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline: Option<Baseline>,
@@ -501,6 +507,8 @@ impl Task {
             leveling_delay: 0,
             fixed_cost: 0.0,
             notes: String::new(),
+            hyperlink: String::new(),
+            hyperlink_address: String::new(),
             baseline: None,
             baselines: std::collections::BTreeMap::new(),
             interim: std::collections::BTreeMap::new(),
@@ -705,6 +713,12 @@ pub struct Resource {
     pub exceptions: Vec<CalendarException>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
+    /// The resource's hyperlink, as Microsoft Project stores it: the text shown for it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hyperlink: String,
+    /// The hyperlink's target: a URL (http/https/ftp/mailto) or a path.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hyperlink_address: String,
 }
 
 impl Resource {
@@ -729,6 +743,8 @@ impl Resource {
             calendar: None,
             exceptions: Vec::new(),
             notes: String::new(),
+            hyperlink: String::new(),
+            hyperlink_address: String::new(),
         }
     }
 

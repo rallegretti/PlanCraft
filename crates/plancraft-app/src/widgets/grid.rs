@@ -153,6 +153,8 @@ pub struct GridState {
     row_drag: Option<(usize, Option<u64>)>,
     /// Where the rows were drawn last frame (for tests that point at a row).
     pub body: Option<Rect>,
+    /// A link clicked in a cell's tooltip (issue #84), taken by the view after the frame.
+    pub tooltip_link: Option<String>,
 }
 
 impl GridState {
@@ -256,6 +258,10 @@ pub enum GridEvent {
     /// Click on empty space below the last row.
     ClickEmpty {
         row: usize,
+    },
+    /// A link in a cell's text (or its tooltip) was clicked (issue #84): the app opens it.
+    Link {
+        url: String,
     },
     /// Click on a column header.
     HeaderClick {
@@ -577,10 +583,17 @@ pub fn show(
                 && pointer.is_some_and(|p| clip.contains(p))
                 && !t.is_empty()
             {
-                egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), cfg.id.with(("ctip", row, c)), egui::PopupAnchor::Pointer)
-                    .show(|ui| {
-                        ui.label(t);
-                    });
+                let tid = cfg.id.with(("ctip", row, c));
+                let tclone = t.clone();
+                egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), tid, egui::PopupAnchor::Pointer).show(|ui| {
+                    // Links in the text are clickable here too (issue #84). The tooltip's link
+                    // clicks come back through the app by way of the grid's state.
+                    let mut clicks = Vec::new();
+                    crate::link::painted(ui, &tclone, &mut clicks);
+                    if let Some(url) = clicks.into_iter().next() {
+                        state.tooltip_link = Some(url);
+                    }
+                });
             }
         }
         body_painter.hline(row_rect.x_range(), row_rect.bottom() - 0.5, Stroke::new(1.0, theme::pal().GRID_LINE));
@@ -968,6 +981,10 @@ pub fn show(
         }
         if ins {
             events.push(GridEvent::InsertKey);
+        }
+        // A link clicked inside a cell's tooltip (issue #84): raised once; the view opens it.
+        if let Some(url) = state.tooltip_link.take() {
+            events.push(GridEvent::Link { url });
         }
         if let Some((r, c)) = state.cursor
             && r < total_rows

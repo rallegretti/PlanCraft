@@ -146,6 +146,10 @@ pub fn task_table(
                     super::select_row(&mut st.sel, &doc.project, rows, row, shift, false);
                 }
             }
+            GridEvent::Link { url } => {
+                st.task_grid.tooltip_link = None;
+                out.push(Command::OpenLink(url));
+            }
             GridEvent::Activate { row, .. } => {
                 if super::task_at(&doc.project, rows, row).is_some() {
                     super::select_row(&mut st.sel, &doc.project, rows, row, false, false);

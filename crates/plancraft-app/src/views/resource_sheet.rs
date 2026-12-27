@@ -298,6 +298,7 @@ pub fn show(ui: &mut Ui, rect: Rect, doc: &mut Document, st: &mut UiState, out: 
     let resource_at = |doc: &Document, row: usize| doc.project.resources.get(row).map(|r| r.id);
     for ev in output.events {
         match ev {
+            GridEvent::Link { url } => out.push(Command::OpenLink(url)),
             GridEvent::Select { row, ctrl, .. } => {
                 let Some(id) = resource_at(doc, row) else { continue };
                 if ctrl {

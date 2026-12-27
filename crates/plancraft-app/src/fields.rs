@@ -23,7 +23,7 @@ pub enum Field {
 }
 
 /// Built-in columns and their keys (as saved in table layouts). Keys never change.
-const BUILTIN: [(TaskCol, &str); 58] = [
+const BUILTIN: [(TaskCol, &str); 59] = [
     (TaskCol::Indicators, "indicators"),
     (TaskCol::Mode, "mode"),
     (TaskCol::Wbs, "wbs"),
@@ -76,6 +76,7 @@ const BUILTIN: [(TaskCol, &str); 58] = [
     (TaskCol::Deliverable, "deliverable"),
     (TaskCol::Milestones, "milestones"),
     (TaskCol::Notes, "notes"),
+    (TaskCol::Hyperlink, "hyperlink"),
     (TaskCol::UniqueId, "unique_id"),
     (TaskCol::Recurring, "recurring"),
     (TaskCol::BoardStatus, "board_status"),

@@ -18,6 +18,8 @@ enum Tab {
 }
 
 pub struct ResourceInfo {
+    /// A link clicked in the rendered notes, to be opened by the app (issue #84).
+    pub opened_link: Option<String>,
     id: ResourceId,
     tab: Tab,
     /// The resource as the dialog opened, and the number fields' text then: OK writes only the
@@ -58,6 +60,7 @@ impl ResourceInfo {
             per_use,
             orig_numbers: numbers,
             orig: r.clone(),
+            opened_link: None,
             draft: r,
             new_off_name: "Vacation".into(),
             new_off_start: String::new(),
@@ -100,6 +103,11 @@ impl ResourceInfo {
                             ui.text_edit_singleline(&mut r.email);
                             ui.label("Group:");
                             ui.add(egui::TextEdit::singleline(&mut r.group).desired_width(120.0));
+                            ui.end_row();
+                            ui.label("Hyperlink:");
+                            ui.add(egui::TextEdit::singleline(&mut r.hyperlink).desired_width(140.0).hint_text("Text"));
+                            ui.label("Address:");
+                            ui.add(egui::TextEdit::singleline(&mut r.hyperlink_address).desired_width(140.0).hint_text("https://…"));
                             ui.end_row();
                             ui.label("Type:");
                             egui::ComboBox::from_id_salt("ri_type")
@@ -237,6 +245,18 @@ impl ResourceInfo {
                     }
                     Tab::Notes => {
                         ui.add(egui::TextEdit::multiline(&mut r.notes).desired_rows(12).desired_width(f32::INFINITY));
+                        // The note as it will read, with its links clickable (issue #84).
+                        if !r.notes.is_empty() {
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.push_id("ri_notes_view", |ui| {
+                                let mut clicks = Vec::new();
+                                crate::link::painted(ui, &r.notes, &mut clicks);
+                                if let Some(c) = clicks.into_iter().next() {
+                                    self.opened_link = Some(c);
+                                }
+                            });
+                        }
                     }
                 }
                 if let Some(e) = &self.error {

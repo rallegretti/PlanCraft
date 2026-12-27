@@ -617,6 +617,8 @@ enum Op {
     /// Resource Information dialog and the MCP set them (issue 70).
     AssignmentCost(usize, f64),
     ResourceAccrual(usize, usize),
+    /// A task's hyperlink text and address, as Task Information and the MCP set them (issue 84).
+    Hyperlink(usize, String, String),
     Work(usize, i64),
     Log(usize, usize, i64, i64),
     Names(usize, String),
@@ -751,6 +753,7 @@ fn edit_op() -> impl Strategy<Value = Op> {
         (i(), any::<u8>()).prop_map(|(a, k)| Op::ResourceAccrual(a, usize::from(k % 3))),
         (i(), big()).prop_map(|(a, w)| Op::Work(a, w)),
         (i(), 0usize..12, big(), -100_000i64..100_000).prop_map(|(a, r, m, d)| Op::Log(a, r, m, d)),
+        (i(), cell_text(), cell_text()).prop_map(|(a, t, u)| Op::Hyperlink(a, t, u)),
         (i(), cell_text()).prop_map(|(a, t)| Op::Names(a, t)),
         (i(), cell_text()).prop_map(|(a, t)| Op::Predecessors(a, t)),
         (i(), i()).prop_map(|(a, b)| Op::Summary(a, b)),
@@ -921,6 +924,7 @@ fn apply(p: &mut Project, op: &Op) -> PlanResult<()> {
             let date = start().checked_add_signed(plancraft_core::dates::days(days)).unwrap_or(start());
             p.log_time(task_at(p, i), rid, date, m, "junk")?;
         }
+        Op::Hyperlink(i, text, address) => p.set_task_hyperlink(task_at(p, i), Some(&text), Some(&address))?,
         Op::Names(i, text) => p.apply_resource_names(task_at(p, i), &text)?,
         Op::Predecessors(i, text) => {
             let deps = p.parse_predecessors(&text)?;

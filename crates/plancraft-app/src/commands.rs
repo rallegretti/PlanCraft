@@ -12,6 +12,8 @@ pub enum Command {
     NewDemo,
     Open,
     OpenPath(std::path::PathBuf),
+    /// Open a link clicked in rendered text (a notes cell, a tooltip) with the system handler.
+    OpenLink(String),
     /// The Open from Server window: a plan shared from a PlanCraft Server.
     OpenFromServer,
     /// The Move to Server window: the active plan goes to a PlanCraft Server and opens from there.

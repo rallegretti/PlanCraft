@@ -142,6 +142,7 @@ pub fn show(ui: &mut Ui, rect: Rect, doc: &mut Document, st: &mut UiState, out: 
     };
     for ev in output.events {
         match ev {
+            GridEvent::Link { url } => out.push(Command::OpenLink(url)),
             GridEvent::Select { row, .. } | GridEvent::CursorRow { row, .. } => {
                 if let Some(r) = rows.get(row) {
                     st.sel.select_task(r.task_id());

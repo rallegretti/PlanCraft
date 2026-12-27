@@ -85,6 +85,9 @@ pub struct PlanCraftApp {
     /// Plans an agent asked to open from a server (open_server_plan), each being opened on its
     /// own thread with the window's sign-in; the outcome goes back to the agent.
     agent_opens: Vec<crate::remote::AgentOpening>,
+    /// Links clicked in rendered text, opened (and cleared) at the start of the next frame, off
+    /// the UI thread's borrow (issue #84).
+    opened_links: Vec<String>,
     /// The Open from Server window, while open.
     server_dialog: Option<dialogs::server::OpenFromServer>,
     /// The PlanCraft Server this PlanCraft runs for File › Share Folder, if any.
@@ -653,6 +656,7 @@ impl PlanCraftApp {
             lock_dismissed: HashSet::new(),
             remotes: Default::default(),
             agent_opens: Vec::new(),
+            opened_links: Vec::new(),
             server_dialog: None,
             // Where a server kept sharing in the background says where it is (never the real
             // one in tests).
@@ -1346,6 +1350,11 @@ impl PlanCraftApp {
                 }
             }
             Command::OpenPath(p) => self.open_path(p),
+            Command::OpenLink(url) => {
+                // Off the frame's borrows; the toast says it went.
+                self.opened_links.push(url.clone());
+                self.st.toast(ToastKind::Info, format!("Opening {url}…"));
+            }
             Command::Save => {
                 self.save(false);
             }
@@ -3148,6 +3157,14 @@ impl PlanCraftApp {
         // new requests start with this window's sign-ins.
         self.poll_agent_opens();
         self.start_agent_opens(&ctx);
+        // Links clicked in rendered text: opened with the system handler, one per click, off the
+        // frame's borrows (issue #84).
+        for url in std::mem::take(&mut self.opened_links) {
+            match crate::link::open(&url) {
+                Ok(()) => {}
+                Err(e) => self.st.toast(ToastKind::Error, e),
+            }
+        }
 
         let ws_arc = self.ws.clone();
         let mut ws = lock(&ws_arc);
@@ -3372,6 +3389,21 @@ impl PlanCraftApp {
         // Dialogs. Editing dialogs stay bound to the document they were opened for.
         dialogs::show_bound(&mut self.dialogs.task_info, &mut ws, |d, doc| d.show(&ctx, doc));
         dialogs::show_bound(&mut self.dialogs.resource_info, &mut ws, |d, doc| d.show(&ctx, doc));
+        // A link clicked in a rendered note opens in the browser or mail handler (issue #84).
+        let mut clicked_links: Vec<String> = Vec::new();
+        for url in [
+            self.dialogs.task_info.as_mut().and_then(|b| b.dialog.opened_link.take()),
+            self.dialogs.resource_info.as_mut().and_then(|b| b.dialog.opened_link.take()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            clicked_links.push(url);
+        }
+        for url in &clicked_links {
+            self.opened_links.push(url.clone());
+            self.st.toast(ToastKind::Info, format!("Opening {url}…"));
+        }
         dialogs::show_bound(&mut self.dialogs.project_info, &mut ws, |d, doc| d.show(&ctx, doc));
         dialogs::show_bound(&mut self.dialogs.working_time, &mut ws, |d, doc| d.show(&ctx, doc));
         dialogs::show_bound(&mut self.dialogs.custom_fields, &mut ws, |d, doc| d.show(&ctx, doc));
@@ -6148,6 +6180,54 @@ mod ui_tests {
             "the picked day is the edited task's start"
         );
         assert!(h.state().st.task_grid.editing.is_none(), "picking a day committed the cell");
+    }
+
+    /// Issue #84: the Hyperlink column names the link and holds its address; the notes cell's
+    /// tooltip renders URLs as links, and a click reaches the app as an open.
+    #[test]
+    fn hyperlink_column_and_clickable_notes() {
+        let mut h = harness();
+        let ctx = h.ctx.clone();
+        // Give the first task a link and a note with a URL in it.
+        let id = {
+            let mut ws = lock(&h.state().ws);
+            let doc = ws.active_doc_mut().unwrap();
+            let id = doc.project.tasks.iter().find(|t| !t.sched.is_summary).unwrap().id;
+            let r = doc.edit("Edit Hyperlink", |p| p.set_task_hyperlink(id, Some("The spec"), Some("https://example.com/spec")));
+            assert!(r.is_ok());
+            let r = doc.edit("Edit Notes", |p| {
+                let t = p.task_mut(id).ok_or("gone")?;
+                t.notes = "Checked with the vendor: example.com/pricing".into();
+                Ok::<(), &str>(())
+            });
+            assert!(r.is_ok());
+            id
+        };
+        h.run_steps(3);
+        // The Hyperlink column shows the text; the cell's tooltip carries the address as a link.
+        {
+            let ws = lock(&h.state().ws);
+            let p = &ws.active_doc().unwrap().project;
+            // The column is part of the Details table's defaults (added there); the Entry table
+            // used by the Gantt test view carries it only when someone inserts it.
+            let details_has_it = crate::columns::TaskTable::Details.columns().contains(&crate::columns::TaskCol::Hyperlink);
+            assert!(details_has_it, "the Hyperlink column is one of the Details table's columns");
+            let ctx2 = crate::columns::CellCtx { overallocated: &|_| false, others_on: None };
+            let idx = p.task_index(id).unwrap();
+            let cell = crate::columns::cell(crate::columns::TaskCol::Hyperlink, p, idx, &ctx2);
+            assert_eq!(cell.text, "The spec");
+            assert_eq!(cell.tooltip.as_deref(), Some("https://example.com/spec"));
+        }
+        // Clicking a link in painted text produces an open (the command path).
+        let clicked = crate::link::spans("read example.com/pricing first");
+        assert_eq!(clicked.len(), 3, "plain, link, plain: {:?}", clicked.iter().map(|s| s.text.as_str()).collect::<Vec<_>>());
+        assert!(clicked.iter().any(|s| s.text == "example.com/pricing"));
+        // The app's open path reports, never panics, on a scheme link and on junk.
+        h.state_mut().exec(&ctx, Command::OpenLink("https://example.com/spec".into()));
+        h.run_steps(2);
+        h.state_mut().exec(&ctx, Command::OpenLink("not a link".into()));
+        h.run_steps(2);
+        assert!(lock(&h.state().ws).active_doc().is_some(), "the plan survived a click on a junk link");
     }
 
     /// A plan open in another PlanCraft opens with a bar saying who has it; Dismiss hides it.

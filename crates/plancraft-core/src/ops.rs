@@ -10,7 +10,8 @@ use std::collections::{HashMap, HashSet};
 use crate::duration::{DurationUnit, Lag, Minutes, TypedDuration, parse_duration};
 use crate::ids::*;
 use crate::limits::{
-    MAX_ASSIGNMENTS, MAX_LINKS_PER_TASK, MAX_MINUTES, MAX_MONEY, MAX_OUTLINE_LEVEL, MAX_RESOURCES, MAX_UNITS, clamp_f64, clamp_minutes,
+    MAX_ASSIGNMENTS, MAX_LINKS_PER_TASK, MAX_MINUTES, MAX_MONEY, MAX_NAME_CHARS, MAX_OUTLINE_LEVEL, MAX_RESOURCES, MAX_UNITS, clamp_f64,
+    clamp_minutes,
 };
 use crate::model::*;
 
@@ -1270,6 +1271,32 @@ impl Project {
                 t.actual_finish = None;
             }
         }
+        Ok(())
+    }
+
+    /// Sets a task's hyperlink: the text shown for it and where it points (`None` clears).
+    /// A task's link is stored, not parsed: the address is whatever the person typed (a URL or
+    /// a path), bounded like a name.
+    pub fn set_task_hyperlink(&mut self, id: TaskId, text: Option<&str>, address: Option<&str>) -> PlanResult<()> {
+        let Some(t) = self.task_mut(id) else { return Err(PlanError::TaskNotFound(id)) };
+        let (text, address) = (text.unwrap_or_default(), address.unwrap_or_default());
+        if text.chars().count() > MAX_NAME_CHARS || address.chars().count() > MAX_NAME_CHARS {
+            return invalid("a hyperlink or its address is longer than 1,000 characters");
+        }
+        t.hyperlink = text.trim().to_string();
+        t.hyperlink_address = address.trim().to_string();
+        Ok(())
+    }
+
+    /// [`Project::set_task_hyperlink`] on a resource.
+    pub fn set_resource_hyperlink(&mut self, id: ResourceId, text: Option<&str>, address: Option<&str>) -> PlanResult<()> {
+        let Some(r) = self.resource_mut(id) else { return Err(PlanError::ResourceNotFound(id)) };
+        let (text, address) = (text.unwrap_or_default(), address.unwrap_or_default());
+        if text.chars().count() > MAX_NAME_CHARS || address.chars().count() > MAX_NAME_CHARS {
+            return invalid("a hyperlink or its address is longer than 1,000 characters");
+        }
+        r.hyperlink = text.trim().to_string();
+        r.hyperlink_address = address.trim().to_string();
         Ok(())
     }
 
