@@ -86,6 +86,8 @@ pub struct TaskInfo {
     fixed_cost: String,
     actual_start: String,
     actual_finish: String,
+    /// Calendar popups for the date fields, by field name (issue #79).
+    pickers: std::collections::HashMap<&'static str, crate::widgets::date_picker::DatePicker>,
     /// Resume date of an in-progress task, and the text it opened with.
     resume: String,
     resume_orig: String,
@@ -283,6 +285,7 @@ impl TaskInfo {
             fixed_cost: format!("{:.2}", t.fixed_cost),
             actual_start: format::iso(t.actual_start),
             actual_finish: format::iso(t.actual_finish),
+            pickers: Default::default(),
             resume: format::iso(t.sched.resume),
             resume_orig: format::iso(t.sched.resume),
             on_timeline: t.show_on_timeline,
@@ -864,14 +867,14 @@ impl TaskInfo {
             ui.end_row();
             let manual = self.mode == ScheduleMode::Manual;
             ui.label("Start:");
-            ui.add_enabled(manual, egui::TextEdit::singleline(&mut self.start).desired_width(140.0));
+            self.date_edit(ui, "start", manual);
             ui.label("Finish:");
-            ui.add_enabled(manual, egui::TextEdit::singleline(&mut self.finish).desired_width(140.0));
+            self.date_edit(ui, "finish", manual);
             ui.end_row();
             ui.label("Actual start:");
-            ui.add(egui::TextEdit::singleline(&mut self.actual_start).desired_width(140.0).hint_text("NA"));
+            self.date_edit(ui, "actual_start", true);
             ui.label("Actual finish:");
-            ui.add(egui::TextEdit::singleline(&mut self.actual_finish).desired_width(140.0).hint_text("NA"));
+            self.date_edit(ui, "actual_finish", true);
             ui.end_row();
             if !self.summary && !self.milestone {
                 let stop = p.task(self.id).and_then(|t| t.sched.stop);
@@ -1048,10 +1051,28 @@ impl TaskInfo {
         );
     }
 
+    /// A date field with a calendar button (issue #79). The text stays editable; the picker
+    /// writes the field's text, and `apply` parses it as always.
+    fn date_edit(&mut self, ui: &mut Ui, field: &'static str, enabled: bool) {
+        let text = match field {
+            "start" => &mut self.start,
+            "finish" => &mut self.finish,
+            "actual_start" => &mut self.actual_start,
+            "actual_finish" => &mut self.actual_finish,
+            "deadline" => &mut self.deadline,
+            "constraint_date" => &mut self.constraint_date,
+            _ => return,
+        };
+        let picker = self.pickers.entry(field).or_default();
+        ui.add_enabled_ui(enabled, |ui| {
+            crate::widgets::date_picker::date_field(ui, ui.id().with(field), text, picker, 140.0);
+        });
+    }
+
     fn advanced(&mut self, ui: &mut Ui, p: &Project) {
         egui::Grid::new("ti_adv").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
             ui.label("Deadline:");
-            ui.add(egui::TextEdit::singleline(&mut self.deadline).desired_width(160.0).hint_text("NA"));
+            self.date_edit(ui, "deadline", true);
             ui.end_row();
             ui.label("Constraint type:");
             egui::ComboBox::from_id_salt("ti_ctype").selected_text(self.constraint.label()).width(200.0).show_ui(ui, |ui| {
@@ -1061,10 +1082,7 @@ impl TaskInfo {
             });
             ui.end_row();
             ui.label("Constraint date:");
-            ui.add_enabled(
-                self.constraint.needs_date(),
-                egui::TextEdit::singleline(&mut self.constraint_date).desired_width(160.0).hint_text("YYYY-MM-DD"),
-            );
+            self.date_edit(ui, "constraint_date", self.constraint.needs_date());
             ui.end_row();
             ui.label("Task type:");
             egui::ComboBox::from_id_salt("ti_ttype")

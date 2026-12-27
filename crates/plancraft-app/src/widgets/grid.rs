@@ -6,6 +6,7 @@
 //! next to the grid can stay in sync.
 
 use egui::{Align, Align2, Color32, CursorIcon, EventFilter, FontId, Id, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use plancraft_core::dates::prelude::*;
 
 use crate::theme;
 
@@ -15,6 +16,8 @@ pub enum Editor {
     None,
     Text,
     Choice(Vec<String>),
+    /// A date: the text editor, plus a calendar button that opens a picker (issue #79).
+    Date,
 }
 
 #[derive(Clone, Debug)]
@@ -49,6 +52,11 @@ impl ColumnDef {
     }
     pub fn choice(mut self, options: &[&str]) -> Self {
         self.editor = Editor::Choice(options.iter().map(|s| s.to_string()).collect());
+        self
+    }
+    /// A date column: text entry, with a calendar picker beside it.
+    pub fn date(mut self) -> Self {
+        self.editor = Editor::Date;
         self
     }
 }
@@ -106,6 +114,8 @@ pub struct Edit {
     /// time would otherwise change the data).
     original: Option<String>,
     started: bool,
+    /// The calendar popup, when this is a date cell (issue #79).
+    pub picker: super::date_picker::DatePicker,
 }
 
 impl Edit {
@@ -150,7 +160,7 @@ impl GridState {
         self.cursor = Some((row, col));
         self.whole_row = false;
         self.anchor = None;
-        self.editing = Some(Edit { row, col, original: Some(text.clone()), text, started: false });
+        self.editing = Some(Edit { row, col, original: Some(text.clone()), text, started: false, picker: Default::default() });
     }
 
     /// Starts editing with typed text that replaces the cell's value (always committed).
@@ -158,7 +168,7 @@ impl GridState {
         self.cursor = Some((row, col));
         self.whole_row = false;
         self.anchor = None;
-        self.editing = Some(Edit { row, col, original: None, text, started: false });
+        self.editing = Some(Edit { row, col, original: None, text, started: false, picker: Default::default() });
     }
 
     /// A blank row typed into became a new item (`key`), so the rows below it moved by one: the
@@ -802,8 +812,11 @@ pub fn show(
                 // A narrow column whose indent, expander and icons leave no room for the text:
                 // the editor takes the whole cell instead (the expander and icons are covered,
                 // as they were before issue 69's fix), rather than an invisible sliver.
-                let (te_rect, clip_rect) = if tx < r.right() - 5.0 {
-                    (Rect::from_min_max(pos2(tx, r.top()), pos2(r.right() - 5.0, r.bottom())), clip)
+                // A date cell keeps a little room at its right edge for the calendar button.
+                let is_date = matches!(def.editor, Editor::Date);
+                let button_w = if is_date { 20.0 } else { 0.0 };
+                let (te_rect, clip_rect) = if tx < r.right() - 5.0 - button_w {
+                    (Rect::from_min_max(pos2(tx, r.top()), pos2(r.right() - 5.0 - button_w, r.bottom())), clip)
                 } else {
                     (r, clip)
                 };
@@ -820,6 +833,25 @@ pub fn show(
                     .horizontal_align(def.align);
                 let resp = child.add(te);
                 body_painter.rect_stroke(r.shrink(0.5), 0.0, Stroke::new(1.5, theme::pal().ACCENT), StrokeKind::Inside);
+                // The calendar button and its popup (issue #79). Picking a day writes the field's
+                // text; the ordinary commit path applies it, so undo and limits are untouched.
+                let mut picked = false;
+                if is_date {
+                    let btn = Rect::from_min_max(pos2(r.right() - 20.0, r.top()), r.max);
+                    let bresp = ui.allocate_rect(btn, Sense::click());
+                    let br = bresp.rect;
+                    if ui.is_rect_visible(br) {
+                        super::date_picker::calendar_button(ui, br, bresp.hovered());
+                    }
+                    if bresp.clicked() {
+                        let initial = plancraft_core::dates::parse_date(edit.text.trim(), "%Y-%m-%d");
+                        edit.picker.open_on(initial);
+                    }
+                    if let Some(d) = edit.picker.show(ui, br, cfg.id.with("picker")) {
+                        edit.text = d.format("%Y-%m-%d").to_string();
+                        picked = true;
+                    }
+                }
                 if !edit.started {
                     // A fresh editor (fresh state, so Ctrl+Z can't bring back an earlier cell's text):
                     // the text cursor goes to the end.
@@ -839,17 +871,19 @@ pub fn show(
                             i.key_pressed(Key::ArrowDown),
                         )
                     });
-                    if esc {
+                    if esc && !edit.picker.open {
                         finished = Some((false, None));
-                    } else if enter {
+                    } else if picked {
+                        finished = Some((true, None));
+                    } else if enter && !edit.picker.open {
                         finished = Some((true, Some((1, 0))));
-                    } else if tab {
+                    } else if tab && !edit.picker.open {
                         finished = Some((true, Some((0, if shift { -1 } else { 1 }))));
-                    } else if up && resp.has_focus() {
+                    } else if up && resp.has_focus() && !edit.picker.open {
                         finished = Some((true, Some((-1, 0))));
-                    } else if down && resp.has_focus() {
+                    } else if down && resp.has_focus() && !edit.picker.open {
                         finished = Some((true, Some((1, 0))));
-                    } else if resp.lost_focus() {
+                    } else if resp.lost_focus() && !edit.picker.open {
                         finished = Some((true, None));
                     }
                 }

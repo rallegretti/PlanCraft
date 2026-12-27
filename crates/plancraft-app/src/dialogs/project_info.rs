@@ -21,6 +21,8 @@ pub struct ProjectInfo {
     notes: String,
     start: String,
     status_date: String,
+    /// Calendar popups for the two date fields (issue #79).
+    pickers: std::collections::HashMap<&'static str, crate::widgets::date_picker::DatePicker>,
     calendar: CalendarId,
     currency: String,
     hours_per_day: String,
@@ -48,6 +50,7 @@ impl ProjectInfo {
             notes: p.notes.clone(),
             start: format::iso(Some(p.start)),
             status_date: p.status_date.map(|d| d.to_string()).unwrap_or_default(),
+            pickers: Default::default(),
             calendar: p.calendar,
             currency: s.currency.clone(),
             hours_per_day: format!("{}", s.time.minutes_per_day as f64 / 60.0),
@@ -167,9 +170,11 @@ impl ProjectInfo {
                     });
                     ui.end_row();
                     ui.label("Start date:");
-                    ui.text_edit_singleline(&mut self.start);
+                    let picker = self.pickers.entry("start").or_default();
+                    crate::widgets::date_picker::date_field(ui, ui.id().with("start"), &mut self.start, picker, 140.0);
                     ui.label("Status date:");
-                    ui.add(egui::TextEdit::singleline(&mut self.status_date).hint_text("NA (today)"));
+                    let picker = self.pickers.entry("status_date").or_default();
+                    crate::widgets::date_picker::date_field(ui, ui.id().with("status_date"), &mut self.status_date, picker, 140.0);
                     ui.end_row();
                     ui.label("Finish date:");
                     ui.label(RichText::new(format::date_long(doc.project.sched.finish)).color(theme::pal().TEXT_WEAK));

@@ -1660,15 +1660,24 @@ impl Project {
     }
 
     /// Parses a date or date-time entered by a user: `2026-10-19`, `2026-10-19 13:00`, `10/19/2026`,
-    /// `10/19/26 13:00`.
+    /// `10/19/26 13:00`, or the words `today` and `now`.
     ///
     /// A two-digit year is read as `jiff`'s `%y` reads it: 00–68 are 2000–2068, 69–99 are
     /// 1969–1999. (`%y` comes before `%Y`, which would take two digits as the year 26; `%y`
     /// refuses more than two digits, so a four-digit year still reaches `%Y`.)
     ///
     /// Dates without time use the start (or end when `finish` is set) of the project's working day.
+    /// `today` is that day's start or finish; `now` is the current minute.
     pub fn parse_datetime(&self, text: &str, finish: bool) -> Option<DateTime> {
         let t = text.trim();
+        if t.eq_ignore_ascii_case("now") {
+            return Some(crate::dates::now_minute());
+        }
+        let wc = crate::calendar::WorkCal::single(self.base_calendar());
+        if t.eq_ignore_ascii_case("today") {
+            let today = crate::dates::today();
+            return Some(if finish { wc.day_finish(today) } else { wc.day_start(today) });
+        }
         for f in ["%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%m/%d/%y %H:%M", "%m/%d/%Y %H:%M"] {
             if let Ok(dt) = DateTime::parse_from_str(t, f) {
                 return Some(dt);
@@ -1677,7 +1686,6 @@ impl Project {
         let date = ["%Y-%m-%d", "%m/%d/%y", "%m/%d/%Y", "%a %m/%d/%y", "%d %b %Y", "%b %d %Y", "%b %d, %Y"]
             .iter()
             .find_map(|f| Date::parse_from_str(t, f).ok())?;
-        let wc = crate::calendar::WorkCal::single(self.base_calendar());
         Some(if finish { wc.day_finish(date) } else { wc.day_start(date) })
     }
 

@@ -6088,6 +6088,68 @@ mod ui_tests {
         h.get_by_label_contains("Multiple Task Information (3 tasks)");
     }
 
+    /// Issue #79: a date cell has a calendar button; picking a day writes the cell's date and
+    /// commits it through the ordinary path (the task's start moves).
+    #[test]
+    fn a_date_cell_has_a_calendar_picker() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = harness();
+        let ctx = h.ctx.clone();
+        h.state_mut().exec(&ctx, Command::SetView(ViewKind::Gantt));
+        h.run_steps(3);
+        // The Start column, opened for editing on the first data row.
+        let col = {
+            let ws = lock(&h.state().ws);
+            let p = &ws.active_doc().unwrap().project;
+            crate::fields::table_fields(p, h.state().st.table)
+                .iter()
+                .position(|f| *f == crate::fields::Field::Builtin(crate::columns::TaskCol::Start))
+                .unwrap()
+        };
+        let before = {
+            let ws = lock(&h.state().ws);
+            let p = &ws.active_doc().unwrap().project;
+            p.tasks.iter().find(|t| !t.sched.is_summary).and_then(|t| t.sched.start).unwrap().date()
+        };
+        h.state_mut().st.task_grid.begin_edit(0, col, crate::format::iso_date(Some(before.and_hms_opt(8, 0, 0).unwrap())));
+        h.run_steps(3);
+        // The calendar button sits at the edited cell's right edge.
+        let (body, spans) = (h.state().st.task_grid.body.unwrap(), h.state().st.task_grid.widths.clone());
+        let x: f32 = spans.iter().take(col + 1).sum();
+        let btn = egui::pos2(body.left() + 34.0 + x - 10.0, body.top() + 11.0);
+        h.event(egui::Event::PointerMoved(btn));
+        h.run_steps(1);
+        h.event(egui::Event::PointerButton { pos: btn, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+        h.event(egui::Event::PointerButton { pos: btn, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.run_steps(3);
+        assert!(h.state().st.task_grid.editing.as_ref().is_some_and(|e| e.picker.open), "the picker opened");
+        // The popup shows October 2026. Day buttons read exactly "20"; the month label reads
+        // "October 2026" (which only matches a contains query), and the Gantt timescale's days
+        // are plain painted text, not buttons, so they have no label.
+        let days: Vec<egui::Rect> = h.query_all_by_label("20").map(|n| n.rect()).collect();
+        assert_eq!(days.len(), 1, "the popup's day buttons: {days:?}");
+        let day = days[0].center();
+        // As Node::click does: hover, then press and release, each event its own frame.
+        h.event(egui::Event::PointerMoved(day));
+        h.run_steps(1);
+        h.event(egui::Event::PointerButton { pos: day, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+        h.event(egui::Event::PointerButton { pos: day, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.run_steps(3);
+        let ws = lock(&h.state().ws);
+        let doc = ws.active_doc().unwrap();
+        // The row that was edited (row 0 of the visible rows) is the task the start moved on.
+        let rows = crate::views::visible_rows(&doc.project, &h.state().st);
+        let edited = crate::views::task_at(&doc.project, &rows, 0).unwrap();
+        assert_eq!(
+            edited.sched.start.map(|d| d.date()),
+            Some(plancraft_core::dates::ymd(2026, 10, 20).unwrap()),
+            "the picked day is the edited task's start"
+        );
+        assert!(h.state().st.task_grid.editing.is_none(), "picking a day committed the cell");
+    }
+
     /// A plan open in another PlanCraft opens with a bar saying who has it; Dismiss hides it.
     #[test]
     fn a_plan_open_in_another_plancraft_shows_who_has_it() {

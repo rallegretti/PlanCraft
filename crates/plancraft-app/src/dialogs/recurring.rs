@@ -43,6 +43,8 @@ pub struct RecurringTask {
     weekday: u8,
     month: u8,
     start: String,
+    /// The calendar popup for the start date (issue #79).
+    picker: crate::widgets::date_picker::DatePicker,
     end_by: bool,
     occurrences: String,
     end: String,
@@ -70,6 +72,7 @@ impl RecurringTask {
             weekday: start.weekday().num_days_from_monday() as u8,
             month: start.month32() as u8,
             start: start.to_string(),
+            picker: Default::default(),
             end_by: false,
             occurrences: "10".into(),
             end: start.to_string(),
@@ -293,7 +296,7 @@ impl RecurringTask {
                 ui.label(RichText::new("Range of recurrence").strong());
                 egui::Grid::new("rt_range").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
                     ui.label("Start:");
-                    ui.add(egui::TextEdit::singleline(&mut self.start).desired_width(100.0).hint_text("YYYY-MM-DD"));
+                    crate::widgets::date_picker::date_field(ui, ui.id().with("start"), &mut self.start, &mut self.picker, 100.0);
                     ui.end_row();
                     ui.radio_value(&mut self.end_by, false, "End after:");
                     ui.horizontal(|ui| {

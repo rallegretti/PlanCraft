@@ -16,6 +16,8 @@ pub struct UpdateProject {
     through: String,
     how: ProgressUpdate,
     after: String,
+    /// Calendar popups for the two date fields (issue #79).
+    pickers: std::collections::HashMap<&'static str, crate::widgets::date_picker::DatePicker>,
     selected_only: bool,
     /// Tasks selected when the window opened (ids of this window's document).
     selection: Vec<TaskId>,
@@ -44,6 +46,7 @@ impl UpdateProject {
             through: d.clone(),
             how: ProgressUpdate::Scheduled,
             after: d,
+            pickers: Default::default(),
             selected_only: false,
             selection,
             error: None,
@@ -94,7 +97,8 @@ impl UpdateProject {
                 ui.radio_value(&mut self.reschedule, false, "Update work as complete through:");
                 ui.add_enabled_ui(!self.reschedule, |ui| {
                     ui.indent("through", |ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.through).desired_width(110.0).hint_text("YYYY-MM-DD"));
+                        let picker = self.pickers.entry("through").or_default();
+                        crate::widgets::date_picker::date_field(ui, ui.id().with("through"), &mut self.through, picker, 110.0);
                         ui.radio_value(&mut self.how, ProgressUpdate::Scheduled, "Set 0% – 100% complete (as scheduled)");
                         ui.radio_value(&mut self.how, ProgressUpdate::ZeroOrHundred, "Set 0% or 100% complete only");
                     });
@@ -103,7 +107,8 @@ impl UpdateProject {
                 ui.radio_value(&mut self.reschedule, true, "Reschedule uncompleted work to start after:");
                 ui.add_enabled_ui(self.reschedule, |ui| {
                     ui.indent("after", |ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.after).desired_width(110.0).hint_text("YYYY-MM-DD"));
+                        let picker = self.pickers.entry("after").or_default();
+                        crate::widgets::date_picker::date_field(ui, ui.id().with("after"), &mut self.after, picker, 110.0);
                         ui.label(
                             RichText::new("Tasks in progress are split; tasks not started get a Start No Earlier Than date.")
                                 .small()

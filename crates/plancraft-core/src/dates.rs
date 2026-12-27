@@ -627,4 +627,25 @@ mod typed_dates {
             assert_eq!(start(bad), None, "{bad:?}");
         }
     }
+
+    /// Issue #79: the words "today" and "now" are dates too (start or finish of the working day
+    /// for "today"; the current minute for "now").
+    #[test]
+    fn today_and_now_are_dates() {
+        let p = Project::new("P", super::ymd(2026, 10, 19).unwrap());
+        let wc = crate::calendar::WorkCal::single(p.base_calendar());
+        let today = super::today();
+        assert_eq!(p.parse_datetime("today", false), Some(wc.day_start(today)));
+        assert_eq!(p.parse_datetime("Today", true), Some(wc.day_finish(today)));
+        assert_eq!(p.parse_datetime("  TODAY  ", false), Some(wc.day_start(today)));
+        let now = p.parse_datetime("now", false).expect("now parses");
+        let minute = super::now_minute();
+        // The call and the check can straddle a minute boundary; allow the minute either side.
+        let diff = super::DateTimeExt::signed_duration_since(now, minute).as_secs().abs();
+        assert!(diff <= 60, "{now} vs {minute}");
+        assert_eq!(p.parse_datetime("now", true), Some(now));
+        for bad in ["tomorrow", "todayy", "nowhere", "todays"] {
+            assert_eq!(p.parse_datetime(bad, false), None, "{bad:?}");
+        }
+    }
 }
