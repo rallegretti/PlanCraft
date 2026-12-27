@@ -83,7 +83,7 @@ pub fn painted(ui: &mut Ui, text: &str, clicks: &mut Vec<String>) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         for span in spans(text) {
-            if links::find(&span.text).first().is_some_and(|l| l.scheme.is_some() || l.scheme.is_none()) {
+            if !links::find(&span.text).is_empty() {
                 let resp =
                     ui.add(egui::Label::new(egui::RichText::new(&span.text).color(theme::pal().ACCENT).underline()).sense(Sense::click()));
                 if resp.clicked() {
