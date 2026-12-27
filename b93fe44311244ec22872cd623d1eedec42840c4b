@@ -1,0 +1,31 @@
+Issue #86 — design note
+
+PROBLEM (filed in Chinese): first-run warnings scare new users — Windows SmartScreen
+('More info > Run anyway') and Linux AppImage FUSE — and the explanation was buried after
+the install steps.
+
+DECISION: docs-only, no app code.
+Reasoning: the ask was 'download page or at startup'. A startup popup inside the app cannot
+reach the people who never get the app running (both warnings happen before or at first start,
+outside our control: SmartScreen fires before our code runs; FUSE fires in the AppImage runtime
+before AppRun). The reachable places we own are: the README download section (the de-facto
+download page for GitHub releases), the README-Windows.txt inside the zip (read exactly when
+the scare happens), and the per-release notes (BUILDING.md now reminds the maintainer to
+carry both warnings in every release note).
+
+WHAT CHANGED
+- README.md: a plain-language box at the top of Download: SmartScreen is not a report of a
+  problem; FUSE missing is not a broken download (install libfuse2 or
+  --appimage-extract-and-run). The Windows and Linux step lists now point back to the box.
+- xtask windows.rs: README-Windows.txt gains a dedicated 'About the Windows protected your
+  PC box' section that says what it is, exactly how to click through, that it returns only with
+  a new version, and why (unsigned build).
+- xtask linux.rs: APPRUN comment only. An APPRUN fallback for FUSE was considered and REJECTED:
+  the AppImage runtime fails to mount before AppRun ever executes, so the fallback could never
+  fire for that case and would misfire on other startup failures. The runtime's own message
+  plus the README text cover it.
+- docs/BUILDING.md: the packaging notes now tie SmartScreen/FUSE wording to the release notes
+  (so each release's download page carries the heads-up).
+
+Checked: cargo fmt, xtask ci (nothing in Rust changed except a string constant and a comment).
+Reply to the reporter (Chinese) should note the README box and the zip's README-Windows.txt.
