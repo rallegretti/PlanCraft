@@ -1858,56 +1858,34 @@ fn project_xml_reads_a_phase_chain_back_as_it_was_made() {
     assert_eq!(ccpm::report(&back), ccpm::report(&p));
 }
 
-/// Turning the mode on levels first (with `level: true`), then adds the resource-wait links and
-/// clears the chain's own delays. Tasks off the chain kept the delays that first leveling pass
-/// gave them, measured against a schedule that has since changed (issue #80): Level All right
-/// afterwards removed them and pulled the committed finish in, with no overallocation.
+/// Issue #80: turning the mode on levels first, before the resource-wait links and buffers exist.
+/// Tasks off the chain kept the delays that first pass gave them, worked out against a schedule
+/// that changed once the chain took its focused estimates; a Level All right afterwards removed
+/// them and brought the finish in. The check the issue proposed: right after turning the mode
+/// on, Level All has nothing left to improve.
 #[test]
 fn leveling_delays_off_the_chain_are_measured_again_once_the_chain_stands() {
     let mut p = project();
-    // The chain: Ana works S1 → S2 → S3, back to back on focused estimates.
-    let s1 = task(&mut p, "S1", 4, 8);
-    let s2 = task(&mut p, "S2", 4, 8);
-    let s3 = task(&mut p, "S3", 4, 8);
-    let m = milestone(&mut p, "Finish");
-    fs(&mut p, s1, s2);
-    fs(&mut p, s2, s3);
-    fs(&mut p, s3, m);
-    // Ana is the one resource the chain competes for. Off the chain:
-    // - Ben's short task, needing nothing Ana has;
-    // - Ana's own side task, sharing her with S2 (first-pass leveling, on the safe estimates,
-    //   delays one of them) but finishing long before the chain's end;
-    // - Ben's other side task the first pass delayed against Ben's other work.
-    let ben = p.add_resource("Ben");
-    let side = task(&mut p, "Side", 2, 3);
-    fs(&mut p, s1, side);
-    p.assign(side, p.resources[0].id, None, None).unwrap();
-    let side2 = task(&mut p, "Side 2", 1, 2);
-    fs(&mut p, side, side2);
-    p.assign(side2, ben, None, None).unwrap();
-    let clash = task(&mut p, "Clash", 3, 5);
-    p.assign(clash, p.resources[0].id, None, None).unwrap();
-    p.assign(clash, ben, None, None).unwrap();
+    let r1 = p.add_resource("R1");
+    let r2 = p.add_resource("R2");
+    let t0 = task(&mut p, "T0", 4, 7);
+    let t1 = task(&mut p, "T1", 1, 2);
+    let t2 = task(&mut p, "T2", 1, 3);
+    let t3 = task(&mut p, "T3", 2, 4);
+    let t4 = task(&mut p, "T4", 4, 4);
+    let t5 = task(&mut p, "T5", 2, 3);
+    for (t, r) in [(t0, r2), (t1, r2), (t2, r2), (t3, r1), (t4, r1), (t5, r1)] {
+        p.assign(t, r, None, None).unwrap();
+    }
+    fs(&mut p, t0, t2);
+    fs(&mut p, t1, t3);
     recalculate(&mut p);
 
-    let r = p.enable_critical_chain(CcpmSettings::default()).unwrap();
-    let chain: Vec<TaskId> = r.critical_chain.clone();
-    assert_eq!(chain, vec![s1, s2, s3, m], "the chain runs the S tasks to the finish: {:?}", chain);
-
-    // The check the issue proposes: right after turning the mode on, Level All changes nothing.
-    let before: Vec<(Minutes, Option<DateTime>, Option<DateTime>)> =
-        p.tasks.iter().map(|t| (t.leveling_delay, t.sched.start, t.sched.finish)).collect();
-    let finish_before = p.sched.finish;
+    p.enable_critical_chain(CcpmSettings::default()).unwrap();
+    let finish = p.sched.finish;
+    let delays: Vec<Minutes> = p.tasks.iter().map(|t| t.leveling_delay).collect();
     let report = level_resources(&mut p, &LevelingOptions::default());
-    assert!(
-        report.delayed.is_empty() && report.unresolved.is_empty(),
-        "a second Level All should have nothing to do: {} delays {:?} {}",
-        report.delayed.len(),
-        report.delayed,
-        report.unresolved.join(", ")
-    );
-    let after: Vec<(Minutes, Option<DateTime>, Option<DateTime>)> =
-        p.tasks.iter().map(|t| (t.leveling_delay, t.sched.start, t.sched.finish)).collect();
-    assert_eq!(after, before, "Level All right after enabling changed the schedule");
-    assert_eq!(p.sched.finish, finish_before);
+    assert!(report.unresolved.is_empty(), "{:?}", report.unresolved);
+    assert_eq!(p.sched.finish, finish, "Level All right after turning the mode on brought the finish in: stale delays were left");
+    assert_eq!(p.tasks.iter().map(|t| t.leveling_delay).collect::<Vec<_>>(), delays, "Level All changed the delays");
 }

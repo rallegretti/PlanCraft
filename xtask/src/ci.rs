@@ -31,22 +31,30 @@ fn num_cpus() -> usize {
 pub fn ci() -> Result<()> {
     let root = util::root();
     let threads = test_threads();
+    let jobs = std::env::var("PLANCRAFT_CI_JOBS").ok().filter(|v| !v.trim().is_empty()).map(|v| format!("-j{}", v.trim()));
     let cargo = || {
         let mut c = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
         c.current_dir(&root);
-        if let Some(jobs) = std::env::var("PLANCRAFT_CI_JOBS").ok().filter(|v| !v.is_empty()) {
-            c.arg(format!("-j{jobs}"));
+        c
+    };
+    // A cargo command that compiles: `-j` goes after the subcommand (`cargo test -j4`), and only
+    // to the commands that build (`cargo fmt` and `cargo deny` refuse it).
+    let building = |sub: &str| {
+        let mut c = cargo();
+        c.arg(sub);
+        if let Some(j) = &jobs {
+            c.arg(j);
         }
         c
     };
     step("format (cargo fmt --check)");
     run(cargo().args(["fmt", "--all", "--", "--check"]))?;
     step("clippy, warnings denied");
-    run(cargo().args(["clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"]))?;
+    run(building("clippy").args(["--workspace", "--all-targets", "--locked", "--", "-D", "warnings"]))?;
     step(format!("tests (bounded: {threads} threads per test binary)"));
-    run(cargo().args(["test", "--workspace", "--locked", "--", "--test-threads", &threads.to_string()]))?;
+    run(building("test").args(["--workspace", "--locked", "--", "--test-threads", &threads.to_string()]))?;
     step("scheduler speed gate (release)");
-    run(cargo().args(["test", "--release", "--locked", "-p", "plancraft-core", "--test", "speed", "--", "--test-threads", "1"]))?;
+    run(building("test").args(["--release", "--locked", "-p", "plancraft-core", "--test", "speed", "--", "--test-threads", "1"]))?;
     step("cargo deny");
     if Command::new("cargo-deny").arg("--version").output().is_err() {
         bail!("cargo-deny is not installed; install it with: cargo install --locked cargo-deny");
