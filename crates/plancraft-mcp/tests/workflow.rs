@@ -1586,3 +1586,85 @@ fn agents_plan_in_critical_chain_mode() {
     assert_eq!(again["was_on"], false);
     assert_eq!(c.call("get_history", json!({}))["undo_steps"].as_u64().unwrap(), steps, "no empty step");
 }
+
+/// `open_server_plan`: an agent opens a plan from a PlanCraft Server as the account the window
+/// is signed in as there. The window (the app) opens it; here the test plays the window, driving
+/// the workspace the way `App::start_agent_opens` and `App::poll_agent_opens` do.
+#[test]
+fn an_agent_opens_a_plan_from_a_server_the_window_is_signed_in_to() {
+    let ws = plancraft_core::workspace::Workspace::default().shared();
+    {
+        // Not signed in to the server: the tool refuses and queues nothing.
+        let c = Client::over(std::sync::Arc::clone(&ws));
+        let e = c.call_err("open_server_plan", json!({ "server": "office-pc:47340", "plan": "Alpha.plancraft" }));
+        assert!(e.contains("not signed in"), "{e}");
+        assert!(ws.lock().unwrap().agent_open("office-pc:47340", "Alpha.plancraft").is_none());
+    }
+    {
+        // Junk arguments are refused, not queued.
+        let c = Client::over(std::sync::Arc::clone(&ws));
+        assert!(c.call_err("open_server_plan", json!({ "server": "office-pc", "plan": "no-extension" })).contains("'plan'"));
+        assert!(c.call_err("open_server_plan", json!({ "server": "a b", "plan": "P.plancraft" })).contains("'server'"));
+        assert!(c.call_err("open_server_plan", json!({ "server": "", "plan": "P.plancraft" })).contains("'server'"));
+    }
+
+    // The window signs in (a plan from that server is open) — as the app keeps the list.
+    let plan = {
+        let mut plan = plancraft_core::sample::demo_project(plancraft_core::dates::ymd(2026, 10, 19).unwrap());
+        plancraft_core::schedule::recalculate(&mut plan);
+        plan
+    };
+    let handle = {
+        let mut w = ws.lock().unwrap();
+        let h = w.add_shared_from(plan, "Alpha.plancraft", "office-pc:47340");
+        w.set_signed_in([("office-pc:47340".to_string(), "ana".to_string())]);
+        h
+    };
+    let c = Client::over(std::sync::Arc::clone(&ws));
+
+    // A plan already open is answered at once.
+    let r = c.call("open_server_plan", json!({ "server": "office-pc", "plan": "Alpha.plancraft" }));
+    assert_eq!((r["status"].as_str(), r["document"].as_u64()), (Some("open"), Some(handle)), "{r}");
+
+    // Another plan on the same server is asked for: the tool queues it for the window.
+    let r = c.call("open_server_plan", json!({ "server": "office-pc:47340", "plan": "Beta.plancraft" }));
+    assert_eq!(r["status"], "opening", "{r}");
+    assert_eq!(r["signed_in"][0]["server"], "office-pc:47340");
+    {
+        // The window takes the request, opens the plan (here: directly), and settles it.
+        let mut w = ws.lock().unwrap();
+        let taken = w.take_agent_opens();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].plan, "Beta.plancraft");
+        let plan = plancraft_core::sample::demo_project(plancraft_core::dates::ymd(2026, 10, 19).unwrap());
+        let h = w.add_shared_from(plan, "Beta.plancraft", "office-pc:47340");
+        w.settle_agent_open("office-pc:47340", "Beta.plancraft", plancraft_core::workspace::OpenStatus::Opened(h));
+    }
+    // The agent hears how it went, and the plan is there.
+    let r = c.call("open_server_plan", json!({ "server": "office-pc:47340", "plan": "Beta.plancraft" }));
+    assert_eq!(r["status"], "open", "{r}");
+    let docs = c.call("list_documents", json!({}));
+    let names: Vec<&str> = docs["documents"].as_array().unwrap().iter().map(|d| d["shared"]["plan"].as_str().unwrap_or_default()).collect();
+    assert!(names.contains(&"Beta.plancraft"), "{docs}");
+    // list_documents says a shared plan is shared, with its server.
+    let shared = docs["documents"].as_array().unwrap().iter().find(|d| d["shared"].is_object()).unwrap();
+    assert_eq!(shared["shared"]["server"], "office-pc:47340", "{shared}");
+
+    // A refusal the window writes (the plan is not there) reaches the agent once.
+    {
+        let mut w = ws.lock().unwrap();
+        let _ = w.request_agent_open("office-pc:47340", "Gamma.plancraft").unwrap();
+    }
+    {
+        let mut w = ws.lock().unwrap();
+        let _ = w.take_agent_opens();
+        w.settle_agent_open(
+            "office-pc:47340",
+            "Gamma.plancraft",
+            plancraft_core::workspace::OpenStatus::Refused("no plan named Gamma.plancraft".into()),
+        );
+    }
+    let r = c.call("open_server_plan", json!({ "server": "office-pc:47340", "plan": "Gamma.plancraft" }));
+    assert_eq!(r["status"], "refused", "{r}");
+    assert!(r["why"].as_str().unwrap().contains("Gamma"), "{r}");
+}

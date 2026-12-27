@@ -92,7 +92,7 @@ pub fn source_str(s: ChangeSource) -> &'static str {
 
 /// Short document descriptor.
 pub fn document_brief(doc: &Document, active: bool) -> Value {
-    json!({
+    let mut v = json!({
         "handle": doc.handle,
         "name": doc.project.name,
         "title": doc.title(),
@@ -106,7 +106,15 @@ pub fn document_brief(doc: &Document, active: bool) -> Value {
         "resources": doc.project.resources.len(),
         "start": fmt_dt(doc.project.sched.start.or(Some(doc.project.start))),
         "finish": fmt_dt(doc.project.sched.finish),
-    })
+    });
+    if let Some(s) = &doc.shared {
+        let mut shared = json!({ "server": s.server, "plan": s.name, "read_only": s.read_only.is_some() });
+        if let Some(why) = &s.read_only {
+            crate::args::set(&mut shared, "why", json!(why));
+        }
+        crate::args::set(&mut v, "shared", shared);
+    }
+    v
 }
 
 pub fn dur(p: &Project, m: Minutes) -> String {

@@ -7,6 +7,7 @@
 //! every edit handed on, so a plan worked out before the person's latest edit never hides it.
 
 use std::collections::HashMap;
+use std::sync::mpsc::Receiver;
 
 use plancraft_core::ids::TaskId;
 use plancraft_core::model::Project;
@@ -20,6 +21,14 @@ pub struct DroppedWork {
     pub lines: Vec<String>,
     /// The person's plan just before it was dropped, to open as a plan of its own.
     pub before: Box<Project>,
+}
+
+/// A plan an agent asked to open from a server (the `open_server_plan` tool), being opened on
+/// its own thread with the sign-in of a plan open from that server.
+pub struct AgentOpening {
+    pub server: String,
+    pub plan: String,
+    pub done: Receiver<crate::dialogs::server::Done>,
 }
 
 /// One plan opened from a server.
@@ -124,6 +133,15 @@ impl Remotes {
     pub fn sync(&mut self, ws: &mut Workspace) -> Vec<String> {
         let mut notices = Vec::new();
         self.map.retain(|h, _| ws.index_of(*h).is_some());
+        // What an agent may open a plan from: the servers this window is signed in to (the
+        // account names for messages; no password or key).
+        let signed: Vec<(String, String)> = self
+            .map
+            .values()
+            .filter(|r| !matches!(r.status.state, State::SignedOut(_)))
+            .map(|r| (r.server.clone(), r.user.clone()))
+            .collect();
+        ws.set_signed_in(signed);
         for (handle, r) in &mut self.map {
             let Some(doc) = ws.index_of(*handle).and_then(|i| ws.docs.get_mut(i)) else { continue };
             for event in r.link.events() {
@@ -165,6 +183,16 @@ impl Remotes {
             doc.dirty = r.unconfirmed() || r.dropped.is_some();
         }
         notices
+    }
+
+    /// The sign-in to use to open another plan from the server at `address` (the account of a
+    /// plan open from there, its key pinned and its password in memory): for an agent's request,
+    /// which never carries one. `None` when no plan from there is open here.
+    pub fn account_for(&self, address: &str) -> Option<plancraft_server::link::Account> {
+        self.map
+            .values()
+            .find(|r| crate::settings::same_address(&r.server, address) && !matches!(r.status.state, State::SignedOut(_)))
+            .map(|r| r.link.account())
     }
 
     /// The password `user` signs in to `server` with from now on (they changed it), for the
