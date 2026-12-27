@@ -90,9 +90,9 @@ All optional. With Compose, put them in a file named `.env` next to `compose.yam
 | `ADMIN_USER` | `PLANCRAFT_ADMIN_USER` | `admin` | First admin's name. **Very first start only.** |
 | `ADMIN_PASSWORD` | `PLANCRAFT_ADMIN_PASSWORD` | none | First admin's password, 8 or more characters. **Very first start only**; changing it later does nothing. |
 | (see below) | `PLANCRAFT_ADMIN_PASSWORD_FILE` | none | Path inside the container of a file holding that password. Preferred; wins if both are set. |
+| `SERVER_PORT` | `-p ____:47340` | `47340` | Port for PlanCraft on this machine. |
 
 With no password given and no users yet, the container prints how to add an admin and exits. In Compose, to read the password from a file instead of `.env`, mount it and set `PLANCRAFT_ADMIN_PASSWORD_FILE` under `environment`.
-| `SERVER_PORT` | `-p ____:47340` | `47340` | Port for PlanCraft on this machine. |
 
 ## Users
 
@@ -125,8 +125,9 @@ From PlanCraft (versions after v0.11.1), an editor puts a plan on the server wit
 
 - **Command line:** this writes the file as the server's own user, so it can save to it:
   ```
-  docker exec -i plancraft sh -c 'cat > "/plans/My Plan.plancraft"' < "My Plan.plancraft"
+  docker exec -i plancraft sh -c 'cat > /plans/.incoming && mv -n /plans/.incoming "/plans/My Plan.plancraft"' < "My Plan.plancraft"
   ```
+  The copy goes to a hidden temporary name first, so nobody can open a half-copied plan. `mv -n` never overwrites: if a plan with that name is already on the server, it stays as it is and the new copy is left as `/plans/.incoming`. Use another name then.
 
 After adding a plan, close your own copy and work from the server's. There's no Save for server plans: every change is written to a journal on disk the moment it's made and into the plan file within a minute, and everyone with the plan open sees it live.
 
@@ -146,7 +147,9 @@ With `docker run`: pull the new version, stop the old container, remove it and r
 docker pull ghcr.io/rallegretti/plancraft-server:NEW-VERSION
 docker stop plancraft
 docker rm plancraft
-``` Your data is in the volumes and stays.
+```
+
+Your data is in the volumes and stays.
 
 ## Key fingerprint
 
@@ -178,14 +181,14 @@ To keep the data in folders you choose, replace each volume with a folder path (
 
 ## Security notes
 
-- Keep 47340 off the internet: don't forward them on your router. For access from outside, use a VPN such as Tailscale.
+- Keep 47340 off the internet: don't forward it on your router. For access from outside, use a VPN such as Tailscale.
 - There is no default password. Remove `ADMIN_PASSWORD` from `.env` after the first start; it does nothing then.
 
 ## Troubleshooting
 
 | Symptom | Cause and fix |
 |---|---|
-| `port is already allocated` | Something else uses the port . Change `SERVER_PORT`. |
+| `port is already allocated` | Something else uses the port. Change `SERVER_PORT`. |
 | `Nobody can sign in yet` in `docker logs plancraft` | The config volume has no users and no first-admin password was given, so the container exited. Add an admin with `docker run --rm -it -v plancraft-config:/config ghcr.io/rallegretti/plancraft-server:v0.11.1 user add NAME --role admin --config /config` (your version in place of `v0.11.1`), then start the container again. |
 | `Permission denied` in a log | Folders instead of volumes: `chown -R 1000:1000` them, and add `:z` (lowercase) on SELinux systems. |
 | Portainer re-pull fails | You built the image yourself (`plancraft-server:local`); re-pull only works for the ghcr.io images. |
