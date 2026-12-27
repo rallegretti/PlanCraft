@@ -1,0 +1,56 @@
+Issue #84 — design note
+
+PROBLEM
+Tasks and resources can carry no links. The issue asks for hyperlinks and files attached to
+tasks, clickable from the task.
+
+DECISIONS (owner, 2026-12-27)
+1. STORAGE: MSPDI-compatible fields. Task and Resource each gain `hyperlink` (display text) and
+   `hyperlink_address` (the URL or path). MSPDI round-trips them (`<Hyperlink>`,
+   `<HyperlinkAddress>`, `<HyperlinkSubAddress>`); save_back lists them as owned elements so
+   writing back keeps them; they sync for free (the engine diffs whole-project JSON field-level).
+   No separate link objects, no new collections: two strings per record, sanitized like notes
+   (MAX_NOTES_CHARS), so limits and hostile-input sweeps already cover them.
+   This is what MS Project's own single per-item hyperlink is; a link LIST would mean a new
+   collection to sync, patch, round-trip and limit, for data that also lives fine in notes.
+2. FREE INLINE LINKS: anything that renders as text also linkifies. A shared `link::find`
+   recognises a URL by scheme (http/https/ftp/mailto) or by shape (a host with a known public
+   suffix — .com/.net/.org/.edu/.gov/.mil/.us and friends, plus the long tail via the embedded
+   suffix list the crates already ship? — no: keep it to the short list plus two-letter TLDs
+   like .io/.co/.ai, which covers real usage without a dependency). Detection is host-side only
+   (rendering); storage stays exactly the text the user typed, in notes, names, descriptions or
+   the address field: no structuring, no limits beyond the field's own.
+3. OPENING: the app opens a clicked link with the OS handler (xdg-open / start / open, the same
+   `run` pattern printing.rs already uses, never blocking, errors as toasts). Only scheme
+   http/https/ftp/mailto is ever passed to the opener (never file://, never a bare path), so a
+   note cannot launch something outside the browser/mail handler.
+
+WHERE TEXT RENDERS (linkified)
+- Grid cells: task Notes column + any text cell, via a rich-text pass in the grid's cell
+  painter (the notes tooltip too).
+- Task Information / Resource Information / Project Information notes fields (TextEdit, and the
+  read-only rendering beside them), the Hyperlink fields themselves.
+- Board card notes, find/replace result lists — anywhere text is painted, the same helper.
+
+MCP
+- create_task/update_task/create_resource/update_resource take `hyperlink` and
+  `hyperlink_address`; views report them. Values are strings (already limit-checked by the
+  schema validation).
+
+TESTS
+- core: link::find unit tests (schemes, hosts, trailing punctuation, no false positives on
+  "e.g." or "3.14", bounds: a 1,000,000-char string with no link is fast).
+- mspdi: round trip of both fields; save_back keeps a foreign file's HyperlinkSubAddress.
+- hostile: the new fields are clamped like notes (existing Fixer covers any String field they
+  pass through — extend the sanitize calls).
+- app: a UI test that a notes cell containing a URL renders a link label and clicking it would
+  call the opener (the opener itself is behind a trait/fn so the test fakes it); the grid's
+  linkified painting has a unit test on its span splitting.
+- link.rs (new, core): pure functions, `#![deny]`-clean, no panics, no regex crate (hand-rolled
+  scanner, like the rest of the codebase's parsers).
+
+REJECTED
+- The `linkify` and `url` crates: url pulls IDNA/ICU (unicode databases, arguably C-free but
+  heavy); linkify is regex-based. A ~80-line hand scanner matches the project's style and keeps
+  the dependency count at zero.
+- A links list per task (the issue's field-vs-list question): owner chose fields + free text.
