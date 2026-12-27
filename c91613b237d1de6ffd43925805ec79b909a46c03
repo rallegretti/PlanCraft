@@ -1,0 +1,44 @@
+Issue #87 — design note
+
+PROBLEM
+Microsoft Project XML stores money in hundredths (500.00 -> 50000) but rates in whole
+units (50.00/h -> 50). PlanCraft read both as whole units, so FixedCost, baseline Cost,
+CostPerUse, a cost resource's assignment Cost and Cost custom fields came in x100 too
+high; the export wrote them x100 too low, so a PlanCraft round trip hid the bug.
+
+EVIDENCE
+The issue cites MPXJ; I confirmed it independently in MPXJ's source before changing
+anything (reading code for the file format's facts, not copying it):
+  DatatypeConverter.parseCurrency = value/100, printCurrency = value*100 (format "#.####")
+  parseRate / printRate: no factor (rates are whole units)
+  parseCustomFieldCurrency = value/100 (Cost custom fields; the issue missed these)
+  MSPDIReader applies parseCurrency to FixedCost, baseline Cost, CostPerUse, assignment
+  Cost/ActualCost, and parseRate to StandardRate/OvertimeRate.
+Units are NOT affected: MSPDI Units is a fraction (1.0 = 100%) like PlanCraft's, and
+MaxUnits/AvailableUnits (percent in the file) were already handled.
+
+WHAT CHANGED (core only, no deps)
+- codes.rs: money_of (÷100) and money_text (×100, <=4 decimals, 0 for non-finite), with
+  a unit test covering cents, negatives, junk, NaN/inf and the write->read round trip.
+- read.rs: FixedCost, baseline Cost, CostPerUse, assignment Cost and Cost custom fields go
+  through money_of. StandardRate/OvertimeRate keep num_of.
+- write.rs: the same fields go through money_text. save_back.rs and update.rs need no
+  change: both export through write.rs and compare file-vs-export with same_value, so the
+  factor is applied on both sides of the comparison.
+- tests/mspdi.rs: money_amounts_are_read_and_written_in_hundredths reads a hand-written
+  file in Project's own unit (the issue's table, total 1,175), asserts the plan's values,
+  asserts the export contains hundredths for amounts and whole units for the rate, and
+  that the export reads back unchanged to the cent. The file is NOT written by PlanCraft,
+  so a round trip cannot hide a wrong factor (the issue's point).
+
+DECISION: no import note on legacy files
+Files exported by PlanCraft <= 0.11.1 hold whole units and now read x100 too low. There
+is no marker in the file that says PlanCraft wrote it (SaveVersion 12 and the rest are
+what Project writes too). A note on 'this file has money amounts' would fire on every
+real Project file, which is noise and would break the 'nothing is lost reading our own
+export' tests. The exposure is small (only people who exported from PlanCraft and
+re-import), so: correct behaviour always, and the caveat goes in the commit message,
+the issue reply and the release notes.
+
+CHECKS
+cargo xtask ci clean (fmt, clippy -D warnings, 1120 tests, release speed gate, cargo deny).
