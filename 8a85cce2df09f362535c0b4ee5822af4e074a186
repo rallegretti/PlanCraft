@@ -1,0 +1,53 @@
+Issue #85 (leftovers) — design note
+
+PROBLEM / WHAT WAS ALREADY DONE
+The main acceptance tests of #85 were already satisfied by the Phase 3-5 shared-editing work
+(verified before writing code):
+- A saves, B sees it live: Remotes::sync applies Event::Plan to every open document each frame.
+- A changes task 5, B changes task 9: field-level patches, one host orders them, conflicts are
+  reported (Dropped work), never merged silently.
+- B saves a stale version: the server writes the journal before anyone hears of it and never
+  overwrites a plan file changed outside it; an unconfirmed save is not 'saved'.
+- Viewer saves are refused: shared.read_only.
+- Id blocks are per-replica leases (intended design, not a bug).
+App tests cover these: edits_go_both_ways..., undo_keeps_other_peoples_changes...,
+a_viewer_cannot_change_the_plan, work_the_server_dropped_is_kept_when_the_plan_closes.
+
+WHAT WAS MISSING: the MCP opened plans by file path only (the issue's 'Related' paragraph).
+
+DESIGN (implemented)
+MCP tool open_server_plan(server, plan), taking no account, password or fingerprint:
+- Core Workspace gains an inbox (agent_opens) plus the list of servers this window is signed
+  in to (signed_in: address+account, no secrets; the app mirrors it each frame in Remotes::sync).
+- request_agent_open validates (bounded, ASCII-graphic address, plan name with .plancraft,
+  no path parts), answers at once when the plan is already open (Shared::is_on, address matched
+  case-insensitively with or without the port; Shared now remembers its server), refuses at
+  once when the window is not signed in there, queues one request per server+plan (bounded 16).
+- The tool cannot block on the UI thread: it queues and answers 'opening'; asked again it
+  reads the settled outcome (reading a finished request ends it).
+- The app (owner of Remotes/Links) drains take_agent_opens each frame, opens on its own thread
+  (guard::catch, WrongKey/Failed handled like the dialog), reusing the sign-in: Link now keeps
+  an Arc<Mutex<Account>> (account()), shared with its session so a password change still
+  reaches the reconnects. add_remote gained the handle return; add_shared_from stores the
+  server on Shared.
+- document_brief (MCP) reports 'shared' {server, plan, read_only}.
+
+SECURITY DECISIONS
+- Passwords stay in the app process only (settings never store them). The tool arguments carry
+  no secrets; the app supplies the sign-in from an open plan's link.
+- Opt-in preserved: nothing connects unless a human already signed in to that server here; the
+  standalone plancraft-mcp binary has an empty signed_in list, so the tool always refuses there.
+- Tool is refused without file access (sealed workspaces stay sealed).
+- Address matching is lenient on case/port only; plan names are validated like the server does.
+
+TESTS
+- core: agent_open_requests_are_validated_and_settled (junk, bounds, dedup, take/settle/read
+  lifecycle), a_shared_plan_knows_its_server (same plan name on two servers).
+- mcp: an_agent_opens_a_plan_from_a_server_the_window_is_signed_in_to (refusals, queueing,
+  settled outcomes, list_documents showing shared); the garbage sweep covers the new tool
+  automatically (every tool x every argument x junk).
+- app: an_agent_opens_a_plan_from_the_signed_in_server (real server, real sign-in reuse, plan
+  opens with its own link, refusal for a missing plan).
+
+cargo xtask ci clean. Not implemented: a separate status tool (the same call reports status);
+cross-window reload nudges (already covered by live merge); id-lease explanation (by design).
