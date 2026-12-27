@@ -1,0 +1,45 @@
+Issue #79 — design note
+
+PROBLEM
+Every date control in the app is a plain text field. The issue asks for real date/time pickers
+(and mentions semantic words like "today"/"now").
+
+DECISION: a small calendar popup beside the existing text field, everywhere a date is edited.
+- Text entry stays (power users, MCP parity, and the issue's own semantic-words ask is a text
+  concern, not a picker one). The picker is an addition, never a replacement.
+- One reusable widget in the app (widgets/date_picker.rs), pure egui drawing, no new dependency:
+  egui 0.36 has no built-in picker, and a third-party one would pull in another UI style.
+- jiff civil dates only, through plancraft_core::dates (add_months/add_days, weekday_index).
+  No chrono, no time zones, no date arithmetic that can panic.
+- theme::pal() colours only (light and dark).
+- The popup is an egui::Area in the Foreground order, like the grid's Choice popup, so it floats
+  over the grid/dialog instead of pushing the layout around.
+
+WHERE IT APPLIES
+- Grid cells: a new Editor::Date variant (text editor + a small calendar button at the cell's
+  right edge). Start, Finish, Actual Start/Finish, Resume, Constraint date, Deadline get it.
+- Dialogs: a date_field() helper used by Task Information (start/finish/actual/constraint/
+  deadline), Project Information (start, status date), Recurring (start), Update from Project
+  XML (through/after).
+
+BEHAVIOUR
+- Month grid, Monday first (matches the app's week start), previous/next month buttons, a
+  month/year label that is itself a button to jump back to today, and a Today button.
+- Clicking a day writes the date into the field in the field's own format (YYYY-MM-DD) and
+  closes the popup; the field's normal commit path then applies it (no separate mutation path,
+  so ops/Document::edit, undo and limits are untouched).
+- Days outside the month are shown dimmed and are clickable too (they move the month).
+- Escape or a click elsewhere closes without changing anything; the text field keeps focus
+  behaviour as before (Enter commits, Tab moves on).
+- The button is a drawn triangle/calendar glyph, not an emoji (many emoji glyphs are missing
+  from the default fonts).
+- Semantic words: "today"/"now" are accepted by the existing parse path? (checked: ops.rs
+- Added in core (ops.rs parse_datetime) so the grid, dialogs and MCP all
+  accept them. "today" = the working day's start (or finish for a finish field),
+  "now" = the current minute.
+
+TESTS
+- Core: parse_datetime accepts today/now (start vs finish), still rejects junk.
+- App: the month grid's day layout (first weekday, days in month, leap February, year bounds),
+  and a UI test that opens the picker on a grid cell and on Task Information and picks a day.
+- Visual check with PLANCRAFT_SCREENSHOT.
