@@ -1156,6 +1156,16 @@ impl Project {
         }
         recalculate(self);
 
+        // The first leveling pass ran before these links and buffers existed, so tasks off the
+        // chain keep delays worked out against a schedule that has since changed: some are stale
+        // now (the chain's focused estimates freed the resources they were waiting for). Level
+        // once more with the chain held where it is, so only a real contention off the chain
+        // stays — measured against the plan as it now stands (issue #80).
+        if settings.level {
+            let opts = LevelingOptions { hold: chain.clone(), ..LevelingOptions::default() };
+            let _ = level_resources(self, &opts);
+        }
+
         // 4. Buffers on the critical chain: one before each milestone on it (when asked for),
         //    each holding the safety since the one before, and the project buffer.
         let sized = |p: &Project, index: &HashMap<TaskId, usize>, ids: &[TaskId]| {
