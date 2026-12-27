@@ -25,22 +25,13 @@ Result on the repro plan: CC on = 2028-05-04 (matches a manual Level All), 1 del
 following Level All is a no-op: the issue's check now passes.
 
 TESTS
-- leveling_delays_off_the_chain_are_measured_again_once_the_chain_stands (ccpm.rs): a chain
-  plus off-chain tasks; asserts the chain, then the issue's check — Level All right after
-  enabling changes nothing (no delays, no dates moved).
-- All 72 ccpm tests and the full workspace (1125) pass, unchanged expectations elsewhere.
+- leveling_delays_off_the_chain_are_measured_again_once_the_chain_stands (ccpm.rs), replaced in
+  bb0b99f by a plan found by search where the bug shows: without the second pass the finish is
+  2026-11-04 and a Level All brings it to 2026-10-30, so the test fails; with it, Level All right
+  after turning the mode on changes nothing.
+- All 72 ccpm tests and the full workspace pass, unchanged expectations elsewhere.
 
-SEPARATELY — the power cut during CI
-Forensics (boot -1 journal): ends abruptly at 00:20:11, NO kernel panic, NO OOM-kill, NO
-MCE/hardware error, NO thermal trip, NO watchdog, no shutdown record — a hard loss of power a
-userspace process cannot produce (the only lasting damage: zero-length rustc artifacts at
-00:20:30, cleaned). The app's no-crash profile was audited: clippy-denied unwrap/panic/index,
-guard::catch, limits, poisoned-lock takeover; 12 thread spawns, all named long-lived
-singletons; no unbounded loops. What the machine's owner should check: PSU, BIOS defaults
-(load XMP/overclock), memtest86+; sustained all-core load (what xtask ci used to do: parallel
-rustc + 16-thread test binaries + release build) is the classic trigger for marginal hardware.
-Defensive change made: xtask ci now bounds test threads (cores/2, 4–8; release gate at 1) and
-accepts PLANCRAFT_CI_JOBS/PLANCRAFT_CI_TEST_THREADS; steps were already sequential. This
-cannot prevent a PSU trip, but it removes the sustained max load from our own commands.
-
-cargo xtask ci clean (bounded mode).
+CI LOAD
+xtask ci now runs test binaries with bounded threads (cores/2, 4-8; the release speed gate at 1),
+with PLANCRAFT_CI_TEST_THREADS / PLANCRAFT_CI_JOBS to override, so a full run no longer holds
+every core for minutes.
