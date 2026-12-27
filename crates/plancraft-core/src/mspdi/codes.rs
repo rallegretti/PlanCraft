@@ -32,6 +32,37 @@ pub fn num_of(s: &str) -> Option<f64> {
     s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+/// A money amount as Microsoft Project stores it: in hundredths of the currency (`50000` is
+/// 500.00). Rates (`StandardRate`, `OvertimeRate`) are whole units and use [`num_of`].
+pub fn money_of(s: &str) -> Option<f64> {
+    num_of(s).map(|v| v / MONEY_SCALE)
+}
+
+/// A money amount in the unit Microsoft Project stores it in (hundredths), with no more than
+/// four decimals (the schema's xsd:decimal as Project writes it).
+pub fn money_text(v: f64) -> String {
+    trim_decimals(v * MONEY_SCALE, 4)
+}
+
+const MONEY_SCALE: f64 = 100.0;
+
+/// `v` with at most `decimals` decimals and no trailing zeros; a non-finite value is 0.
+fn trim_decimals(v: f64, decimals: usize) -> String {
+    if !v.is_finite() {
+        return "0".to_string();
+    }
+    let mut s = format!("{v:.decimals$}");
+    if s.contains('.') {
+        while s.ends_with('0') {
+            s.pop();
+        }
+        if s.ends_with('.') {
+            s.pop();
+        }
+    }
+    if s == "-0" { "0".to_string() } else { s }
+}
+
 /// An xsd:dateTime. A time zone or fraction of a second is dropped (plans keep local times);
 /// a bare date means midnight.
 pub fn datetime_of(s: &str) -> Option<DateTime> {
@@ -443,6 +474,33 @@ pub fn currency_code(symbol: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn money_is_in_hundredths() {
+        assert_eq!(money_of("50000"), Some(500.0));
+        assert_eq!(money_of("7500"), Some(75.0));
+        assert_eq!(money_of("123"), Some(1.23));
+        assert_eq!(money_of("1.5"), Some(0.015));
+        assert_eq!(money_of(" 40000 "), Some(400.0));
+        assert_eq!(money_of("-2500"), Some(-25.0));
+        for bad in ["", "abc", "NaN", "inf", "1e400"] {
+            assert_eq!(money_of(bad), None, "{bad}");
+        }
+        assert_eq!(money_text(500.0), "50000");
+        assert_eq!(money_text(75.0), "7500");
+        assert_eq!(money_text(1.23), "123");
+        assert_eq!(money_text(0.015), "1.5");
+        assert_eq!(money_text(-25.0), "-2500");
+        assert_eq!(money_text(0.0), "0");
+        assert_eq!(money_text(12.345678), "1234.5678", "four decimals at most, as Project writes");
+        assert_eq!(money_text(f64::NAN), "0");
+        assert_eq!(money_text(f64::INFINITY), "0");
+        // What is written reads back as the same amount, to the cent.
+        for v in [0.0, 0.01, 1.0, 1.23, 75.0, 1175.0, 123456.78, -3.5] {
+            let back = money_of(&money_text(v)).unwrap_or(f64::NAN);
+            assert!((back - v).abs() < 1e-9, "{v} -> {back}");
+        }
+    }
 
     #[test]
     fn durations_parse_and_print() {

@@ -88,6 +88,10 @@ fn int(e: &Element, name: &str) -> Option<i64> {
 fn num(e: &Element, name: &str) -> Option<f64> {
     e.text_of(name).and_then(codes::num_of)
 }
+/// A money amount (hundredths in the file, whole units in the plan).
+fn money(e: &Element, name: &str) -> Option<f64> {
+    e.text_of(name).and_then(codes::money_of)
+}
 fn flag(e: &Element, name: &str) -> Option<bool> {
     e.text_of(name).and_then(codes::bool_of)
 }
@@ -770,7 +774,9 @@ fn duration_value(raw: &str) -> Option<Minutes> {
 fn custom_value(kind: CustomFieldKind, raw: &str) -> Option<CustomValue> {
     Some(match kind {
         CustomFieldKind::Text => CustomValue::Text(raw.to_string()),
-        CustomFieldKind::Number | CustomFieldKind::Cost => CustomValue::Number(codes::num_of(raw)?),
+        CustomFieldKind::Number => CustomValue::Number(codes::num_of(raw)?),
+        // A Cost custom field holds money, which the file stores in hundredths.
+        CustomFieldKind::Cost => CustomValue::Number(codes::money_of(raw)?),
         CustomFieldKind::Date => CustomValue::Date(codes::datetime_of(raw)?),
         CustomFieldKind::Duration => {
             CustomValue::Duration(codes::duration_of(raw).or_else(|| codes::num_of(raw).map(|v| v.round() as Minutes))?)
@@ -898,7 +904,8 @@ fn tasks(p: &mut Project, records: &[Element], cals: &Calendars, mut fields: Fie
         task.actual_start = when(t, "ActualStart");
         task.actual_finish = when(t, "ActualFinish");
         task.notes = text(t, "Notes");
-        task.fixed_cost = num(t, "FixedCost").unwrap_or(0.0);
+        // Money amounts are in hundredths in the file (rates are not); see `codes::money_of`.
+        task.fixed_cost = money(t, "FixedCost").unwrap_or(0.0);
         if let Some(delay) = num(t, "LevelingDelay").filter(|d| *d != 0.0) {
             let fmt = int(t, "LevelingDelayFormat").and_then(codes::format_of).unwrap_or(codes::Format {
                 unit: Some(DurationUnit::Days),
@@ -935,7 +942,7 @@ fn tasks(p: &mut Project, records: &[Element], cals: &Calendars, mut fields: Fie
                 finish,
                 duration: span(b, "Duration").unwrap_or(0).max(0),
                 work: span(b, "Work").unwrap_or(0).max(0),
-                cost: num(b, "Cost").unwrap_or(0.0),
+                cost: money(b, "Cost").unwrap_or(0.0),
                 saved: now,
             };
             if n == 0 {
@@ -1113,7 +1120,7 @@ fn resources(p: &mut Project, records: &[Element], cals: &Calendars, notes: &mut
         res.max_units = num(r, "MaxUnits").unwrap_or(1.0);
         res.standard_rate = num(r, "StandardRate").unwrap_or(0.0);
         res.overtime_rate = num(r, "OvertimeRate").unwrap_or(0.0);
-        res.cost_per_use = num(r, "CostPerUse").unwrap_or(0.0);
+        res.cost_per_use = money(r, "CostPerUse").unwrap_or(0.0);
         if let Some(acc) = int(r, "AccrueAt").and_then(codes::accrual_of) {
             res.accrual = acc;
         }
@@ -1201,7 +1208,7 @@ fn assignments(
         if !exact {
             notes.add("work contours PlanCraft does not have were imported as the nearest one");
         }
-        let cost = if kinds.get(&resource) == Some(&ResourceType::Cost) { num(a, "Cost").unwrap_or(0.0) } else { 0.0 };
+        let cost = if kinds.get(&resource) == Some(&ResourceType::Cost) { money(a, "Cost").unwrap_or(0.0) } else { 0.0 };
         p.assignments.push(Assignment {
             id: AssignmentId(id),
             task,

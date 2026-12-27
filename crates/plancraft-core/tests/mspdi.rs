@@ -516,3 +516,81 @@ fn tasks_scheduled_at_other_times_than_the_file_are_noted() {
     let (_, notes) = mspdi::from_xml(&file("\u{202e}", "2026-03-09T08:00:00", "2026-03-10T17:00:00", ""), "x").unwrap();
     assert!(notes[0].contains(": task T2 starts"), "{notes:?}");
 }
+
+/// Money amounts are hundredths in a Project XML file, rates are whole units (issue #87; the
+/// unit is how every reader of the format treats `Cost`, `FixedCost`, `CostPerUse` and the
+/// baseline cost). This file is written the way Project writes, not the way PlanCraft does, so
+/// a round trip cannot hide a wrong factor.
+#[test]
+fn money_amounts_are_read_and_written_in_hundredths() {
+    let xml = r#"<?xml version="1.0"?>
+<Project xmlns="http://schemas.microsoft.com/project">
+  <Name>Costs</Name>
+  <StartDate>2026-03-02T08:00:00</StartDate>
+  <MinutesPerDay>480</MinutesPerDay>
+  <Tasks>
+    <Task><UID>0</UID><ID>0</ID><Name>Costs</Name><OutlineLevel>0</OutlineLevel></Task>
+    <Task><UID>1</UID><ID>1</ID><Name>Fixed cost 500.00</Name><OutlineLevel>1</OutlineLevel><Duration>PT8H0M0S</Duration>
+      <FixedCost>50000</FixedCost><FixedCostAccrual>3</FixedCostAccrual>
+      <Baseline><Number>0</Number><Start>2026-03-02T08:00:00</Start><Finish>2026-03-02T17:00:00</Finish><Duration>PT8H0M0S</Duration><Cost>50000</Cost></Baseline></Task>
+    <Task><UID>2</UID><ID>2</ID><Name>Van, 75.00 per use</Name><OutlineLevel>1</OutlineLevel><Duration>PT8H0M0S</Duration></Task>
+    <Task><UID>3</UID><ID>3</ID><Name>Travel, cost resource 200.00</Name><OutlineLevel>1</OutlineLevel><Duration>PT8H0M0S</Duration></Task>
+    <Task><UID>4</UID><ID>4</ID><Name>Engineer, 8 h at 50.00/h</Name><OutlineLevel>1</OutlineLevel><Duration>PT8H0M0S</Duration>
+      <Baseline><Number>0</Number><Start>2026-03-02T08:00:00</Start><Finish>2026-03-02T17:00:00</Finish><Duration>PT8H0M0S</Duration><Cost>40000</Cost></Baseline></Task>
+    <Task><UID>5</UID><ID>5</ID><Name>Budget field 1250.25</Name><OutlineLevel>1</OutlineLevel><Duration>PT8H0M0S</Duration>
+      <ExtendedAttribute><FieldID>188743786</FieldID><Value>125025</Value></ExtendedAttribute></Task>
+  </Tasks>
+  <Resources>
+    <Resource><UID>1</UID><ID>1</ID><Name>Van</Name><Type>1</Type><MaxUnits>100</MaxUnits><CostPerUse>7500</CostPerUse></Resource>
+    <Resource><UID>2</UID><ID>2</ID><Name>Travel</Name><Type>1</Type><IsCostResource>1</IsCostResource></Resource>
+    <Resource><UID>3</UID><ID>3</ID><Name>Engineer</Name><Type>1</Type><MaxUnits>100</MaxUnits><StandardRate>50</StandardRate><StandardRateFormat>5</StandardRateFormat></Resource>
+  </Resources>
+  <Assignments>
+    <Assignment><UID>1</UID><TaskUID>2</TaskUID><ResourceUID>1</ResourceUID><Units>1</Units><Work>PT8H0M0S</Work></Assignment>
+    <Assignment><UID>2</UID><TaskUID>3</TaskUID><ResourceUID>2</ResourceUID><Units>1</Units><Work>PT0H0M0S</Work><Cost>20000</Cost></Assignment>
+    <Assignment><UID>3</UID><TaskUID>4</TaskUID><ResourceUID>3</ResourceUID><Units>1</Units><Work>PT8H0M0S</Work></Assignment>
+  </Assignments>
+  <ExtendedAttributes>
+    <ExtendedAttribute><FieldID>188743786</FieldID><FieldName>Cost1</FieldName><CFType>3</CFType></ExtendedAttribute>
+  </ExtendedAttributes>
+</Project>"#;
+    let (mut p, notes) = mspdi::from_xml(xml, "x").unwrap();
+    recalculate(&mut p);
+    assert!(notes.is_empty(), "{notes:?}");
+    let task = |name: &str| p.tasks.iter().find(|t| t.name == name).unwrap_or_else(|| panic!("no task {name}"));
+    let cost = |name: &str| task(name).sched.cost;
+
+    assert_eq!(task("Fixed cost 500.00").fixed_cost, 500.0);
+    assert_eq!(task("Fixed cost 500.00").baseline.as_ref().unwrap().cost, 500.0);
+    assert_eq!(p.resource_by_name("Van").unwrap().cost_per_use, 75.0);
+    assert_eq!(cost("Van, 75.00 per use"), 75.0);
+    assert_eq!(cost("Travel, cost resource 200.00"), 200.0, "an assignment's cost, as Project stores it");
+    assert_eq!(p.resource_by_name("Engineer").unwrap().standard_rate, 50.0, "a rate is in whole units");
+    assert_eq!(cost("Engineer, 8 h at 50.00/h"), 400.0);
+    assert_eq!(task("Engineer, 8 h at 50.00/h").baseline.as_ref().unwrap().cost, 400.0);
+    let budget = p.custom_fields.iter().find(|f| f.name == "Cost1").unwrap();
+    assert_eq!(task("Budget field 1250.25").custom.get(&budget.id), Some(&CustomValue::Number(1250.25)));
+    // The issue's total: fixed cost + per use + cost resource + rate-based work.
+    let total =
+        cost("Fixed cost 500.00") + cost("Van, 75.00 per use") + cost("Travel, cost resource 200.00") + cost("Engineer, 8 h at 50.00/h");
+    assert!((total - 1175.0).abs() < 1e-9, "{total}");
+
+    // Written back the way Project reads it: hundredths for amounts, whole units for rates.
+    let (out, _) = mspdi::to_xml(&p);
+    assert!(out.contains("<FixedCost>50000</FixedCost>"), "{out}");
+    assert!(out.contains("<CostPerUse>7500</CostPerUse>"), "{out}");
+    assert!(out.contains("<StandardRate>50</StandardRate>"), "{out}");
+    assert!(out.contains("<Value>125025</Value>"), "{out}");
+    let baseline_costs: Vec<&str> = out.lines().filter(|l| l.contains("<Cost>")).map(str::trim).collect();
+    assert!(baseline_costs.contains(&"<Cost>50000</Cost>") && baseline_costs.contains(&"<Cost>40000</Cost>"), "{baseline_costs:?}");
+    assert!(baseline_costs.contains(&"<Cost>20000</Cost>"), "the cost resource's assignment: {baseline_costs:?}");
+
+    // A PlanCraft export still reads back unchanged, to the cent.
+    let (mut q, in_notes) = mspdi::from_xml(&out, "x").unwrap();
+    recalculate(&mut q);
+    assert!(in_notes.is_empty(), "{in_notes:?}");
+    assert_eq!((q.sched.cost * 100.0).round(), (p.sched.cost * 100.0).round());
+    for (a, b) in p.tasks.iter().zip(&q.tasks) {
+        assert_eq!((a.fixed_cost * 100.0).round(), (b.fixed_cost * 100.0).round(), "{}", a.name);
+    }
+}
