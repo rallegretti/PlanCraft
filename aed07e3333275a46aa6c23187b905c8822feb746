@@ -1,0 +1,46 @@
+Issue #80 — design note
+
+PROBLEM
+enable_critical_chain (level: true) leveled once, BEFORE the resource-wait links and buffers
+existed, then cleared delays only for chain tasks and for feeding tasks turned ALAP. Off-chain
+tasks kept first-pass delays measured against a schedule that had since changed: the chain's
+focused (shorter) estimates freed resources, so delays like Labeling draft 8d / V&V protocols
+15d were stale and pushed the committed finish later. Reproduced on the reporter's own plan
+file: CC on = 2028-05-11, Level All after = 2028-05-04, and the issue's proposed check ('right
+after turning CC on, a Level All should change nothing') failed: it removed 2 of 3 delays.
+
+FIX (as the issue proposed)
+After step 3 (links added, chain delays cleared, chain head held), a second level_resources pass
+with the chain held: new LevelingOptions::hold — held tasks are excluded from 'movable' and so
+are committed first by the existing fixed-tasks loop, exactly like started/manual/constrained
+tasks (the issue asked for 'committed first, the way started tasks already are'). Default
+options keep hold empty, so every other call path (Level All UI, MCP level tool, split.rs,
+sweeps, ms_parity) is byte-for-byte unchanged.
+
+Ordering: the re-level runs before buffers are sized (step 4), so feeding buffers measure room
+against the freed schedule; feeding tasks turned ALAP later still get delay=0 as before.
+
+Result on the repro plan: CC on = 2028-05-04 (matches a manual Level All), 1 delay remains
+('Final model training and tuning' 8d — a real contention, Level All keeps it too), and a
+following Level All is a no-op: the issue's check now passes.
+
+TESTS
+- leveling_delays_off_the_chain_are_measured_again_once_the_chain_stands (ccpm.rs): a chain
+  plus off-chain tasks; asserts the chain, then the issue's check — Level All right after
+  enabling changes nothing (no delays, no dates moved).
+- All 72 ccpm tests and the full workspace (1125) pass, unchanged expectations elsewhere.
+
+SEPARATELY — the power cut during CI
+Forensics (boot -1 journal): ends abruptly at 00:20:11, NO kernel panic, NO OOM-kill, NO
+MCE/hardware error, NO thermal trip, NO watchdog, no shutdown record — a hard loss of power a
+userspace process cannot produce (the only lasting damage: zero-length rustc artifacts at
+00:20:30, cleaned). The app's no-crash profile was audited: clippy-denied unwrap/panic/index,
+guard::catch, limits, poisoned-lock takeover; 12 thread spawns, all named long-lived
+singletons; no unbounded loops. What the machine's owner should check: PSU, BIOS defaults
+(load XMP/overclock), memtest86+; sustained all-core load (what xtask ci used to do: parallel
+rustc + 16-thread test binaries + release build) is the classic trigger for marginal hardware.
+Defensive change made: xtask ci now bounds test threads (cores/2, 4–8; release gate at 1) and
+accepts PLANCRAFT_CI_JOBS/PLANCRAFT_CI_TEST_THREADS; steps were already sequential. This
+cannot prevent a PSU trip, but it removes the sustained max load from our own commands.
+
+cargo xtask ci clean (bounded mode).
