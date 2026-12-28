@@ -11,16 +11,18 @@ use plancraft_core::links;
 
 use crate::theme;
 
-/// A text range that is a link (the offsets are for tests) or plain text.
+/// A text range that is a link or plain text, with its offsets (used by the tests).
+#[cfg(test)]
 pub struct Span {
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     pub start: usize,
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     pub end: usize,
     pub text: String,
 }
 
 /// Splits `text` into link and plain spans, in order (byte offsets on character bounds).
+#[cfg(test)]
 pub fn spans(text: &str) -> Vec<Span> {
     let found = links::find(text);
     if found.is_empty() {
@@ -74,27 +76,32 @@ pub fn open(text: &str) -> Result<(), String> {
 }
 
 /// Paints `text` into `ui`, with its links in the accent colour, underlined, opening on click.
-/// `clicks` collects what was clicked this frame (usually one).
+/// `clicks` collects what was clicked this frame (usually one). The text is scanned once.
 pub fn painted(ui: &mut Ui, text: &str, clicks: &mut Vec<String>) {
-    if links::find(text).is_empty() {
+    let found = links::find(text);
+    if found.is_empty() {
         ui.label(text);
         return;
     }
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        for span in spans(text) {
-            if !links::find(&span.text).is_empty() {
-                let resp =
-                    ui.add(egui::Label::new(egui::RichText::new(&span.text).color(theme::pal().ACCENT).underline()).sense(Sense::click()));
-                if resp.clicked() {
-                    clicks.push(span.text.clone());
-                }
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-            } else {
-                ui.label(&span.text);
+        let mut at = 0usize;
+        for l in &found {
+            if l.start > at {
+                ui.label(text.get(at..l.start).unwrap_or_default());
             }
+            let piece = l.text(text);
+            let resp = ui.add(egui::Label::new(egui::RichText::new(piece).color(theme::pal().ACCENT).underline()).sense(Sense::click()));
+            if resp.clicked() {
+                clicks.push(piece.to_string());
+            }
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            at = l.end;
+        }
+        if at < text.len() {
+            ui.label(text.get(at..).unwrap_or_default());
         }
     });
 }

@@ -98,7 +98,14 @@ impl UpdateProject {
                 ui.add_enabled_ui(!self.reschedule, |ui| {
                     ui.indent("through", |ui| {
                         let picker = self.pickers.entry("through").or_default();
-                        crate::widgets::date_picker::date_field(ui, ui.id().with("through"), &mut self.through, picker, 110.0);
+                        crate::widgets::date_picker::date_field_hinted(
+                            ui,
+                            ui.id().with("through"),
+                            &mut self.through,
+                            picker,
+                            110.0,
+                            "YYYY-MM-DD",
+                        );
                         ui.radio_value(&mut self.how, ProgressUpdate::Scheduled, "Set 0% – 100% complete (as scheduled)");
                         ui.radio_value(&mut self.how, ProgressUpdate::ZeroOrHundred, "Set 0% or 100% complete only");
                     });
@@ -108,7 +115,14 @@ impl UpdateProject {
                 ui.add_enabled_ui(self.reschedule, |ui| {
                     ui.indent("after", |ui| {
                         let picker = self.pickers.entry("after").or_default();
-                        crate::widgets::date_picker::date_field(ui, ui.id().with("after"), &mut self.after, picker, 110.0);
+                        crate::widgets::date_picker::date_field_hinted(
+                            ui,
+                            ui.id().with("after"),
+                            &mut self.after,
+                            picker,
+                            110.0,
+                            "YYYY-MM-DD",
+                        );
                         ui.label(
                             RichText::new("Tasks in progress are split; tasks not started get a Start No Earlier Than date.")
                                 .small()

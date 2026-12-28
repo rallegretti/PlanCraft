@@ -150,10 +150,20 @@ fn arrow_button(ui: &mut Ui, right: bool) -> egui::Response {
 /// picker. `text` is the field's own string (edited in place). Returns whether the text changed
 /// through the picker (the caller's normal commit path then applies it).
 pub fn date_field(ui: &mut Ui, id: egui::Id, text: &mut String, picker: &mut DatePicker, width: f32) -> bool {
+    date_field_hinted(ui, id, text, picker, width, "")
+}
+
+/// [`date_field`] with the placeholder shown when the field is empty (its old hint text: "NA",
+/// "YYYY-MM-DD", …).
+pub fn date_field_hinted(ui: &mut Ui, id: egui::Id, text: &mut String, picker: &mut DatePicker, width: f32, hint: &str) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
-        ui.add(egui::TextEdit::singleline(text).desired_width(width));
+        let mut te = egui::TextEdit::singleline(text).desired_width(width);
+        if !hint.is_empty() {
+            te = te.hint_text(hint);
+        }
+        ui.add(te);
         let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
         if ui.is_rect_visible(rect) {
             calendar_button(ui, rect, resp.hovered());

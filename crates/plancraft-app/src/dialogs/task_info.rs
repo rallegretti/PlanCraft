@@ -1091,8 +1091,15 @@ impl TaskInfo {
             _ => return,
         };
         let picker = self.pickers.entry(field).or_default();
+        // The hints the plain text fields carried (issue #79 kept them).
+        let hint = match field {
+            "actual_start" | "actual_finish" => "NA",
+            "deadline" => "NA",
+            "constraint_date" => "YYYY-MM-DD",
+            _ => "",
+        };
         ui.add_enabled_ui(enabled, |ui| {
-            crate::widgets::date_picker::date_field(ui, ui.id().with(field), text, picker, 140.0);
+            crate::widgets::date_picker::date_field_hinted(ui, ui.id().with(field), text, picker, 140.0, hint);
         });
     }
 

@@ -174,7 +174,14 @@ impl ProjectInfo {
                     crate::widgets::date_picker::date_field(ui, ui.id().with("start"), &mut self.start, picker, 140.0);
                     ui.label("Status date:");
                     let picker = self.pickers.entry("status_date").or_default();
-                    crate::widgets::date_picker::date_field(ui, ui.id().with("status_date"), &mut self.status_date, picker, 140.0);
+                    crate::widgets::date_picker::date_field_hinted(
+                        ui,
+                        ui.id().with("status_date"),
+                        &mut self.status_date,
+                        picker,
+                        140.0,
+                        "NA (today)",
+                    );
                     ui.end_row();
                     ui.label("Finish date:");
                     ui.label(RichText::new(format::date_long(doc.project.sched.finish)).color(theme::pal().TEXT_WEAK));

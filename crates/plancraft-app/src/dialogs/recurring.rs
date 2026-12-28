@@ -296,7 +296,7 @@ impl RecurringTask {
                 ui.label(RichText::new("Range of recurrence").strong());
                 egui::Grid::new("rt_range").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
                     ui.label("Start:");
-                    crate::widgets::date_picker::date_field(ui, ui.id().with("start"), &mut self.start, &mut self.picker, 100.0);
+                    crate::widgets::date_picker::date_field_hinted(ui, ui.id().with("start"), &mut self.start, &mut self.picker, 100.0, "YYYY-MM-DD");
                     ui.end_row();
                     ui.radio_value(&mut self.end_by, false, "End after:");
                     ui.horizontal(|ui| {
