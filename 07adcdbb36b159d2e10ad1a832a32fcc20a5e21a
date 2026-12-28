@@ -1,0 +1,58 @@
+Issue #81 — design note
+
+PROBLEM
+Opening a server plan takes many steps; a web page cannot hand any of them to the app.
+
+DESIGN (following the issue's own plan, and the owner's ask: register the handler on every
+platform, at install where there is one, else first run)
+- Link shape: `plancraft://open?server=host[:port]&fingerprint=XXXX&account=pat&plan=Alpha.plancraft`.
+  Only the "open" host is understood; unknown parameters are ignored; password is never read
+  (any `password`/`pass`/`token` parameter is an error: a link must never look like it carries
+  one). Everything is bounded (300 chars a field, the link 2,000).
+- Parsing (app: `link_open.rs`): server through `plancraft_server::link::normalise_address`,
+  plan through the same shape check the server uses (letters, digits, spaces, . _ - ( ), ending
+  .plancraft, no path parts), fingerprint a non-empty token of hex/words (compared as text, as
+  the pinning UI does; a fingerprint in the link pre-pins, so a different key refuses with
+  today's WrongKey path). Nothing else parses.
+- Delivery: `open_requests::Inbox` grows a `links: Mutex<Vec<LinkRequest>>` beside paths;
+  `push_link` wakes the window like `push` does. main.rs routes a `plancraft://` argument (or a
+  `file://` one: Linux's desktop entry will use %u) into the inbox instead of ws.open. macOS:
+  the GURL Apple event (class GURL / id GURL) handled in mac_open.rs exactly like "odoc".
+- The window: OpenFromServer::from_link(settings, link) pre-fills address, user and plan, and
+  pre-pins the fingerprint (self.confirmed). Connect does exactly what it does today: nothing
+  happens until the user fills the password and presses Connect; the pre-filled plan is
+  chosen on the plans list. A link never triggers save/edit/move/manage: the inbox only opens
+  this one window.
+- REGISTRATION (owner's ask):
+  - macOS: CFBundleURLTypes with scheme plancraft in Info.plist (xtask/src/mac.rs) — registration
+    happens at install (LaunchServices reads the bundle).
+  - Linux: the desktop entry gains `x-scheme-handler/plancraft;` in MimeType, and Exec becomes
+    `plancraft %u` (keeps %f paths: %u accepts URLs and paths; main.rs handles both). install.sh
+    runs `update-desktop-database` already (or the entry is re-read on login). First run without
+    install: nothing (the AppImage/tarball cannot register; the README says so).
+  - Windows: no installer (a portable zip). First run: the app writes
+    HKCU\Software\Classes\plancraft (URL Protocol = "", shell\open\command = "<exe>" "%1"),
+    CURRENT_USER only, and shows one line in the status bar the first time (no dialog box; it is
+    per-user and harmless, and the setting in Project > Settings shows and can remove it).
+    Actually: the owner said "never write it silently" was the issue's wording — the issue's
+    note 4 says explicit setting. Compromise per owner's "first-run as is available": write on
+    first run + a Settings checkbox "Open plancraft:// links with this PlanCraft" that can
+    remove/re-add it, with the first-run write announced in the status bar. HKCU only, no admin.
+- Single instance: not in this change (the issue marks it optional). A link while PlanCraft
+  runs opens a second window, as any double launch does; the README says so.
+
+TESTS
+- link_open parser: valid link, each field missing, malformed server, plan with path parts,
+  unknown parameters ignored, password-like parameters refused, oversized input, other hosts,
+  the scheme case-insensitively, whitespace.
+- inbox: a link waits and is taken once, wakes the window, capped.
+- OpenFromServer::from_link: fields pre-filled, fingerprint pre-pinned (a mismatched key stops
+  with WrongKey — the existing wrong_key path), nothing connects without the user.
+- Linux desktop entry content (xtask test or a checked-in constant test): MimeType has the
+  scheme, Exec uses %u.
+- Windows: the registry write is a pure function of the exe path (unit-testable), the read-back
+  detects "another app owns it".
+
+REJECTED
+- Single-instance IPC: separate feature, touches every launch path.
+- file:// handling beyond Linux's %u: file managers pass paths; nothing else sends file URLs.
