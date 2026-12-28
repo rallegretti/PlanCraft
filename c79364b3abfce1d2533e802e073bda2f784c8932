@@ -1,0 +1,43 @@
+Issue #72 — design note (--key-dir)
+
+PROBLEM (from the security review, 2026-12-28)
+users.json and server-key.json live in one --config folder, so anything given user-management
+duties on the file level (an add-on built on plancraft-server's own users/client code, the
+exact ecosystem COLLABORATION.md invites) can also read the server's key. The key's loss is
+bounded (identity of that one server; clients pin the fingerprint, so only first-time visitors
+can be fooled; no plan data), but privilege separation is still worth having: the users file is
+meant to be managed by more parties than the key is meant to be read by.
+
+DESIGN
+- Options gains key_dir: Option<PathBuf>. None (the default, and the app's Share Folder, and
+  every existing install) = the config folder, exactly as today: no behaviour change for anyone
+  who does not pass the new flag.
+- server::key_path becomes key_path_at(config, key_dir) -> (dir, file): the dir is created
+  private (0700) like the config dir, the file keeps its owner-only handling in Keys::load_or_create.
+  The old two-arg callers keep a shim.
+- CLI: --key-dir DIR on `serve` (and honoured by `fingerprint`, whose whole job is reading the
+  key, and by the `user` subcommands? No: those touch the users file, which stays in --config.
+  Only where the key is read or written: serve and fingerprint.)
+- background.rs: the claim/status files stay in --config (they are about running the server,
+  not the key). sharing.rs passes --key-dir through so the app-spawned server keeps the same
+  key location as a manual start with the same flags; the app itself passes nothing (config
+  folder), so Share Folder is unchanged.
+- server::start creates the key dir when missing; a key-dir that exists but is not writable is
+  an error at start, as a config dir is.
+- Nothing else moves: users.json, trusted-sign-ins.json, background.json, server.log all stay
+  in --config. The key is the only thing with its own folder — that is what the issue asked for.
+
+TESTS
+- cli parse: --key-dir accepted, unknown option still refused, value required.
+- key_path_at: default (None) equals today's path; Some(dir) joins and is created private.
+- server::start with a separate key dir: the key lands there, users.json stays in --config,
+  fingerprint is the same key, restart reuses it (no new key on a second start).
+- fingerprint subcommand with --key-dir shows that key's fingerprint.
+- No --key-dir: byte-for-byte today's layout (existing tests cover it; no changes to them).
+
+THE OTHER TWO ASKS (from the review)
+- Trusted front-end forwarding the person's address at Login: declined for now (per-connection
+  address is what the throttle and the connection accounting are keyed on; per-person quotas
+  are a redesign, not a small ask). Say so in the issue reply.
+- Self-service password change: already exists (ChangePassword, Phase 6, plus
+  `plancraft-server user passwd`). Say so.
