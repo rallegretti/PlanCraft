@@ -169,11 +169,11 @@ Type=Application
 Name=PlanCraft
 GenericName=Project Planner
 Comment=Plan projects with tasks, milestones, resources and Gantt charts
-Exec=plancraft %f
+Exec=plancraft %u
 Icon=plancraft
 Terminal=false
 Categories=Office;ProjectManagement;
-MimeType=application/x-plancraft;
+MimeType=application/x-plancraft;x-scheme-handler/plancraft;
 Keywords=project;gantt;schedule;planning;tasks;milestones;
 StartupWMClass=plancraft
 ";

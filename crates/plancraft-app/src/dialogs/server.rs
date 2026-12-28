@@ -140,6 +140,11 @@ pub struct OpenFromServer {
     address: String,
     user: String,
     password: String,
+    /// The plan a plancraft:// link names (issue #81): chosen on the plans list.
+    plan_hint: Option<String>,
+    /// What a link filled in, for tests.
+    #[cfg(test)]
+    pub linked: Option<crate::link_open::LinkRequest>,
     stage: Stage,
     error: Option<String>,
     /// What the background thread is doing, and where its answer arrives.
@@ -223,6 +228,9 @@ impl OpenFromServer {
             address: last.address,
             user: last.user,
             password: String::new(),
+            plan_hint: None,
+            #[cfg(test)]
+            linked: None,
             stage: Stage::Form,
             error: None,
             busy: None,
@@ -244,6 +252,26 @@ impl OpenFromServer {
         // Servers whose key is trusted here always make the list, first.
         if let Some(b) = d.browser.as_mut() {
             b.set_trusted(settings.servers.iter().filter(|k| !k.fingerprint.is_empty()).map(|k| k.address.as_str()));
+        }
+        d
+    }
+
+    /// The window as a `plancraft://` link asks for it (issue #81): the server, the account and
+    /// the plan filled in, and the link's fingerprint pinned. Nothing connects: the person
+    /// types the password and presses Connect, as always.
+    pub fn from_link(settings: &AppSettings, link: &crate::link_open::LinkRequest) -> Self {
+        let mut d = Self::new_with(settings, false);
+        d.address = link.server.clone();
+        d.user = link.account.clone();
+        d.plan_hint = Some(link.plan.clone());
+        #[cfg(test)]
+        {
+            d.linked = Some(link.clone());
+        }
+        // A fingerprint in the link pins the key: a server showing another is refused, as a
+        // pinned one always is. Without one, the first-visit check shows it to the person.
+        if !link.fingerprint.is_empty() {
+            d.confirmed = Some((link.server.clone(), Fingerprint(link.fingerprint.clone())));
         }
         d
     }
@@ -489,6 +517,9 @@ impl OpenFromServer {
             Done::NewServer { address, fingerprint, server } => self.stage = Stage::Confirm { address, fingerprint, server },
             Done::Plans { address, fingerprint, server, plans, role, features } => {
                 let last = settings.servers.iter().find(|k| same_address(&k.address, &address)).map(|k| k.plan.clone());
+                // The plan a plancraft:// link named (issue #81) takes the choice over the
+                // server's remembered one, when it is there.
+                let last = self.plan_hint.clone().or(last);
                 // The key is pinned once the person confirmed it and signed in with it.
                 settings.remember_server(KnownServer {
                     address: address.clone(),

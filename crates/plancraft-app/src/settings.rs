@@ -33,6 +33,10 @@ pub struct AppSettings {
     /// Columns left out of File › Export CSV, by table (`tasks`, `resources`, …): the headings
     /// unticked last time (a column new since then is written).
     pub csv_left_out: std::collections::BTreeMap<String, Vec<String>>,
+    /// Whether the app has taken the `plancraft://` link scheme (Windows: the app registers
+    /// itself on the first run and says so; the flag stops it doing it twice).
+    #[serde(default)]
+    pub link_scheme_done: bool,
 }
 
 /// A PlanCraft Server this person opened plans from.
@@ -78,6 +82,7 @@ impl Default for AppSettings {
             share_announce: true,
             share_background: false,
             csv_left_out: std::collections::BTreeMap::new(),
+            link_scheme_done: false,
         }
     }
 }

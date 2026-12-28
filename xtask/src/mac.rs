@@ -366,6 +366,15 @@ fn info_plist(version: &str) -> String {
     <key>NSHumanReadableCopyright</key><string>Dedicated to the public domain (CC0 1.0)</string>
     <key>NSLocalNetworkUsageDescription</key><string>PlanCraft shares folders of plans with people on your network and finds the PlanCraft Servers on it, when you ask it to.</string>
     <key>NSBonjourServices</key><array><string>_plancraft._tcp</string></array>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key><string>dev.plancraft.link</string>
+            <key>CFBundleURLSchemes</key><array><string>plancraft</string></array>
+            <key>CFBundleURLIconFile</key><string>PlanCraft</string>
+            <key>LSHandlerRank</key><string>Owner</string>
+        </dict>
+    </array>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>
@@ -428,6 +437,8 @@ mod tests {
         let plist = super::info_plist("1.2.3");
         for needle in [
             "<key>CFBundleDocumentTypes</key>",
+            "<key>CFBundleURLTypes</key>",
+            "<string>plancraft</string>",
             "<key>UTExportedTypeDeclarations</key>",
             "<string>dev.plancraft.project</string>",
             // Microsoft Project XML is imported: offered in Open With, never the default for XML.

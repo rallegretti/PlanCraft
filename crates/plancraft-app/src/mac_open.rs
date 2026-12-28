@@ -26,6 +26,10 @@ use objc2_foundation::{NSAppleEventDescriptor, NSAppleEventManager, NSNotificati
 const CORE_EVENT_CLASS: u32 = u32::from_be_bytes(*b"aevt");
 const OPEN_DOCUMENTS: u32 = u32::from_be_bytes(*b"odoc");
 const DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
+/// Get URL (the event a web browser sends when a `plancraft://` link is clicked, issue #81):
+/// its own class and id, with the URL as the direct object.
+const GURL_CLASS: u32 = u32::from_be_bytes(*b"GURL");
+const GURL_EVENT: u32 = u32::from_be_bytes(*b"GURL");
 /// The kinds of item that name a file: a file URL, an alias, a bookmark and an FSRef. Anything
 /// else is ignored: `fileURLValue` would also read plain text as an old-style (colon-separated)
 /// path and turn it into a made-up file name.
@@ -55,6 +59,13 @@ define_class!(
                     CORE_EVENT_CLASS,
                     OPEN_DOCUMENTS,
                 );
+                // Get URL: a plancraft:// link clicked in a browser (issue #81), the same way.
+                NSAppleEventManager::sharedAppleEventManager().setEventHandler_andSelector_forEventClass_andEventID(
+                    self,
+                    sel!(getURL:withReply:),
+                    GURL_CLASS,
+                    GURL_EVENT,
+                );
             }
         }
 
@@ -65,6 +76,22 @@ define_class!(
         fn open_documents(&self, event: &NSAppleEventDescriptor, _reply: &NSAppleEventDescriptor) {
             // A panic must not unwind into AppKit's event dispatch.
             let queued = plancraft_core::guard::catch("reading files to open", || crate::open_requests::global().push(paths(event)));
+            if let Err(p) = queued {
+                eprintln!("plancraft: {p}");
+            }
+        }
+
+        /// A browser (or `open`) hands PlanCraft a `plancraft://` URL (issue #81).
+        // SAFETY: the signature matches an Apple event handler selector (the event and the
+        // reply descriptors, no result).
+        #[unsafe(method(getURL:withReply:))]
+        fn get_url(&self, event: &NSAppleEventDescriptor, _reply: &NSAppleEventDescriptor) {
+            // A panic must not unwind into AppKit's event dispatch.
+            let queued = plancraft_core::guard::catch("reading a link to open", || {
+                if let Some(url) = url(event) && let Err(e) = crate::link_open::LinkRequest::parse(&url) {
+                    eprintln!("plancraft: {e}");
+                }
+            });
             if let Err(p) = queued {
                 eprintln!("plancraft: {p}");
             }
@@ -113,9 +140,17 @@ fn paths(event: &NSAppleEventDescriptor) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The URL a Get URL event names, as text (a `plancraft://` link; anything else is dropped by
+/// the parser).
+fn url(event: &NSAppleEventDescriptor) -> Option<String> {
+    let direct = event.paramDescriptorForKeyword(DIRECT_OBJECT)?;
+    direct.stringValue().map(|s| s.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::link_open::LinkRequest;
     use objc2_foundation::{NSString, NSURL};
 
     /// An open-documents event as Finder sends it, with `direct` as its list of files.
@@ -151,6 +186,18 @@ mod tests {
     #[test]
     fn reads_a_single_file_that_is_not_in_a_list() {
         assert_eq!(paths(&event(Some(&file("/tmp/One.plancraft")))), [PathBuf::from("/tmp/One.plancraft")]);
+    }
+
+    /// A Get URL event (issue #81): its direct object is the link, as text.
+    #[test]
+    fn reads_the_url_of_a_get_url_event() {
+        let text = NSAppleEventDescriptor::descriptorWithString(&NSString::from_str("plancraft://open?server=pc&plan=A.plancraft"));
+        let e = NSAppleEventDescriptor::appleEventWithEventClass_eventID_targetDescriptor_returnID_transactionID(
+            GURL_CLASS, GURL_EVENT, None, -1, 0,
+        );
+        e.setParamDescriptor_forKeyword(&text, DIRECT_OBJECT);
+        assert_eq!(url(&e).as_deref(), Some("plancraft://open?server=pc&plan=A.plancraft"));
+        assert!(LinkRequest::parse(&url(&e).unwrap()).is_ok());
     }
 
     #[test]

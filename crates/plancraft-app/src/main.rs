@@ -22,6 +22,8 @@ mod fields;
 mod fonts;
 mod format;
 mod link;
+mod link_open;
+mod link_scheme;
 mod logo;
 #[cfg(target_os = "macos")]
 mod mac_open;
@@ -112,15 +114,31 @@ fn main() -> anyhow::Result<()> {
 
     let mut ws = Workspace::default();
     for a in &raw {
-        if a.to_string_lossy().starts_with('-') {
+        let text = a.to_string_lossy();
+        if text.starts_with('-') {
             continue;
         }
+        // A plancraft:// link (issue #81): it opens the Open from Server window once the app is
+        // up; nothing connects until the person signs in there.
+        if text.get(..12).map(|h| h.eq_ignore_ascii_case("plancraft://")).unwrap_or(false) {
+            match crate::link_open::LinkRequest::parse(&text) {
+                Ok(link) => open_requests::global().push_link(link),
+                Err(e) => eprintln!("plancraft: {e}"),
+            }
+            continue;
+        }
+        // A file:// URL (Linux's desktop entry opens files with %u): the path under it.
+        let path = text
+            .get(7..)
+            .filter(|_| text.get(..7).is_some_and(|h| h.eq_ignore_ascii_case("file://")))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(a));
         // A spreadsheet opens in the Import Spreadsheet window once the app is up.
-        if plancraft_core::tabular::is_table_path(std::path::Path::new(a)) {
-            open_requests::global().push([std::path::PathBuf::from(a)]);
+        if plancraft_core::tabular::is_table_path(&path) {
+            open_requests::global().push([path]);
             continue;
         }
-        if let Err(e) = ws.open(a) {
+        if let Err(e) = ws.open(&path) {
             eprintln!("plancraft: {e}");
         }
     }

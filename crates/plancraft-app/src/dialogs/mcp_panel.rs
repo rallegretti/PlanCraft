@@ -95,6 +95,35 @@ pub fn show(
         if host.running() && settings.mcp_read_only {
             ui.label(RichText::new("Read only: agents cannot change, save or export your plans.").small().color(theme::pal().TEXT_WEAK));
         }
+        // Windows only: this copy takes the plancraft:// link scheme, or gives it back (issue
+        // #81). macOS and Linux register it through their packaging.
+        #[cfg(windows)]
+        {
+            ui.add_space(4.0);
+            let exe = std::env::current_exe().ok();
+            let owns = exe.as_deref().is_some_and(crate::link_scheme::registered);
+            let mut want = owns;
+            if ui
+                .checkbox(&mut want, "Open plancraft:// links with this PlanCraft")
+                .on_hover_text("A link on a web page opens the Open from Server window with the server, the account and the plan filled in. Nothing connects until you sign in there.")
+                .changed()
+            {
+                let r = if want {
+                    exe.as_deref().map(crate::link_scheme::register).transpose().map(|_: ()| ())
+                } else {
+                    crate::link_scheme::unregister()
+                };
+                match r {
+                    Ok(()) => settings.link_scheme_done = true,
+                    Err(e) => ui.colored_label(theme::pal().ERROR, e),
+                }
+                settings.save();
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = settings.link_scheme_done;
+        }
         if let Some(e) = &host.error {
             ui.colored_label(theme::pal().ERROR, e);
         }

@@ -244,6 +244,7 @@ To add rows to a plan that's already open, copy them in Excel, LibreOffice Calc 
 
 - Make a task in one project depend on a task in another project file. When the other project slips, yours picks up the new dates the next time you open it or refresh links.
 - Open several projects at once in tabs.
+- Share a folder of plans for live co-editing, and put a `plancraft://open?server=…&plan=…` link on a web page: one click opens that plan's Open from Server window, filled in and waiting for the password. The link never carries one.
 
 ### Make it yours
 

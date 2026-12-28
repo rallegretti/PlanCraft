@@ -1,21 +1,26 @@
-//! Files the app is asked to open while it runs. On macOS, double-clicking a plan in Finder (or
-//! dropping it on PlanCraft's Dock icon) sends an "open documents" event to the app, whether it
-//! is starting or already running, instead of passing the file on the command line
-//! (`mac_open.rs`); spreadsheets named on the command line wait here too, so they open in the
-//! Import Spreadsheet window. The paths are queued here and the app is woken, which opens them at
-//! the start of its next frame, the same way as File ▸ Open.
+//! Files (and `plancraft://` links) the app is asked to open while it runs. On macOS,
+//! double-clicking a plan in Finder (or dropping it on PlanCraft's Dock icon) sends an "open
+//! documents" event to the app, whether it is starting or already running, instead of passing
+//! the file on the command line (`mac_open.rs`); spreadsheets named on the command line wait
+//! here too, so they open in the Import Spreadsheet window. A `plancraft://` link from a web
+//! page (issue #81) arrives the same ways: as a command-line argument when the OS starts the
+//! app for it, or as a Get URL event on macOS. The requests are queued here and the app is
+//! woken, which handles them at the start of its next frame, the same way as File ▸ Open.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+use crate::link_open::LinkRequest;
 
 /// At most this many files wait at once; a request beyond it is dropped (the system sends
 /// requests one at a time as the user acts, so only a runaway sender reaches it).
 pub const MAX_PENDING: usize = 256;
 
-/// Paths waiting to be opened, and the window to wake when one arrives.
+/// Paths and links waiting to be opened, and the window to wake when one arrives.
 #[derive(Default)]
 pub struct Inbox {
     paths: Mutex<Vec<PathBuf>>,
+    links: Mutex<Vec<LinkRequest>>,
     wake: Mutex<Option<egui::Context>>,
 }
 
@@ -27,6 +32,22 @@ impl Inbox {
             let room = MAX_PENDING.saturating_sub(queue.len());
             queue.extend(paths.into_iter().take(room));
         }
+        self.wake_up();
+    }
+
+    /// Queues a `plancraft://` link's request (issue #81) and asks the app to draw a frame.
+    /// Nothing connects: the link only fills in the Open from Server window, where the person
+    /// signs in.
+    pub fn push_link(&self, request: LinkRequest) {
+        let mut queue = self.links.lock().unwrap_or_else(PoisonError::into_inner);
+        if queue.len() < MAX_PENDING {
+            queue.push(request);
+        }
+        drop(queue);
+        self.wake_up();
+    }
+
+    fn wake_up(&self) {
         if let Some(ctx) = self.wake.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
             ctx.request_repaint();
         }
@@ -40,6 +61,11 @@ impl Inbox {
     /// Takes every waiting path, oldest first.
     pub fn take(&self) -> Vec<PathBuf> {
         std::mem::take(&mut *self.paths.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Takes every waiting `plancraft://` link request, oldest first (issue #81).
+    pub fn take_links(&self) -> Vec<LinkRequest> {
+        std::mem::take(&mut *self.links.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -60,6 +86,26 @@ mod tests {
         inbox.push([PathBuf::from("c.plancraft")]);
         assert_eq!(inbox.take(), ["a.plancraft", "b.plancraft", "c.plancraft"].map(PathBuf::from));
         assert!(inbox.take().is_empty());
+    }
+
+    #[test]
+    fn links_wait_and_are_taken_once() {
+        let inbox = Inbox::default();
+        let link = LinkRequest { server: "pc:47340".into(), account: "pat".into(), plan: "A.plancraft".into(), fingerprint: String::new() };
+        inbox.push_link(link.clone());
+        assert_eq!(inbox.take_links(), vec![link]);
+        assert!(inbox.take_links().is_empty());
+    }
+
+    #[test]
+    fn a_flood_of_links_is_capped() {
+        let inbox = Inbox::default();
+        let link =
+            LinkRequest { server: "pc:47340".into(), account: String::new(), plan: "A.plancraft".into(), fingerprint: String::new() };
+        for _ in 0..(MAX_PENDING + 10) {
+            inbox.push_link(link.clone());
+        }
+        assert_eq!(inbox.take_links().len(), MAX_PENDING);
     }
 
     #[test]

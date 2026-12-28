@@ -455,6 +455,25 @@ points to *Share Folder*, which offers that plan's folder.
 *File › Open from Server…* (also on the Start Page) asks for the server's address (`host`,
 `host:port`, an IPv6 address; port 47340 when none is given), user name and password:
 
+A web page (or a document, or a chat message) can start this for someone with a
+`plancraft://` link:
+
+```
+plancraft://open?server=plans.example.com:47340&fingerprint=338c%20aede…&account=pat&plan=Alpha.plancraft
+```
+
+Every part works alone; `fingerprint` pins the server's key (a server showing another is
+refused as a pinned one is). The link never carries a password, and nothing connects by
+itself: it opens the window with the server, the account and the plan filled in, and the
+person checks the fingerprint and signs in. A link never saves, edits, moves a plan or manages
+people. Only the `open` form is understood; unknown parameters are ignored.
+
+The app takes the `plancraft://` scheme: the Mac and Linux packages register it at install
+(`CFBundleURLTypes`; `x-scheme-handler/plancraft` in the desktop entry), and on Windows, where
+the app is a portable zip, the first run registers it in the person's own registry (no
+administrator rights; *Project ▸ AI Agents* has the checkbox to give it back). A link clicked
+while PlanCraft is already running opens a second window, as any second launch does.
+
 - On the first visit the server's key fingerprint is shown before any password is sent; the
   person checks it against the one the server prints, and PlanCraft pins it in its settings once
   they sign in with it. A server showing another key later is refused (as SSH does), with a way to

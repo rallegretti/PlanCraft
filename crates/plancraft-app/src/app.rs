@@ -830,10 +830,36 @@ impl PlanCraftApp {
         Some(f(doc, &mut self.st))
     }
 
+    /// Windows only: the first time this copy runs, it takes the `plancraft://` link scheme in
+    /// the person's own registry hive and says so (issue #81). The AI Agents panel can give it
+    /// back. Other systems register the scheme through their packaging.
+    fn first_run_link_scheme(&mut self) {
+        #[cfg(windows)]
+        if !self.settings.link_scheme_done
+            && let Ok(exe) = std::env::current_exe()
+            && crate::link_scheme::register(&exe).is_ok()
+        {
+            self.settings.link_scheme_done = true;
+            self.settings.save();
+            self.st.toast(ToastKind::Info, "This PlanCraft now opens plancraft:// links (Project menu, AI Agents, to change that).");
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = &self.settings.link_scheme_done;
+        }
+    }
+
     /// Opens the files the system asked to open (macOS Finder and the Dock, `open_requests`) and
     /// brings the window forward, out of the Dock if it was minimized.
     fn open_requested_files(&mut self, ctx: &egui::Context) {
         let paths = self.inbox.take();
+        // A plancraft:// link (issue #81): the Open from Server window with what it named. The
+        // window only opens; nothing connects until the person signs in there.
+        for link in self.inbox.take_links() {
+            self.server_dialog = Some(dialogs::server::OpenFromServer::from_link(&self.settings, &link));
+            self.st.start_page = false;
+            self.set_status(format!("{}: check the fingerprint, then sign in to open {}.", link.server, link.plan));
+        }
         if paths.is_empty() {
             return;
         }
@@ -3138,6 +3164,7 @@ impl PlanCraftApp {
             injected_panic();
         }
         self.open_requested_files(&ctx);
+        self.first_run_link_scheme();
         let mut out: Vec<Command> = Vec::new();
 
         // Intercept window close when there are unsaved changes.
@@ -8042,6 +8069,52 @@ mod shared_tests {
         assert_eq!(r.state_label(), "Signed out");
         let app = h.state();
         assert_eq!(app.remotes.find(&lock(&app.ws), &address, "Plan.plancraft"), None, "opening it again signs in afresh");
+    }
+
+    /// Issue #81: a plancraft:// link queues a request; the frame loop opens the Open from Server
+    /// window with the server, the account and the plan filled in — and nothing connects until
+    /// the person signs in there.
+    #[test]
+    fn a_link_opens_the_window_filled_in_and_connects_nothing() {
+        let server = TestServer::start();
+        let mut h = app_on(&server, "ana");
+        // A second plan for the link to name.
+        {
+            let mut client = plancraft_server::client::Client::connect(
+                server.running.addr(),
+                &plancraft_server::wire::Trust::Pinned(server.running.fingerprint().clone()),
+                "test",
+            )
+            .unwrap();
+            client.login("ana", crate::remote::test_server::PASSWORD).unwrap();
+            let mut plan = plancraft_core::sample::demo_project(plancraft_core::dates::ymd(2026, 1, 5).unwrap());
+            plan.tasks[0].name = "The linked plan".into();
+            client.add_plan("Linked.plancraft", &plan).unwrap();
+        }
+        let address = server.address();
+        // Parse and queue, as a browser launch does.
+        let link =
+            crate::link_open::LinkRequest::parse(&format!("plancraft://open?server={address}&account=ben&plan=Linked.plancraft")).unwrap();
+        h.state().inbox.push_link(link);
+        h.run_steps(3);
+        let app = h.state();
+        let d = app.server_dialog.as_ref().expect("the window opened");
+        let linked = d.linked.as_ref().expect("the link filled the window");
+        assert_eq!(linked.server, address, "the server is filled in");
+        assert_eq!(linked.account, "ben", "the account is filled in");
+        assert_eq!(linked.plan, "Linked.plancraft", "the plan is named");
+        // Nothing connected: the only document is the one the test opened (ana's Plan.plancraft);
+        // no second one appeared from the link, and the dialog is still on its form.
+        assert_eq!(lock(&app.ws).docs.len(), 1, "no plan opened by itself");
+        // The fingerprint in the link pins the key.
+        let link = crate::link_open::LinkRequest::parse(&format!(
+            "plancraft://open?server={address}&fingerprint={}&account=ben&plan=Linked.plancraft",
+            server.running.fingerprint().0
+        ))
+        .unwrap();
+        h.state().inbox.push_link(link);
+        h.run_steps(2);
+        assert!(h.state().server_dialog.is_some(), "the window opened again");
     }
 
     #[test]
