@@ -1,0 +1,55 @@
+Issue #82 — design note
+
+PROBLEM
+Click and hold on a cell, drag down, and the rows spanned become selected. Today only
+click / Shift+click / Ctrl+click / row-number drag-to-move exist.
+
+DECISION: a drag on a cell selects the row range it spans, live (the same model the rest of
+the app uses: row selection). No cell-range object.
+Reasoning:
+- Everything downstream (commands, Find, dialogs, drag-to-reorder, copy/paste, the Board) works
+  on the selection's task/resource set, which is row-based. A cell-range selection would be a
+  new selection model every view and command would have to understand — and the issue's own
+  goal ("select a range of cells ... editing data") is selecting the rows to bulk-edit or move,
+  which row selection already serves.
+- MS Project's behaviour is the same in effect: dragging over row headers selects rows; here
+  the whole grid body is the row selector when dragged, since columns are not objects.
+- Shift+click range and Ctrl+click toggling keep their meaning (they are the keyboard equivalents);
+  a plain drag starts a fresh range from the pressed row (what dragging means everywhere else).
+
+WHAT CHANGES (grid.rs only, plus state in GridState)
+- GridState gains `range_drag: Option<(usize, usize)>` — the pressed row and the row under the
+  pointer now — plus its anchor semantics: selection follows the range while it lasts, as a
+  Shift-range from the pressed row would (select_row with shift=true semantics, done by the
+  view through the existing Select event, so grouping/Row::Group rows work as they do today).
+- The grid raises `GridEvent::Range { from, to }` while dragging (rows clamp to the data; group
+  headers keep their behaviour: the view decides what a row range means, reusing select_row).
+- Painting: rows in the live range get the selection fill while the drag lasts, so the user
+  sees the range grow (the view's own is_selected stays authoritative for what stays selected).
+- Dragging by the row number still moves rows (unchanged; the press origin gate is exclusive).
+- Escape during the drag cancels it and clears the added range (back to the pre-drag selection:
+  the drag only selects; the view's Select events rebuilt the set, so cancelling restores by
+  re-selecting the anchor row). Plain release commits it (it already is).
+- Double-click still edits a cell (a press without movement is not a drag — egui's drag_started
+  needs a few pixels of movement, so click, double-click and edit-open are unaffected).
+- The drag also auto-scrolls near the top/bottom edges, like the row-move drag does, so large
+  projects (the issue's point) can be spanned without letting go.
+
+VIEWS
+- gantt.rs (task table): Range selects the row span like Shift would.
+- resource_sheet.rs: same on resources.
+- task_usage/resource_usage: the left grids' rows select their resource/task, as a Shift-range
+  over them would today — routed through the same Range event.
+
+REJECTED
+- Cell-range (column-aware) selection: new selection model, no consumer, conflicts with the
+  row-number drag on the same gesture.
+- Dragging with Ctrl extending the live range: ambiguous against a Ctrl+click that toggles a
+  single row; a Ctrl+drag acts like a plain drag (MS Project: same).
+
+TESTS
+- grid unit-level: range drag state (press, span, clamp at edges, escape clears).
+- App UI test (kittest): press on row 0 of the task table, drag to row 3, release: rows 0-3's
+  tasks are selected; a following Undo/Delete acts on all of them (already covered by existing
+  multi-selection tests once the set is built). Escape mid-drag restores the prior selection.
+- The row-number drag still reorders (existing board/move test untouched).
