@@ -299,6 +299,25 @@ pub fn show(ui: &mut Ui, rect: Rect, doc: &mut Document, st: &mut UiState, out: 
     for ev in output.events {
         match ev {
             GridEvent::Link { url } => out.push(Command::OpenLink(url)),
+            GridEvent::Range { from, to } => {
+                // A drag over cells selected the resource rows it spanned (issue #82).
+                let (lo, hi) = if from <= to { (from, to) } else { (to, from) };
+                if let Some(first) = resource_at(doc, lo) {
+                    st.sel.select_resource(first);
+                }
+                for r in lo..=hi {
+                    if let Some(id) = resource_at(doc, r) {
+                        st.sel.resources.insert(id);
+                    }
+                }
+            }
+            GridEvent::RangeCancelled => {
+                if let Some(first) = st.sel.single_resource() {
+                    st.sel.select_resource(first);
+                } else {
+                    st.sel.resources.clear();
+                }
+            }
             GridEvent::Select { row, ctrl, .. } => {
                 let Some(id) = resource_at(doc, row) else { continue };
                 if ctrl {

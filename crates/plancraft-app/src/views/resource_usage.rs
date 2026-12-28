@@ -160,6 +160,26 @@ pub fn show(ui: &mut Ui, rect: Rect, doc: &mut Document, st: &mut UiState, out: 
     for ev in output.events {
         match ev {
             GridEvent::Link { url } => out.push(Command::OpenLink(url)),
+            GridEvent::Range { from, to } => {
+                // A drag over cells selected the rows it spanned (issue #82): the resources in
+                // the span, with the first as the anchor.
+                let (lo, hi) = if from <= to { (from, to) } else { (to, from) };
+                if let Some(Row::Resource(res, _)) = rows.get(lo) {
+                    st.sel.select_resource(res.id);
+                }
+                for r in rows.iter().take(hi + 1).skip(lo) {
+                    if let Row::Resource(res, _) = r {
+                        st.sel.resources.insert(res.id);
+                    }
+                }
+            }
+            GridEvent::RangeCancelled => {
+                if let Some(first) = st.sel.single_resource() {
+                    st.sel.select_resource(first);
+                } else {
+                    st.sel.resources.clear();
+                }
+            }
             GridEvent::ToggleExpand(r) | GridEvent::Activate { row: r, .. } => {
                 if let Some(Row::Resource(res, _)) = rows.get(r) {
                     let id = res.id;

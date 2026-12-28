@@ -151,6 +151,9 @@ pub struct GridState {
     /// The row being dragged by its row number, and its item's key ([`GridConfig::row_key`]): rows
     /// that move during the drag (an agent's or someone else's change) don't change what moves.
     row_drag: Option<(usize, Option<u64>)>,
+    /// A range drag on a cell: the row pressed and the row under the pointer (issue #82). The
+    /// rows spanned become selected while it lasts.
+    range_drag: Option<(usize, usize)>,
     /// Where the rows were drawn last frame (for tests that point at a row).
     pub body: Option<Rect>,
     /// A link clicked in a cell's tooltip (issue #84), taken by the view after the frame.
@@ -158,6 +161,12 @@ pub struct GridState {
 }
 
 impl GridState {
+    /// The live range drag, for tests.
+    #[cfg(test)]
+    pub fn range_drag(&self) -> Option<(usize, usize)> {
+        self.range_drag
+    }
+
     pub fn begin_edit(&mut self, row: usize, col: usize, text: String) {
         self.cursor = Some((row, col));
         self.whole_row = false;
@@ -259,6 +268,15 @@ pub enum GridEvent {
     ClickEmpty {
         row: usize,
     },
+    /// A drag over cells: the rows from `from` to `to` (inclusive) become the selection (issue
+    /// #82). Raised as the pointer's row changes while the drag lasts, and once at release.
+    Range {
+        from: usize,
+        to: usize,
+    },
+    /// A range drag was cancelled (Escape): the selection returns to what it was before it
+    /// started (issue #82).
+    RangeCancelled,
     /// A link in a cell's text (or its tooltip) was clicked (issue #84): the app opens it.
     Link {
         url: String,
@@ -486,6 +504,15 @@ pub fn show(
         let row_rect = Rect::from_min_size(pos2(body.left(), y), vec2(body.width(), cfg.row_height));
         let data_row = row < cfg.row_count;
         let selected = data_row && is_selected(row);
+        // The live range of a cell drag (issue #82): filled before the selection's own fill, so
+        // the rows it spans look selected as it grows.
+        let in_range = state.range_drag.is_some_and(|(from, to)| {
+            let (lo, hi) = if from <= to { (from, to) } else { (to, from) };
+            row >= lo && row <= hi
+        });
+        if in_range {
+            body_painter.rect_filled(row_rect, 0.0, theme::pal().SELECTION_TINT);
+        }
         if selected {
             body_painter.rect_filled(row_rect, 0.0, theme::pal().SELECTION);
         }
@@ -616,11 +643,11 @@ pub fn show(
 
     // ---- Mouse ----
     let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
-    let hit = |p: Pos2| -> Option<(usize, Option<usize>)> {
+    let hit = |p: Pos2, scroll_y: f32| -> Option<(usize, Option<usize>)> {
         if !body.contains(p) {
             return None;
         }
-        let row = ((p.y - body.top() + state.scroll_y) / cfg.row_height).floor() as usize;
+        let row = ((p.y - body.top() + scroll_y) / cfg.row_height).floor() as usize;
         let col = spans.iter().position(|&(x0, x1)| p.x >= x0 && p.x < x1 && p.x >= body.left() + rn_w);
         Some((row, col))
     };
@@ -628,7 +655,7 @@ pub fn show(
         body_resp.request_focus();
     }
     if let Some(p) = body_resp.interact_pointer_pos()
-        && let Some((row, col)) = hit(p)
+        && let Some((row, col)) = hit(p, state.scroll_y)
     {
         if body_resp.clicked() {
             if row >= cfg.row_count {
@@ -755,6 +782,51 @@ pub fn show(
                 && to != from.saturating_add(1)
             {
                 events.push(GridEvent::MoveRows { from, to });
+            }
+        }
+    }
+
+    // ---- Range drag over cells (issue #82) ----
+    // A press on a cell that turns into a drag selects the rows it spans, live. The row-number
+    // drag above (move rows) is checked first and exclusively: its press origin is on the row
+    // numbers, never on a cell. A press that never moves is a click (egui needs movement for a
+    // drag), so double-click editing and single selection are untouched.
+    if state.row_drag.is_none()
+        && state.editing.is_none()
+        && body_resp.drag_started()
+        && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+        && !on_numbers(origin)
+        && let Some((row, _)) = hit(origin, state.scroll_y)
+        && row < cfg.row_count
+        && !state.whole_row
+    {
+        state.range_drag = Some((row, row));
+    }
+    if let Some((from, ref mut to)) = state.range_drag {
+        let (mut released, esc) = ui.input(|i| (!i.pointer.any_down(), i.key_pressed(egui::Key::Escape)));
+        if body_resp.drag_stopped() {
+            released = true;
+        }
+        if esc {
+            // Cancelled: the selection goes back to what it was.
+            state.range_drag = None;
+            events.push(GridEvent::RangeCancelled);
+        } else if released {
+            state.range_drag = None;
+        } else if let Some(p) = pointer.or_else(|| ui.input(|i| i.pointer.latest_pos())) {
+            let row = row_under(p, state.scroll_y).unwrap_or(*to);
+            let row = row.min(cfg.row_count.saturating_sub(1));
+            // Near the top or bottom edge, scroll to reach rows out of view.
+            if p.y < body.top() + cfg.row_height {
+                state.scroll_y = (state.scroll_y - cfg.row_height / 2.0).max(0.0);
+                ui.ctx().request_repaint();
+            } else if p.y > body.bottom() - cfg.row_height {
+                state.scroll_y = (state.scroll_y + cfg.row_height / 2.0).min((content_h - body.height() + cfg.row_height).max(0.0));
+                ui.ctx().request_repaint();
+            }
+            if row != *to {
+                *to = row;
+                events.push(GridEvent::Range { from, to: row });
             }
         }
     }

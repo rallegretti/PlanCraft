@@ -143,6 +143,23 @@ pub fn show(ui: &mut Ui, rect: Rect, doc: &mut Document, st: &mut UiState, out: 
     for ev in output.events {
         match ev {
             GridEvent::Link { url } => out.push(Command::OpenLink(url)),
+            GridEvent::Range { from, to } => {
+                // A drag over cells selected the rows it spanned (issue #82).
+                let (lo, hi) = if from <= to { (from, to) } else { (to, from) };
+                if let Some(first) = rows.get(lo).map(|r| r.task_id()) {
+                    st.sel.select_task(first);
+                }
+                for r in rows.iter().take(hi + 1).skip(lo) {
+                    st.sel.tasks.insert(r.task_id());
+                }
+            }
+            GridEvent::RangeCancelled => {
+                if let Some(first) = st.sel.single_task() {
+                    st.sel.select_task(first);
+                } else {
+                    st.sel.tasks.clear();
+                }
+            }
             GridEvent::Select { row, .. } | GridEvent::CursorRow { row, .. } => {
                 if let Some(r) = rows.get(row) {
                     st.sel.select_task(r.task_id());

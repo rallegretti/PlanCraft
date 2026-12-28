@@ -6230,6 +6230,81 @@ mod ui_tests {
         assert!(lock(&h.state().ws).active_doc().is_some(), "the plan survived a click on a junk link");
     }
 
+    /// Issue #82: pressing a cell and dragging down selects the rows it spans, live, and the
+    /// selection stands after the release. Escape during the drag cancels it.
+    #[test]
+    fn dragging_over_cells_selects_the_rows() {
+        let mut h = harness();
+        let ctx = h.ctx.clone();
+        h.state_mut().exec(&ctx, Command::SetView(ViewKind::Gantt));
+        h.run_steps(3);
+        let body = h.state().st.task_grid.body.unwrap();
+        let names = |h: &Harness<'static, PlanCraftApp>| -> Vec<String> {
+            let ws = h.state().ws.lock().unwrap();
+            let p = &ws.active_doc().unwrap().project;
+            p.tasks.iter().map(|t| t.name.clone()).collect()
+        };
+        let row_y = |r: usize| body.top() + r as f32 * 22.0 + 11.0;
+        let click_cell = |x: f32, y: f32, h: &mut Harness<'static, PlanCraftApp>| {
+            h.event(egui::Event::PointerMoved(egui::pos2(x, y)));
+            h.run_steps(1);
+            h.event(egui::Event::PointerButton {
+                pos: egui::pos2(x, y),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            });
+        };
+        let task_at_row = |h: &Harness<'static, PlanCraftApp>, r: usize| {
+            let ws = h.state().ws.lock().unwrap();
+            let p = &ws.active_doc().unwrap().project;
+            let rows = crate::views::visible_rows(p, &h.state().st);
+            rows.get(r).and_then(|row| row.task()).and_then(|i| p.tasks.get(i)).map(|t| t.name.clone())
+        };
+        // Press on row 1's Name cell, drag down to row 3, release.
+        let x = body.left() + 80.0;
+        click_cell(x, row_y(1), &mut h);
+        for r in 1..=3 {
+            h.event(egui::Event::PointerMoved(egui::pos2(x, row_y(r))));
+            h.run_steps(1);
+        }
+        // The live range is painted: the grid holds the drag.
+        assert!(h.state().st.task_grid.range_drag().is_some(), "the range drag is running");
+        h.event(egui::Event::PointerButton {
+            pos: egui::pos2(x, row_y(3)),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        h.run_steps(3);
+        assert!(h.state().st.task_grid.range_drag().is_none(), "the drag ended");
+        let selected: Vec<String> = {
+            let ws = h.state().ws.lock().unwrap();
+            let p = &ws.active_doc().unwrap().project;
+            let sel = &h.state().st.sel;
+            p.tasks.iter().filter(|t| sel.tasks.contains(&t.id)).map(|t| t.name.clone()).collect()
+        };
+        let expected: Vec<String> = (1..=3).filter_map(|r| task_at_row(&h, r)).collect();
+        assert_eq!(selected, expected, "rows 1 to 3 are selected: {selected:?} vs {expected:?}");
+        // The old selection is replaced by the drag's (a plain drag starts a fresh range).
+        assert!(!selected.iter().any(|n| *n == task_at_row(&h, 0).unwrap()), "row 0 is not selected");
+
+        // Escape during a drag cancels it: back to the anchor row alone.
+        click_cell(x, row_y(1), &mut h);
+        h.event(egui::Event::PointerMoved(egui::pos2(x, row_y(4))));
+        h.run_steps(2);
+        h.event(egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, physical_key: None, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+        let selected: Vec<String> = {
+            let ws = h.state().ws.lock().unwrap();
+            let p = &ws.active_doc().unwrap().project;
+            let sel = &h.state().st.sel;
+            p.tasks.iter().filter(|t| sel.tasks.contains(&t.id)).map(|t| t.name.clone()).collect()
+        };
+        assert_eq!(selected, vec![task_at_row(&h, 1).unwrap()], "Escape restored the anchor row: {selected:?}");
+        let _ = names(&h);
+    }
+
     /// A plan open in another PlanCraft opens with a bar saying who has it; Dismiss hides it.
     #[test]
     fn a_plan_open_in_another_plancraft_shows_who_has_it() {

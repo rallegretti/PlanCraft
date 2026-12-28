@@ -147,6 +147,35 @@ pub fn task_table(
                 }
             }
             GridEvent::Link { url } => out.push(Command::OpenLink(url)),
+            GridEvent::Range { from, to } => {
+                // A drag over cells selected the rows it spanned (issue #82): the same span a
+                // Shift range would give, group headers included.
+                let (lo, hi) = if from <= to { (from, to) } else { (to, from) };
+                let anchor = super::task_at(&doc.project, rows, lo).map(|t| t.id);
+                if let Some(a) = anchor {
+                    st.sel.tasks.clear();
+                    st.sel.anchor = Some(a);
+                } else {
+                    st.sel.tasks.clear();
+                    st.sel.anchor = None;
+                }
+                for r in lo..=hi {
+                    if let Some(t) = super::task_at(&doc.project, rows, r) {
+                        st.sel.tasks.insert(t.id);
+                    } else if let Some(Row::Group(g)) = rows.get(r) {
+                        st.sel.tasks.extend(g.tasks.iter().filter_map(|&i| doc.project.tasks.get(i).map(|t| t.id)));
+                    }
+                }
+            }
+            GridEvent::RangeCancelled => {
+                // Escape during a range drag: back to a single row, the anchor row.
+                if let Some(first) = st.sel.anchor.and_then(|a| doc.project.task(a)) {
+                    st.sel.tasks.clear();
+                    st.sel.tasks.insert(first.id);
+                } else {
+                    st.sel.tasks.clear();
+                }
+            }
             GridEvent::Activate { row, .. } => {
                 if super::task_at(&doc.project, rows, row).is_some() {
                     super::select_row(&mut st.sel, &doc.project, rows, row, false, false);
