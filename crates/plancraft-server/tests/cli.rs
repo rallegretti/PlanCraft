@@ -224,3 +224,44 @@ fn a_background_server_says_where_it_is_and_stops_when_asked() {
     assert!(log.iter().any(|l| l.contains("asked to stop sharing")), "{log:?}");
     assert!(log.last().unwrap().ends_with("  Stopped"), "{log:?}");
 }
+
+/// Issue #72: `--key-dir` keeps the key apart from the users file. The fingerprint subcommand
+/// reads the key from there; without the flag, everything is where it always was.
+#[test]
+fn the_key_can_live_in_its_own_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    let keys = dir.path().join("keys");
+    // The flag needs a value: a run with none at the end fails (the helper puts --config
+    // after, so a flag with no value would eat it and leave none for --key-dir).
+    let (ok, _, _) = run(&config, &["--key-dir"], "");
+    assert!(!ok, "the flag needs a value");
+    // The key is created in its own folder, and stays the same there.
+    let (ok, a, _) = run(&config, &["--key-dir", keys.to_str().unwrap(), "fingerprint"], "");
+    assert!(ok, "{a}");
+    let (ok, b, _) = run(&config, &["--key-dir", keys.to_str().unwrap(), "fingerprint"], "");
+    assert!(ok);
+    assert_eq!(a, b, "the key is reused, not remade");
+    assert_eq!(a.trim().split(' ').count(), 8);
+    // The key file is in its own folder; the config folder has no key, and the users file is
+    // still written there when someone is added.
+    assert!(keys.join("server-key.json").is_file());
+    assert!(!config.join("server-key.json").exists());
+    let (ok, out, _) = run(
+        &config,
+        &["--key-dir", keys.to_str().unwrap(), "user", "add", "ada", "--role", "admin", "--password-stdin"],
+        "correct horse\n",
+    );
+    assert!(ok, "{out}");
+    assert!(config.join("users.json").is_file(), "the users file stays in --config");
+    assert!(!keys.join("users.json").exists(), "only the key moved");
+    // Without the flag, the default folder is used, exactly as before.
+    let (ok, c, _) = run(&config, &["fingerprint"], "");
+    assert!(ok);
+    assert_ne!(a, c, "a different folder holds a different key");
+    assert!(config.join("server-key.json").is_file());
+    // Unknown options are still refused.
+    let (ok, _, err) = run(&config, &["--key-directory", "x", "fingerprint"], "");
+    assert!(!ok);
+    assert!(err.contains("unknown option"), "{err}");
+}

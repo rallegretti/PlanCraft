@@ -649,3 +649,37 @@ fn one_account_reads_one_large_frame_at_a_time() {
     c.send_raw(&big).unwrap();
     assert!(matches!(c.recv().unwrap(), ServerMsg::Pong));
 }
+
+/// Issue #72: with `key_dir` set, the key lives there and the users file stays in `config`; the
+/// same key comes back on the next start, and a client pins it as usual. Without it, the key is
+/// in `config`, exactly as before.
+#[test]
+fn the_key_can_be_kept_apart_from_the_users_file() {
+    let s = setup();
+    let keys = s.dir.path().join("keys");
+    let mut o = s.options();
+    o.key_dir = Some(keys.clone());
+    let server = plancraft_server::server::start(o).unwrap();
+    let fp = server.fingerprint().0.clone();
+    assert!(keys.join("server-key.json").is_file(), "the key is in its own folder");
+    assert!(!s.config.join("server-key.json").exists(), "no key beside the users file");
+    assert!(s.config.join("users.json").is_file(), "the users file stays");
+    assert!(!keys.join("users.json").exists(), "nothing else moved");
+    // A client connects and pins the key as usual.
+    let mut ana = signed_in(&server, "ana");
+    ana.open("Plan.plancraft", ClientId::new(), None, None).unwrap();
+    server.stop();
+    // Restart with the same flag: the same key.
+    let mut o = s.options();
+    o.key_dir = Some(keys.clone());
+    let server = plancraft_server::server::start(o).unwrap();
+    assert_eq!(server.fingerprint().0, fp, "the key is reused");
+    server.stop();
+    // The folder is created private when missing (a fresh keys dir above was created by start).
+    let mode = std::fs::symlink_metadata(&keys).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(mode.permissions().mode() & 0o777, 0o700, "owner-only");
+    }
+}

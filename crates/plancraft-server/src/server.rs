@@ -65,8 +65,12 @@ const ADD_REFILL: Duration = Duration::from_secs(60);
 pub struct Options {
     /// The folder whose plans are shared.
     pub folder: PathBuf,
-    /// The server's private folder (its key and users file).
+    /// The server's private folder (its users file, and its key unless `key_dir` is set).
     pub config: PathBuf,
+    /// The key's own folder, when it is kept apart from the users file (issue #72: anything
+    /// given user-management duties on the file level need not be able to read the key).
+    /// `None`: the key lives in `config`, as it always has.
+    pub key_dir: Option<PathBuf>,
     pub bind: SocketAddr,
     pub log: Log,
     /// Time allowed from connecting to being signed in.
@@ -87,6 +91,7 @@ impl Options {
         Options {
             folder,
             config,
+            key_dir: None,
             bind,
             log,
             login_timeout: LOGIN_TIMEOUT,
@@ -98,9 +103,19 @@ impl Options {
     }
 }
 
-/// The server's key file in its private folder.
+/// The server's key file: in `key_dir` when the key is kept apart from the users file (issue
+/// #72), else in the private folder. Returns the folder and the file, so the caller can create
+/// the folder first.
+pub fn key_path_at(config: &Path, key_dir: Option<&Path>) -> (PathBuf, PathBuf) {
+    let dir = key_dir.unwrap_or(config).to_path_buf();
+    let file = dir.join("server-key.json");
+    (dir, file)
+}
+
+/// The server's key file in its private folder (the key and the users file together, the
+/// default).
 pub fn key_path(config: &Path) -> PathBuf {
-    config.join("server-key.json")
+    key_path_at(config, None).1
 }
 
 /// The users file in the server's private folder.
@@ -247,7 +262,11 @@ pub fn start(options: Options) -> Result<Running, String> {
         return Err(format!("{} is not a folder", folder.display()));
     }
     plancraft_core::io::create_private_dir(&options.config).map_err(|e| format!("cannot create {}: {e}", options.config.display()))?;
-    let keys = Keys::load_or_create(&key_path(&options.config))?;
+    let (key_dir, key_file) = key_path_at(&options.config, options.key_dir.as_deref());
+    if key_dir != options.config {
+        plancraft_core::io::create_private_dir(&key_dir).map_err(|e| format!("cannot create {}: {e}", key_dir.display()))?;
+    }
+    let keys = Keys::load_or_create(&key_file)?;
     let users = users_path(&options.config);
     if Users::load(&users)?.is_empty() {
         return Err(format!(

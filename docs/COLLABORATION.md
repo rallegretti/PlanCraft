@@ -234,13 +234,19 @@ plancraft serve "/srv/Plans"                     # the same server, from PlanCra
   given back, and everyone is told, before the program exits. A server killed outright recovers
   from the journals.
 - Its private folder (`--config`, by default `server` in PlanCraft's settings folder) holds its key
-  pair (`server-key.json`) and the users file (`users.json`), both owner-only.
+  pair (`server-key.json`) and the users file (`users.json`), both owner-only. With `--key-dir
+  DIR` the key lives in a folder of its own instead: something given only user-management duties
+  on the file level (an add-on built on the server's own users code) need not be able to read the
+  key. Nothing else moves — the users file, the sign-in throttle's trusted list and the
+  background files stay in `--config`. *Share Folder* always uses the default, so nothing
+  changes for anyone who does not pass the flag.
 - It announces itself on the network (mDNS) unless `--no-announce`. `--watch-stdin` is for
   *Share Folder* (phase 4): it says on standard output when it listens, and stops cleanly once its
   standard input closes. `--background` is for *Keep sharing* (phase 5): one per private folder,
   logging to its `server.log`, and stopped with `plancraft-server stop`.
 - `plancraft-server user add|passwd|role|remove|list` manages people; `--password-stdin` reads
-  the password from a script. `plancraft-server fingerprint` shows the key's fingerprint.
+  the password from a script. `plancraft-server fingerprint` shows the key's fingerprint
+  (`--key-dir` too, when the key is kept apart).
 
 ### The folder
 

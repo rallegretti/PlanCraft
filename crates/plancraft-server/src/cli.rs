@@ -20,8 +20,11 @@ Usage:
       Shares the .plancraft files in FOLDER until stopped (Ctrl+C).
       --port N         the port to listen on (default 47340)
       --bind ADDRESS   the address to listen on (default 0.0.0.0, every network)
-      --config DIR     the server's private folder: its key and users
+      --config DIR     the server's private folder: its users and, unless
+                       --key-dir is given, its key
                        (default: PlanCraft's settings folder, under 'server')
+      --key-dir DIR    the key's own folder, kept apart from the users file so
+                       something that only manages users cannot read the key
       --no-announce    don't announce the server on the network (people then
                        type its address in Open from Server)
       --watch-stdin    stop (saving every plan) when standard input closes, and
@@ -46,7 +49,7 @@ Usage:
       admin (also manages people from their own PlanCraft).
       With --plan, the role applies to that plan only ('none' hides it).
 
-  plancraft-server fingerprint [--config DIR]
+  plancraft-server fingerprint [--config DIR] [--key-dir DIR]
       Shows the server's key fingerprint, which people confirm on their first visit.
 
 Nothing listens on the network unless a server is started like this.";
@@ -59,6 +62,7 @@ struct Args {
     /// command (`help`, `user`, `--help`).
     folder_only: bool,
     config: Option<PathBuf>,
+    key_dir: Option<PathBuf>,
     port: Option<String>,
     bind: Option<String>,
     role: Option<String>,
@@ -75,6 +79,7 @@ fn parse(args: Vec<std::ffi::OsString>) -> Result<Args, String> {
         rest_os: Vec::new(),
         folder_only: false,
         config: None,
+        key_dir: None,
         port: None,
         bind: None,
         role: None,
@@ -99,6 +104,10 @@ fn parse(args: Vec<std::ffi::OsString>) -> Result<Args, String> {
             }
             "--config" => {
                 out.config = Some(PathBuf::from(value("--config")?));
+                continue;
+            }
+            "--key-dir" => {
+                out.key_dir = Some(PathBuf::from(value("--key-dir")?));
                 continue;
             }
             "--port" => {
@@ -216,7 +225,12 @@ fn run_inner(args: Vec<std::ffi::OsString>) -> Result<(), String> {
         Some("user") => user(&args),
         Some("stop") if args.rest.len() == 1 => stop(&args),
         Some("fingerprint") => {
-            let keys = Keys::load_or_create(&server::key_path(&config(&args)?))?;
+            let config = config(&args)?;
+            let (dir, file) = server::key_path_at(&config, args.key_dir.as_deref());
+            if dir != config {
+                plancraft_core::io::create_private_dir(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+            }
+            let keys = Keys::load_or_create(&file)?;
             say(&keys.fingerprint().to_string());
             Ok(())
         }
@@ -377,6 +391,7 @@ fn serve(args: &Args) -> Result<(), String> {
     }
     let mut options = Options::new(folder.clone(), config.clone(), SocketAddr::new(ip, port), log.clone());
     options.announce = !args.no_announce;
+    options.key_dir = args.key_dir.clone();
     let running = match server::start(options) {
         Ok(r) => r,
         Err(e) => {
