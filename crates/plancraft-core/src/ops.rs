@@ -1011,7 +1011,15 @@ impl Project {
             return first.ok_or_else(|| PlanError::Invalid("this recurring task has no occurrences with work to assign".into()));
         }
         if self.has_children(ti) {
-            return invalid("resources cannot be assigned to summary tasks");
+            // A summary's work is its subtasks'; a work resource there would double-count in the
+            // overload views and level against its own subtasks. Cost and Material assignments
+            // carry a phase-level purchase or overhead, and only add cost (issue 70.4).
+            let kind = self.resource(resource).map(|r| r.kind).ok_or(PlanError::ResourceNotFound(resource))?;
+            if kind == ResourceType::Work {
+                return invalid(
+                    "work resources cannot be assigned to summary tasks (the phase's work is its subtasks'): use a subtask, or a cost/material resource for a phase-level purchase",
+                );
+            }
         }
         let kind = self.resource(resource).ok_or(PlanError::ResourceNotFound(resource))?.kind;
         let units = clamp_f64(units.unwrap_or(1.0), 0.0, MAX_UNITS);

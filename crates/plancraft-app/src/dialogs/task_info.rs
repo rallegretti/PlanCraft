@@ -639,7 +639,7 @@ impl TaskInfo {
             }
             p.add_milestone_members(id, &self.members).map_err(err)?;
         }
-        if !self.summary && self.resources != o.resources {
+        if self.resources != o.resources {
             self.apply_resources(p, &o.resources)?;
         }
         // Custom fields: only the ones edited here, so values changed meanwhile are kept.
@@ -1018,8 +1018,12 @@ impl TaskInfo {
 
     fn resources_tab(&mut self, ui: &mut Ui, p: &Project) {
         if self.summary {
-            ui.label("Resources cannot be assigned to summary tasks.");
-            return;
+            // A summary carries cost and material assignments (a phase-level purchase or
+            // overhead); work resources belong on its subtasks (issue 70.4).
+            ui.label(
+                RichText::new("Cost and material resources can be assigned to this summary. Work resources go on its subtasks: the summary's work is theirs.")
+                    .color(theme::pal().TEXT_WEAK),
+            );
         }
         let mut remove = None;
         egui::Grid::new("ti_res").striped(true).num_columns(6).spacing([10.0, 6.0]).show(ui, |ui| {
@@ -1062,6 +1066,11 @@ impl TaskInfo {
             egui::ComboBox::from_id_salt("res_add").selected_text("Choose…").width(260.0).show_ui(ui, |ui| {
                 for r in &p.resources {
                     if self.resources.iter().any(|x| x.resource == r.id) {
+                        continue;
+                    }
+                    // On a summary, only cost and material resources can be added (issue 70.4);
+                    // work belongs on the subtasks. The message under the heading says so.
+                    if self.summary && r.kind == ResourceType::Work {
                         continue;
                     }
                     if ui.selectable_label(false, format!("{} ({})", r.name, r.category.label())).clicked() {
@@ -1846,5 +1855,38 @@ mod tests {
         assert_eq!(info.chain_preview(&p), Ok(Some(7)));
         info.focused = "0".into();
         assert!(info.chain_preview(&p).unwrap_err().contains("longer than zero"));
+    }
+
+    /// Issue 70.4: a summary's Resources tab takes a cost resource (a phase-level purchase) and
+    /// writes its amount; a work resource is refused with the message.
+    #[test]
+    fn a_summary_carries_cost_assignments_from_the_resources_tab() {
+        let mut p = demo();
+        let phase = p.tasks.iter().find(|t| t.sched.is_summary).unwrap().id;
+        let fund = p.add_resource("Contingency fund");
+        {
+            let r = p.resource_mut(fund).unwrap();
+            r.kind = ResourceType::Cost;
+            r.category = ResourceCategory::Other;
+        }
+        let eng = p.resources.iter().find(|r| r.kind == ResourceType::Work).unwrap().id;
+
+        // The tab opens on the summary with no rows; a cost resource can be added.
+        let mut info = TaskInfo::new(&p, phase, false).unwrap();
+        assert!(info.summary);
+        info.resources.push(ResRow { resource: fund, units: "100%".into(), work: String::new(), cost: "1500".into() });
+        info.apply(&mut p).unwrap();
+        let a = p.assignments.iter().find(|a| a.task == phase && a.resource == fund).unwrap();
+        assert_eq!(a.cost, 1500.0, "the purchase went onto the summary");
+
+        // A work resource on the summary is refused, and nothing is assigned.
+        let mut info = TaskInfo::new(&p, phase, false).unwrap();
+        info.resources.push(ResRow { resource: eng, units: "100%".into(), work: String::new(), cost: String::new() });
+        let e = info.apply(&mut p).unwrap_err();
+        assert!(e.contains("summary"), "{e}");
+        assert!(p.assignments.iter().all(|a| a.task != phase || a.resource != eng), "no work assignment was made");
+        // The purchase from the first apply is still there (the refusal rolled the edit back
+        // as one step, and the dialog's apply is per-field).
+        assert!(p.assignments.iter().any(|a| a.task == phase && a.resource == fund));
     }
 }

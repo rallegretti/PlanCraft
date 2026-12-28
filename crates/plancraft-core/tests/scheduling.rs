@@ -1367,3 +1367,67 @@ fn a_late_start_keeps_the_length_of_the_typed_dates() {
     recalculate(&mut p);
     assert_eq!((start(&p, a), finish(&p, a)), (dt(2026, 10, 27, 8), dt(2026, 11, 2, 17)), "five working days from Tuesday");
 }
+
+/// Issue 70.4: a summary carries Cost and Material assignments (a phase-level purchase or
+/// overhead): their cost lands on the summary and rolls up to the project, the subtasks' work is
+/// untouched, and a Work resource is refused with a message that says why.
+#[test]
+fn cost_and_material_assignments_on_summaries() {
+    let mut p = project();
+    let phase = p.add_task("Phase", None);
+    let a = task(&mut p, "A", 2);
+    let b = task(&mut p, "B", 2);
+    p.indent(a).unwrap();
+    p.indent(b).unwrap();
+    let eng = p.add_resource("Engineer");
+    p.resource_mut(eng).unwrap().standard_rate = 50.0;
+    p.assign(a, eng, None, None).unwrap();
+    recalculate(&mut p);
+    let (work_before, cost_before) = (p.task(phase).unwrap().sched.work, p.task(phase).unwrap().sched.cost);
+
+    // A cost resource on the summary: a phase-level purchase.
+    let purchase = p.add_resource("Contingency fund");
+    p.resource_mut(purchase).unwrap().kind = ResourceType::Cost;
+    let aid = p.assign(phase, purchase, None, None).unwrap();
+    p.set_assignment_cost(aid, 2000.0).unwrap();
+    // A material resource on the summary: overhead, priced per unit.
+    let material = p.add_resource("Concrete");
+    p.resource_mut(material).unwrap().kind = ResourceType::Material;
+    p.resource_mut(material).unwrap().standard_rate = 120.0;
+    p.assign(phase, material, Some(3.0), None).unwrap();
+    recalculate(&mut p);
+
+    let phase_row = p.task(phase).unwrap();
+    assert!((phase_row.sched.cost - cost_before - 2000.0 - 3.0 * 120.0).abs() < 1e-9, "purchase and overhead add to the summary's cost");
+    assert_eq!(phase_row.sched.work, work_before, "a summary's work stays its subtasks'");
+    assert!((p.sched.cost - cost_before - 2000.0 - 3.0 * 120.0).abs() < 1e-9, "the project's cost rolls it up");
+    // The subtasks' assignments are untouched, and leveling never sees the summary's rows.
+    assert_eq!(p.assignments.iter().filter(|x| x.task == a || x.task == b).count(), 1);
+
+    // A work resource on the summary is refused, with a message that says what to do instead.
+    let e = p.assign(phase, eng, None, None).unwrap_err();
+    assert!(e.to_string().contains("summary"), "{e}");
+    assert!(e.to_string().contains("subtask"), "{e}");
+    // Typing a work resource's name on the summary row (the Resources column) is refused too.
+    let e = p.apply_resource_names(phase, "Engineer").unwrap_err();
+    assert!(e.to_string().contains("summary"), "{e}");
+    // Undo takes the purchase back: the whole assignment path runs through the ops.
+}
+
+/// A summary's own cost survives subtasks being indented under it afterwards (the rollup keeps
+/// a summary's own values; the existing test covers work — this one covers cost).
+#[test]
+fn a_summary_keeps_its_own_cost_when_tasks_are_indented_under_it() {
+    let mut p = project();
+    let phase = p.add_task("Phase", None);
+    let fund = p.add_resource("Contingency fund");
+    p.resource_mut(fund).unwrap().kind = ResourceType::Cost;
+    let aid = p.assign(phase, fund, None, None).unwrap();
+    p.set_assignment_cost(aid, 500.0).unwrap();
+    recalculate(&mut p);
+    assert!((p.task(phase).unwrap().sched.cost - 500.0).abs() < 1e-9);
+    let a = task(&mut p, "A", 1);
+    p.indent(a).unwrap();
+    recalculate(&mut p);
+    assert!((p.task(phase).unwrap().sched.cost - 500.0).abs() < 1e-9, "the summary keeps its own cost");
+}

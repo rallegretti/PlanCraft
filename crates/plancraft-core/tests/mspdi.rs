@@ -636,3 +636,28 @@ fn hyperlinks_round_trip_through_project_xml() {
         ("Timesheet", "https://times.example.net/a")
     );
 }
+
+/// Issue 70.4: an assignment on a summary task round-trips through Project XML (a phase-level
+/// purchase kept when the plan is handed to Microsoft Project and back).
+#[test]
+fn summary_assignments_round_trip_through_project_xml() {
+    let mut p = demo_project(d(2026, 10, 19));
+    let phase = p.tasks.iter().find(|t| t.sched.is_summary).unwrap().id;
+    let fund = p.add_resource("Contingency fund");
+    {
+        let r = p.resource_mut(fund).unwrap();
+        r.kind = ResourceType::Cost;
+    }
+    let aid = p.assign(phase, fund, None, None).unwrap();
+    p.set_assignment_cost(aid, 2000.0).unwrap();
+    let (q, _, _, in_notes) = round_trip(&p);
+    assert!(in_notes.is_empty(), "{in_notes:?}");
+    let back = q.assignments.iter().find(|a| a.resource == fund);
+    assert!(back.is_some(), "the summary's assignment came back");
+    assert_eq!(back.map(|a| a.cost), Some(2000.0));
+    assert_eq!(
+        back.and_then(|a| q.task_index(a.task).map(|i| q.tasks.get(i).map(|t| t.sched.is_summary))).flatten(),
+        Some(true),
+        "it is on the summary"
+    );
+}
