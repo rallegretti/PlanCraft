@@ -1,0 +1,49 @@
+Issue #70 stage 3 (70.4) — design note
+
+PROBLEM
+"Resources cannot be assigned to summary tasks." The issue asks for phase-level purchases and
+management overhead without workaround subtasks: at minimum Cost and Material resources, and
+optionally Work resources like MS Project.
+
+DECISION (as triaged): Cost and Material on summaries now; Work on summaries stays refused.
+Reasoning:
+- The engine was already built for a summary's own assignments: `rollup_summaries` keeps a
+  summary's own work/actual/cost as `Own` before rolling its subtasks over it ("Indenting a
+  task under one with assignments must not lose that work"), and a Cost or Material assignment
+  only adds cost — no schedule, leveling or overload effect. So Cost/Material is safe by
+  construction, and matches the issue's core use case (phase-level purchases).
+- A WORK resource on a summary would spread its work over the summary's whole span (its start
+  to its finish) and count into `daily_loads`, so the resource would show as working during
+  every subtask — but MS Project spreads summary work over the subtasks' span and levels it.
+  Doing that faithfully touches leveling, overload and the usage views at once. The issue marks
+  Work as optional ("optionally for Work resources"); refusing it stays honest, with a message
+  that says why and what to do instead.
+
+WHAT CHANGES
+- ops.assign: the refusal narrows to Work resources ("work resources cannot be assigned to
+  summary tasks (the phase's work is its subtasks'; use a subtask, or a cost/material
+  resource)"). Cost/Material rows are created as on any task. Recurring tasks keep their
+  behaviour (assign to occurrences).
+- Task Information's Resources tab: on a summary, Cost/Material resources can be added and
+  their amount edited (the Cost column already works); Work resources are refused with the same
+  message. The "Resources cannot be assigned to summary tasks." banner goes.
+- The task table's Resources column (apply_resource_names) routes through assign, so typing
+  "Catering" on a summary row assigns a material resource the same way; a work name there is
+  refused as above.
+- MSPDI: an assignment on a summary task round-trips (reader keeps it; writer writes it —
+  nothing skipped summaries; the file's schema allows it). Checked: read.rs makes assignments
+  by TaskUID without a summary filter.
+- Sync: field-level JSON diff; assignments list is a Collection already; no extra code.
+- Limits: MAX_ASSIGNMENTS and the 1,000-char bounds already cover it.
+
+TESTS
+- core: assign a Cost and a Material resource to a summary; their cost lands in the summary's
+  sched.cost and rolls up to the project; a Work resource is refused with the new message; the
+  summary's subtasks' work is untouched; indenting a task under a summary with assignments
+  keeps the summary's own cost (existing rollup test) — add a cost variant.
+- scheduling/tracking: a cost assignment on a summary contributes to the summary's and project
+  cost; ACWP books by accrual over the summary's span (Start/End on first/last day).
+- app: Task Information on a summary allows a Cost resource row and writes its amount; a Work
+  resource row is refused with the message; the Notes banner is gone.
+- mspdi: round-trip a plan whose summary carries a cost assignment.
+- hostile: the random-edit sweep already calls assign; nothing new to add beyond the core test.
