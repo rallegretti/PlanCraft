@@ -1,0 +1,22 @@
+# Builds the image from this checkout and runs it as a separate test install: its own project
+# name, container name, port and volumes, so `down -v` can never touch a real install.
+# From the repository root (docker/BUILDING.md has the details):
+#   PLANCRAFT_VERSION=test ADMIN_PASSWORD=choose-one-here docker compose -f docker/compose.yaml -f docker/compose.build.yaml up -d --build
+name: plancraft-test
+
+services:
+  plancraft:
+    image: plancraft-server:local
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: server
+      args:
+        PLANCRAFT_VERSION: ${PLANCRAFT_VERSION}   # so the image's messages name this version
+    container_name: plancraft-test
+    ports: !override
+      - "${SERVER_PORT:-47341}:47340"
+
+volumes:
+  plans:   { name: plancraft-test-plans }
+  config:  { name: plancraft-test-config }
